@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.6.1 (versionCode: 17)
+### Added
+- **NoMount support**: when [NoMount](https://github.com/maxsteeel/nomount) is the active metamodule, the patched `services.jar` / `miui-services.jar` are staged under the module's `system/` tree and NoMount redirects them in the VFS (no bind mount, no overlay), the same delegation path already used for mountify. The firmware (OTA) guard still runs first; NoMount's safe mode falls back to the in-memory mount. The installer reports when NoMount is detected.
+
 ## v1.6 (versionCode: 16) - XNotifyFix
 First release as **XNotifyFix**, continuing biplobsd/fcm_notification_fix (same module id, installs as an update).
 

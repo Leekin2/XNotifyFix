@@ -13,6 +13,7 @@
 > - Automatic boot-loop guard: after two boots that never finish, the module disables itself.
 > - "Unthrottle alerts" no longer overrides Do Not Disturb, only-alert-once updates or silent posts.
 > - The grouped-alert switch works again (it had no effect since upstream v1.4).
+> - v1.6.1: **NoMount** support (the framework is redirected by NoMount, no mounts).
 
 <p align="center">
   <img src="banner.webp" alt="HyperOS FCM Surgical Fix Banner" width="100%">

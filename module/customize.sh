@@ -102,6 +102,9 @@ ui_print "- Device: $(getprop ro.product.model) ($(getprop ro.product.manufactur
 ui_print "- OS Target: $OS_TYPE ($REGION_TYPE, $INCREMENTAL, Android $(getprop ro.build.version.release) / SDK $API_LEVEL)"
 ui_print "- Found stock services.jar ($(ls -lh "$SERVICES_STOCK" | awk '{print $5}'))"
 ui_print "- Found stock miui-services.jar ($(ls -lh "$MIUI_SERVICES_STOCK" | awk '{print $5}'))"
+if [ -f /data/adb/modules/nomount/metamount.sh ] && [ ! -f /data/adb/modules/nomount/disable ] && [ ! -f /data/adb/modules/nomount/remove ]; then
+    ui_print "- NoMount detected: the patched framework will be redirected by NoMount (no mounts) after reboot"
+fi
 
 # ==========================================
 # 4. Stock Jar Stash — upgrade support.

@@ -229,7 +229,8 @@ if [ -z "$SERVICES_SRC" ] || [ ! -f "$SERVICES_SRC" ] || [ ! -e "$SERVICES_DST" 
     exit 0
 fi
 
-# 3a. Prefer handing the mount to a skip_mount-respecting metamodule (mountify).
+# 3a. Prefer handing the mount to a skip_mount-respecting metamodule (mountify,
+#     or NoMount, which redirects the paths in the VFS without any mount).
 # Its OverlayFS mounts show a clean /mnt/vendor source with no /adb/modules token
 # and are read-only, so integrity checkers (banking / payment apps) stop flagging
 # a module mount over /system. We build the system/ layout it consumes as

@@ -484,11 +484,23 @@ metamodule_will_mount() {
     _mmp=""
     [ -L /data/adb/metamodule ] && _mmp="$(readlink -f /data/adb/metamodule 2>/dev/null)"
     [ -z "$_mmp" ] && [ -f /data/adb/modules/mountify/metamount.sh ] && _mmp="/data/adb/modules/mountify"
+    [ -z "$_mmp" ] && [ -f /data/adb/modules/nomount/metamount.sh ] && _mmp="/data/adb/modules/nomount"
     [ -n "$_mmp" ] || return 1
-    [ "$(basename "$_mmp")" = "mountify" ] || return 1
     [ -f "$_mmp/metamount.sh" ] || return 1
     [ -f "$_mmp/disable" ] && return 1
     [ -f "$_mmp/remove" ] && return 1
+
+    # NoMount (VFS path redirection, no mounts at all): its metamount.sh adds an
+    # `nm rule add <virtual> <real>` for every file under a module's system/ tree,
+    # skipping modules that carry skip_mount, and maps system/system_ext,
+    # system/product the same way mountify does. It runs after every module's
+    # post-fs-data.sh, so the firmware guard above still decides first. It has no
+    # per-module config; only its own safe mode (/data/adb/nomount/disable) stops it.
+    if [ "$(basename "$_mmp")" = "nomount" ]; then
+        [ -f /data/adb/nomount/disable ] && return 1
+        return 0
+    fi
+    [ "$(basename "$_mmp")" = "mountify" ] || return 1
 
     # mountify modes: 2 auto (mounts every module with system/), 1 manual (needs
     # us in modules.txt), 0/other disabled. Only delegate when it will mount us.
