@@ -154,8 +154,8 @@ public class Main {
         // 6. Bytecode Linkage & Referential Integrity Verification
         System.out.println("-------------------------------------------------");
         System.out.println("[*] Phase 3/3: Verifying Bytecode Linkage & Referential Integrity...");
-        boolean servicesLinkageOk = LinkageVerifier.verifyJarLinkage(stagedServicesDest, "Lcom/android/server/am/FcmWakeFilter");
-        boolean miuiLinkageOk = LinkageVerifier.verifyJarLinkage(stagedMiuiDest, "Lcom/android/server/am/FcmWakeFilter");
+        boolean servicesLinkageOk = LinkageVerifier.verifyJarLinkage(stagedServicesDest, "Lcom/android/server/am/FcmWakeFilter", servicesSrc);
+        boolean miuiLinkageOk = LinkageVerifier.verifyJarLinkage(stagedMiuiDest, "Lcom/android/server/am/FcmWakeFilter", miuiServicesSrc);
 
         if (!servicesLinkageOk || !miuiLinkageOk) {
             System.err.println("[!] TRANSACTION REJECTED: Bytecode linkage failure detected.");

@@ -253,6 +253,12 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     result.v4_autostart_bypass = true;
                                     result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const/4 1)";
                                     dexModified = true;
+                                } else if (hasC2dmAutoStartBypass(mut)) {
+                                    // Ported ROMs often ship this gate already forced open (the IS_INTERNATIONAL_BUILD
+                                    // read is gone, the C2DM action check remains). Nothing to patch, same result.
+                                    System.out.println("    -> [PASS] C2DM auto-start gate is already open in this ROM (no IS_INTERNATIONAL_BUILD read)");
+                                    result.v4_autostart_bypass = true;
+                                    result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (already bypassed by ROM)";
                                 } else {
                                     System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD instruction not found in BroadcastQueueModernStubImpl#checkApplicationAutoStart");
                                 }
@@ -611,5 +617,22 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             || type.equals("Lcom/miui/server/smartpower/PolicyManager;")
             || type.equals("Lcom/android/server/am/AurogonFilterManager;")
             || type.equals("Lcom/android/server/am/FcmWakeFilter;");
+    }
+    /** True when checkApplicationAutoStart still special-cases C2DM but no longer reads IS_INTERNATIONAL_BUILD. */
+    private static boolean hasC2dmAutoStartBypass(MutableMethodImplementation mut) {
+        boolean c2dm = false;
+        for (BuilderInstruction ins : mut.getInstructions()) {
+            if (!(ins instanceof com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction)) continue;
+            Object ref = ((com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) ins).getReference();
+            if (ref instanceof FieldReference && ((FieldReference) ref).getName().equals("IS_INTERNATIONAL_BUILD")) {
+                return false;
+            }
+            if (ref instanceof com.android.tools.smali.dexlib2.iface.reference.StringReference
+                    && "com.google.android.c2dm.intent.RECEIVE".equals(
+                        ((com.android.tools.smali.dexlib2.iface.reference.StringReference) ref).getString())) {
+                c2dm = true;
+            }
+        }
+        return c2dm;
     }
 }

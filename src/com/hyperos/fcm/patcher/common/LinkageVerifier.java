@@ -33,6 +33,16 @@ import java.util.*;
 public class LinkageVerifier {
 
     public static boolean verifyJarLinkage(File jarFile, String targetPrefix) {
+        return verifyJarLinkage(jarFile, targetPrefix, null);
+    }
+
+    /**
+     * Same as {@link #verifyJarLinkage(File, String)}, but duplicate class definitions that
+     * already exist in {@code originalJar} are tolerated. Ported ROMs often ship framework jars
+     * where a class is defined in two DEX entries (ART loads the first one); the patcher did not
+     * create those, so they must not abort the install.
+     */
+    public static boolean verifyJarLinkage(File jarFile, String targetPrefix, File originalJar) {
         if (jarFile == null || !jarFile.exists()) {
             System.err.println("[LinkageVerifier] Error: Target JAR does not exist: " + jarFile);
             return false;
@@ -47,6 +57,11 @@ public class LinkageVerifier {
             Set<String> definedFields = new HashSet<>();
             Map<String, String> classToDexMap = new HashMap<>();
             List<String> violations = new ArrayList<>();
+            Set<String> stockDuplicates = collectDuplicateClasses(originalJar);
+            if (!stockDuplicates.isEmpty()) {
+                System.out.println("  -> [INFO] " + stockDuplicates.size()
+                    + " duplicate class definition(s) already present in stock " + jarFile.getName() + " (ignored)");
+            }
 
             // Phase 1: Structural cataloging, Duplicate ClassDef check, and 64K Table bounds
             for (String entryName : container.getDexEntryNames()) {
@@ -74,7 +89,7 @@ public class LinkageVerifier {
                 for (ClassDef cd : df.getClasses()) {
                     String classType = cd.getType();
                     String prevDex = classToDexMap.put(classType, entryName);
-                    if (prevDex != null && !prevDex.equals(entryName)) {
+                    if (prevDex != null && !prevDex.equals(entryName) && !stockDuplicates.contains(classType)) {
                         violations.add("DUPLICATE CLASS DEFINITION: " + classType
                             + " is defined in multiple DEX entries (" + prevDex + " and " + entryName + ")");
                     }
@@ -234,6 +249,28 @@ public class LinkageVerifier {
             e.printStackTrace();
             return false;
         }
+    }
+
+    /** Classes defined in more than one DEX entry of {@code jarFile}; empty when it cannot be read. */
+    private static Set<String> collectDuplicateClasses(File jarFile) {
+        Set<String> duplicates = new HashSet<>();
+        if (jarFile == null || !jarFile.exists()) return duplicates;
+        try {
+            MultiDexContainer<? extends DexBackedDexFile> container =
+                DexFileFactory.loadDexContainer(jarFile, Opcodes.getDefault());
+            Map<String, String> seen = new HashMap<>();
+            for (String entryName : container.getDexEntryNames()) {
+                MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry = container.getEntry(entryName);
+                if (entry == null) continue;
+                for (ClassDef cd : entry.getDexFile().getClasses()) {
+                    String prev = seen.put(cd.getType(), entryName);
+                    if (prev != null && !prev.equals(entryName)) duplicates.add(cd.getType());
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[LinkageVerifier] Warning: could not read stock jar " + jarFile + ": " + e.getMessage());
+        }
+        return duplicates;
     }
 
     private static boolean matchesTarget(String type, String targetPrefix) {
