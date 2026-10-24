@@ -54,7 +54,7 @@ stored_fp() {
 }
 
 notify() {
-    cmd notification post -S bigtext -t "FCM Notification Fix" fcm_repatch "$1" >/dev/null 2>&1 || true
+    cmd notification post -S bigtext -t "XNotifyFix" fcm_repatch "$1" >/dev/null 2>&1 || true
 }
 
 # Drops a running flag left behind by a killed run.

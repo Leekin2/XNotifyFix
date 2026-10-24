@@ -4,9 +4,10 @@
 # ====================================================================
 
 ui_print "***********************************************"
+ui_print "*                 XNotifyFix                  *"
 ui_print "*      HyperOS FCM Push Notification Fix      *"
 ui_print "*   On-Device Surgical Bytecode Patcher       *"
-ui_print "*   (Multi-ROM OS & Region Adaptive Engine)   *"
+ui_print "*   based on biplobsd/fcm_notification_fix    *"
 ui_print "***********************************************"
 
 STAGE_DIR="/data/local/tmp/fcm_patch_stage_$$"

@@ -6,6 +6,8 @@ MODDIR=${0%/*}
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
   sleep 2
 done
+# Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
+rm -f "$MODDIR/boot_attempts" 2>/dev/null
 
 # ==============================================================================
 # 0. Post-OTA Re-Patch

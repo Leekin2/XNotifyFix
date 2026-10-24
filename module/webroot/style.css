@@ -456,6 +456,47 @@
             filter: drop-shadow(0 0 2px rgba(6, 182, 212, 0.5));
         }
 
+        /* Per-App Keep Notifications Button (Vector 20) */
+        .keep-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 22px;
+            height: 22px;
+            border-radius: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            background: rgba(255, 255, 255, 0.04);
+            color: rgba(255, 255, 255, 0.25);
+            cursor: pointer;
+            transition: all 0.22s ease;
+            flex-shrink: 0;
+            padding: 0;
+            outline: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .keep-btn svg {
+            width: 13px;
+            height: 13px;
+        }
+
+        .keep-btn:active {
+            transform: scale(0.92);
+        }
+
+        .keep-btn.keep-active {
+            background: rgba(245, 158, 11, 0.15);
+            border-color: rgba(245, 158, 11, 0.4);
+            color: #fbbf24;
+            box-shadow: 0 0 8px rgba(245, 158, 11, 0.25);
+        }
+
+        .mode-btn.active.keep {
+            background: #d97706;
+            color: #ffffff;
+            box-shadow: 0 2px 8px rgba(245, 158, 11, 0.35);
+        }
+
         /* Compact Switch */
         .switch {
             position: relative;

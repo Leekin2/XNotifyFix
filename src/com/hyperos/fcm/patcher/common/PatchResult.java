@@ -44,6 +44,9 @@ public class PatchResult {
     public boolean v19_alarm_whitelist = false;
     public String v19_note = "";
 
+    public boolean v20_keep_notifications = false;
+    public String v20_note = "";
+
     public boolean isAllSuccess() {
         return (v1_wake_flag || (v2_screenoff_thaw && v3_gms_quickfreeze && v4_autostart_bypass)) && success;
     }

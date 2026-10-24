@@ -1,10 +1,24 @@
-# HyperOS FCM & GMS Push Notification Fix (On-Device Patcher)
+# XNotifyFix: HyperOS FCM & GMS Push Notification Fix (On-Device Patcher)
+
+> **XNotifyFix** continues [biplobsd/fcm_notification_fix](https://github.com/biplobsd/fcm_notification_fix),
+> which its author handed over in October 2026. All credit for the original patcher goes to
+> **Biplob Sutradhar** ([@biplobsd](https://github.com/biplobsd)). It installs as an update over the
+> original module (same module id `fcm_notification_fix`).
+>
+> **New in XNotifyFix v1.6**
+> - **Keep notifications on "clear all"**: China ROMs force-stop apps cleared from Recents (and on the
+>   automatic idle clean), which deletes all of their notifications. Selected apps (or all apps) are now
+>   only closed, as on Global ROMs, so their notifications stay.
+> - Installs on ported ROMs whose framework jars already contain duplicate classes.
+> - Automatic boot-loop guard: after two boots that never finish, the module disables itself.
+> - "Unthrottle alerts" no longer overrides Do Not Disturb, only-alert-once updates or silent posts.
+> - The grouped-alert switch works again (it had no effect since upstream v1.4).
 
 <p align="center">
   <img src="banner.webp" alt="HyperOS FCM Surgical Fix Banner" width="100%">
 </p>
 
-[![Build & Release](https://github.com/biplobsd/fcm_notification_fix/actions/workflows/build-release.yml/badge.svg)](https://github.com/biplobsd/fcm_notification_fix/actions/workflows/build-release.yml)
+[![Build & Release](https://github.com/Leekin2/XNotifyFix/actions/workflows/build-release.yml/badge.svg)](https://github.com/Leekin2/XNotifyFix/actions/workflows/build-release.yml)
 [![Platform](https://img.shields.io/badge/Platform-HyperOS%20(CN)-orange.svg)](https://www.mi.com/hyperos)
 [![Android](https://img.shields.io/badge/Android-16%2B-green.svg)](https://developer.android.com)
 [![Root Support](https://img.shields.io/badge/Root-KernelSU%20%7C%20APatch%20%7C%20Magisk-blue.svg)](https://kernelsu.org)
@@ -23,7 +37,7 @@ A **patcher** and **KernelSU WebUI controller** for Xiaomi HyperOS China ROMs th
 - 🎛️ **KernelSU / APatch / Magisk WebUI**:
   - **Dynamic Modes**: Switch between `Allow All`, `Whitelist`, and `Blacklist` without rebooting.
   - **⚡ Sound Anti-Mute (6 Protections)**:
-    - **Group Summary Alert Fix** (`GROUP_ALERT_FIX`): Prevents child notification sounds from being suppressed in conversation groups.
+    - **Grouped Notification Alerts** (`GROUP_ALERT_BYPASS`, off by default): Lets notifications that an app's group settings would silence still alert.
     - **Anti-Mute Alert on Update** (`ANTI_MUTE_UPDATE`): Prevents rapid app state updates (e.g. avatar sync, read receipts) from aborting in-flight chimes and vibrations.
     - **Unthrottle Notification Alerts** (`UNTHROTTLE_ALERT`): Bypasses consecutive notification rate-limiting so incoming message bursts always alert.
     - **MIUI Sound Rate Limit**: Suppresses MIUI random note mute interval timers.
@@ -77,7 +91,7 @@ Many modern messaging and social apps (e.g. Telegram, WhatsApp, Discord, Slack) 
 - Rooted with **KernelSU**, **APatch**, or **Magisk**
 
 ### Steps
-1. Download `HyperOS_FCM_OnTheFly_Fix-v*.zip` from [Releases](https://github.com/biplobsd/fcm_notification_fix/releases).
+1. Download `XNotifyFix-v*.zip` from [Releases](https://github.com/Leekin2/XNotifyFix/releases).
 2. Verify the SHA-256 checksum against the release notes.
 3. Flash the module in **KernelSU / APatch / Magisk**.
 4. Reboot your device.
@@ -85,6 +99,8 @@ Many modern messaging and social apps (e.g. Telegram, WhatsApp, Discord, Slack) 
 ---
 
 ## 🚨 Bootloop Protection & Emergency Safe Mode
+
+- **Automatic guard**: if two boots in a row never reach the home screen with the patched framework, the next boot starts stock and the module disables itself (see `repatch.log`).
 
 - **Hardware Volume Key**: Force restart $\rightarrow$ hold **Volume Down (-)** until lock screen to enter Safe Mode (disables all modules).
 - **Custom Recovery (TWRP / OrangeFox)**: Run `touch /data/adb/modules/fcm_notification_fix/disable` in Recovery Terminal.

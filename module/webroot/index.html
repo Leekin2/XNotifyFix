@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>HyperOS FCM Controller</title>
+    <title>XNotifyFix</title>
     <script>
         (function() {
             try {
@@ -65,7 +65,7 @@
                 <option value="ja">日本語</option>
             </select>
         </div>
-        <h1>HyperOS FCM Controller</h1>
+        <h1>XNotifyFix</h1>
         <p data-i18n="header.subtitle">Wake-on-Push Whitelist &amp; Blacklist Manager</p>
     </div>
 
@@ -115,6 +115,34 @@
 
         <div class="mode-desc" id="modeDescription">
             <span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>
+        </div>
+    </div>
+
+    <!-- Keep Notifications On Clean Card (Vector 20) -->
+    <div class="card">
+        <div class="card-header">
+            <div class="card-title">
+                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+                </svg>
+                <span data-i18n="keep.title">Keep Notifications on Clear</span>
+            </div>
+            <span id="keepBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+        </div>
+
+        <div class="mode-segmented">
+            <button class="mode-btn" id="btnKeepOff" onclick="setKeepMode('OFF')" data-i18n="keep.mode.off">Off</button>
+            <button class="mode-btn" id="btnKeepSelected" onclick="setKeepMode('SELECTED')" data-i18n="keep.mode.selected">Selected Apps</button>
+            <button class="mode-btn" id="btnKeepAll" onclick="setKeepMode('ALL')" data-i18n="keep.mode.all">All Apps</button>
+        </div>
+
+        <div class="mode-desc" id="keepDescription">
+            <span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>
+        </div>
+
+        <div class="action-row" id="keepActions" style="margin-top: 8px;">
+            <button class="btn btn-recommend" onclick="selectKeepRecommended()" data-i18n="keep.act.recommended">⭐ Add Recommended</button>
+            <button class="btn" onclick="clearKeep()" data-i18n="keep.act.clear">Clear Selection</button>
         </div>
     </div>
 

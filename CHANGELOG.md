@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.6 (versionCode: 16) - XNotifyFix
+First release as **XNotifyFix**, continuing biplobsd/fcm_notification_fix (same module id, installs as an update).
+
+### Added
+- **Keep notifications on clear (Vector 20)**: hooks `ProcessManagerService.isForceStopEnable`. China ROMs force-stop every app without auto-start when it is cleared from Recents (OneKeyClean, SwipeUpClean) and always on AutoIdleKill, and a force-stop deletes all of the app's notifications. Kept apps are only killed instead, as on Global ROMs. WebUI card with Off / Selected Apps / All Apps and a per-app bell button (`KEEP_NOTIF=`, `KEEP_PKG=`).
+- **Automatic boot-loop guard**: `post-fs-data.sh` counts boots that never reach `sys.boot_completed`; after two, the next boot is stock and the module disables itself.
+
+### Fixed
+- **Ported ROM installs** (upstream #25, #28): the linkage check rejected duplicate class definitions that already exist in the stock jars. Only duplicates created by the patch are rejected now. A C2DM auto-start gate the ROM already forced open counts as Vector 4 passed.
+- **Vector 1 false PASS**: reported success even when `broadcastIntentLockedTraced` was not hooked.
+- **Unthrottle alerts** (`UNTHROTTLE_ALERT`): the old preamble returned "not muted" before every check, so allowed apps also broke through Do Not Disturb, only-alert-once updates and silent posts. Now only the `isAlertRateLimited` verdict is filtered.
+- **Grouped alerts switch** had no hook behind it since v1.4. It now wraps `suppressAlertingDueToGrouping`, under a new key `GROUP_ALERT_BYPASS` that is off by default, so upgrading changes nothing until it is switched on.
+- **Register safety**: `playSound` and `GreezeManagerService.isAllowBroadcast` hooks resolve their registers and check parameter types from the signature, and skip a changed signature instead of risking an ART VerifyError at boot.
+- **Recommended preset**: no longer matches unrelated packages through short fragments (`im`, `line`, `sip`, `.gm`).
+
 ## v1.5 (versionCode: 6)
 ### Added
 - **Conditional FSI button**: WebUI conditionally displays the VoIP / lockscreen button only for apps requesting `USE_FULL_SCREEN_INTENT`. (#27)

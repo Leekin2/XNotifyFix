@@ -106,13 +106,23 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             } else if (m.getName().equals("isAllowBroadcast") && m.getImplementation() != null) {
                                 int paramCount = 0;
                                 for (CharSequence pt : m.getParameterTypes()) paramCount++;
-                                if (paramCount == 5) {
+                                // Expected (int callingUid, String callerPkg, int calleeUid, String calleePkg, String action).
+                                // Check the types and that v0/v1 are locals, so a reordered signature is skipped
+                                // instead of handing the hook a non-String (an ART VerifyError at boot).
+                                boolean sigOk = paramCount == 5
+                                    && DexUtils.paramTypeIs(m, 3, "Ljava/lang/String;")
+                                    && DexUtils.paramTypeIs(m, 4, "Ljava/lang/String;")
+                                    && m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m) >= 2;
+                                if (paramCount == 5 && !sigOk) {
+                                    System.err.println("    -> [SKIP] GreezeManagerService.isAllowBroadcast has an unexpected signature/frame");
+                                }
+                                if (sigOk) {
                                     System.out.println("    -> Injecting FcmWakeFilter hook into GreezeManagerService.isAllowBroadcast (5 params)");
                                     MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                     int totalRegs = mut.getRegisterCount();
                                     // p0 is this, p1: callingUid, p2: callerPackage, p3: calleeUid, p4: calleePkgName, p5: action
-                                    int p4 = totalRegs - 2;
-                                    int p5 = totalRegs - 1;
+                                    int p4 = DexUtils.paramRegister(m, totalRegs, 3);
+                                    int p5 = DexUtils.paramRegister(m, totalRegs, 4);
 
                                     Label continueLabel = mut.newLabelForIndex(0);
 
@@ -449,6 +459,26 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
                             cd.getSourceFile(), cd.getAnnotations(), cd.getFields(), methods));
 
+                    // Vector 20: ProcessManagerService.isForceStopEnable (keep notifications on recents clean)
+                    } else if (type.equals("Lcom/android/server/am/ProcessManagerService;")) {
+                        System.out.println("  -> Located ProcessManagerService in " + entryName);
+                        List<Method> methods = new ArrayList<>();
+                        for (Method m : cd.getMethods()) {
+                            Method patched = isForceStopEnableTarget(m) ? hookIsForceStopEnable(m) : null;
+                            if (patched != null) {
+                                methods.add(patched);
+                                result.v20_keep_notifications = true;
+                                result.v20_note = "ProcessManagerService.isForceStopEnable (kill instead of force-stop for kept apps)";
+                                dexModified = true;
+                                System.out.println("    -> [PASS] Hooked isForceStopEnable with FcmWakeFilter.shouldKeepNotificationsOnClean");
+                            } else {
+                                methods.add(m);
+                            }
+                        }
+                        classesList.add(new ImmutableClassDef(
+                            cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
+                            cd.getSourceFile(), cd.getAnnotations(), cd.getFields(), methods));
+
                     } else {
                         classesList.add(cd);
                     }
@@ -614,10 +644,79 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             || type.equals("Lcom/android/server/notification/NotificationManagerServiceImpl;")
             || type.equals("Lcom/android/server/am/ActivityManagerServiceImpl;")
             || type.equals("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;")
+            || type.equals("Lcom/android/server/am/ProcessManagerService;")
             || type.equals("Lcom/miui/server/smartpower/PolicyManager;")
             || type.equals("Lcom/android/server/am/AurogonFilterManager;")
             || type.equals("Lcom/android/server/am/FcmWakeFilter;");
     }
+    private static boolean isForceStopEnableTarget(Method m) {
+        List<? extends CharSequence> params = m.getParameterTypes();
+        return m.getName().equals("isForceStopEnable") && m.getReturnType().equals("Z")
+            && !AccessFlags.STATIC.isSet(m.getAccessFlags())
+            && params.size() == 2
+            && params.get(0).toString().equals("Lcom/android/server/am/ProcessRecord;")
+            && params.get(1).toString().equals("I")
+            && m.getImplementation() != null;
+    }
+
+    /**
+     * Prepends to isForceStopEnable(ProcessRecord app, int policy):
+     *   if (app != null && app.info != null
+     *           && FcmWakeFilter.shouldKeepNotificationsOnClean(app.info.packageName)) return false;
+     * false makes ProcessCleanerBase kill only the process, as on Global ROMs, so the
+     * notifications of a kept app survive "clear all" and the automatic idle kill.
+     * Returns null (method left stock) when the frame does not allow a safe preamble.
+     */
+    private static Method hookIsForceStopEnable(Method m) {
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int appReg = DexUtils.paramRegister(m, totalRegs, 0);
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        if (appReg < 0 || appReg >= 16 || locals < 1) {
+            System.err.println("    -> [SKIP] isForceStopEnable has an unexpected frame: regs=" + totalRegs + ", app=v" + appReg);
+            return null;
+        }
+        // Reuse the ProcessRecord.info reference the method itself reads, so the hook never
+        // names a field this ROM does not have.
+        FieldReference infoField = null;
+        for (BuilderInstruction ins : mut.getInstructions()) {
+            if (ins.getOpcode() != Opcode.IGET_OBJECT || !(ins instanceof ReferenceInstruction)) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (ref instanceof FieldReference) {
+                FieldReference fr = (FieldReference) ref;
+                if (fr.getDefiningClass().equals("Lcom/android/server/am/ProcessRecord;")
+                        && fr.getType().equals("Landroid/content/pm/ApplicationInfo;")) {
+                    infoField = fr;
+                    break;
+                }
+            }
+        }
+        if (infoField == null) {
+            System.err.println("    -> [SKIP] isForceStopEnable does not read ProcessRecord.info on this ROM");
+            return null;
+        }
+        int s = 0; // scratch: v0 is a local because locals >= 1
+        Label stock = mut.newLabelForIndex(0);
+        ImmutableFieldReference pkgField = new ImmutableFieldReference(
+            "Landroid/content/pm/ApplicationInfo;", "packageName", "Ljava/lang/String;");
+        ImmutableMethodReference keepRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldKeepNotificationsOnClean",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+        int cur = 0;
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, appReg, stock));
+        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, s, appReg, infoField));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, s, s, pkgField));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, s, 0, 0, 0, 0, keepRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, s));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, s, 0));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, s));
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
     /** True when checkApplicationAutoStart still special-cases C2DM but no longer reads IS_INTERNATIONAL_BUILD. */
     private static boolean hasC2dmAutoStartBypass(MutableMethodImplementation mut) {
         boolean c2dm = false;

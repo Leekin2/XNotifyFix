@@ -125,6 +125,9 @@ public class Main {
         if (miuiResult.v19_alarm_whitelist) {
             System.out.println("  [Vector 19] AlarmManager Global Whitelist:     PASS ✓  (" + miuiResult.v19_note + ")");
         }
+        if (miuiResult.v20_keep_notifications) {
+            System.out.println("  [Vector 20] Keep Notifications On Clean:       PASS ✓  (" + miuiResult.v20_note + ")");
+        }
         System.out.println("-------------------------------------------------");
 
         boolean allPassed = v1Result.v1_wake_flag && miuiResult.v2_screenoff_thaw && 

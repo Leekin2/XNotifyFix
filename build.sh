@@ -135,7 +135,7 @@ chmod +x "$DIR/module/webroot/cgi-bin/exec" 2>/dev/null || true
 OUT_DIR="$DIR/out"
 MODULE_VER=$(grep "^version=" "$DIR/module/module.prop" | cut -d= -f2 | tr -d '\r')
 [ -z "$MODULE_VER" ] && MODULE_VER="v1.2"
-ZIP_NAME="HyperOS_FCM_OnTheFly_Fix-${MODULE_VER}.zip"
+ZIP_NAME="XNotifyFix-${MODULE_VER}.zip"
 FINAL_ZIP="$OUT_DIR/$ZIP_NAME"
 rm -f "$FINAL_ZIP"
 

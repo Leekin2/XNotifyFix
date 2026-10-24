@@ -66,7 +66,7 @@ jobs:
       - name: Upload Module Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HyperOS_FCM_OnTheFly_Fix-${{ env.VERSION }}
+          name: XNotifyFix-${{ env.VERSION }}
           path: module/
 
       - name: Update update.json and Commit to Main
@@ -85,7 +85,7 @@ jobs:
           {
             "version": "$VERSION",
             "versionCode": $VERSION_CODE,
-            "zipUrl": "https://github.com/${{ github.repository }}/releases/download/$TAG_NAME/HyperOS_FCM_OnTheFly_Fix-$VERSION.zip",
+            "zipUrl": "https://github.com/${{ github.repository }}/releases/download/$TAG_NAME/XNotifyFix-$VERSION.zip",
             "changelog": "https://raw.githubusercontent.com/${{ github.repository }}/main/CHANGELOG.md"
           }
           EOF

@@ -33,6 +33,21 @@ fi
 # never auto-mount disk directories into the global namespace.
 touch "$MODDIR/skip_mount"
 
+# Boot-loop guard. service.sh deletes boot_attempts once sys.boot_completed=1, so
+# a count that is still here means the previous boots never reached the home
+# screen with the patched framework. After two such boots in a row, boot stock
+# (nothing mounted) and disable the module, so a phone is never stuck in a loop
+# waiting for the user to find Safe Mode.
+_attempts=$(cat "$MODDIR/boot_attempts" 2>/dev/null | tr -cd '0-9')
+_attempts=${_attempts:-0}
+if [ "$_attempts" -ge 2 ]; then
+    rm -f "$MODDIR/boot_attempts"
+    touch "$MODDIR/disable"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] boot-loop guard: $_attempts boots did not complete with the patched framework; module disabled, booting stock" >> "$MODDIR/repatch.log"
+    exit 0
+fi
+echo $((_attempts + 1)) > "$MODDIR/boot_attempts" 2>/dev/null
+
 # Sourced helpers (e.g. get_rom_fingerprint, live_miui_services)
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 

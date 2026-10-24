@@ -79,12 +79,12 @@ disarm_powerkeeper_gms() {
 }
 
 read_alert_fix_config() {
-    ALERT_GROUP_FIX=true
+    ALERT_GROUP_FIX=false
     ALERT_ANTI_MUTE_UPDATE=true
     ALERT_UNTHROTTLE_ALERT=false
     if [ -f "$CONF_FILE" ]; then
-        if grep -qi "^GROUP_ALERT_FIX=0" "$CONF_FILE" || grep -qi "^GROUP_ALERT_FIX=false" "$CONF_FILE"; then
-            ALERT_GROUP_FIX=false
+        if grep -qi "^GROUP_ALERT_BYPASS=1" "$CONF_FILE" || grep -qi "^GROUP_ALERT_BYPASS=true" "$CONF_FILE"; then
+            ALERT_GROUP_FIX=true
         fi
         if grep -qi "^ANTI_MUTE_UPDATE=0" "$CONF_FILE" || grep -qi "^ANTI_MUTE_UPDATE=false" "$CONF_FILE"; then
             ALERT_ANTI_MUTE_UPDATE=false
@@ -101,6 +101,22 @@ read_fsi_packages() {
     if [ -f "$CONF_FILE" ]; then
         FSI_PKGS=$(grep "^FSI_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
     fi
+}
+
+# Recents "clear all" keep-notifications policy: KEEP_NOTIF=OFF|SELECTED|ALL, KEEP_PKG=<pkg>
+read_keep_config() {
+    KEEP_MODE="SELECTED"
+    KEEP_PKGS=""
+    if [ -f "$CONF_FILE" ]; then
+        _km=$(grep -i "^KEEP_NOTIF=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d '\r' | tr '[:lower:]' '[:upper:]')
+        case "$_km" in
+            OFF|0) KEEP_MODE="OFF" ;;
+            ALL) KEEP_MODE="ALL" ;;
+        esac
+        KEEP_PKGS=$(grep "^KEEP_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
+    fi
+    KEEP_JSON=$(echo "$KEEP_PKGS" | awk 'NF{if(n++) printf ","; printf "\"%s\"", $0}' | awk '{printf "[%s]", $0}')
+    [ -z "$KEEP_JSON" ] && KEEP_JSON="[]"
 }
 
 format_fsi_packages_json() {
@@ -120,13 +136,13 @@ format_fsi_packages_json() {
 write_alert_fix_config() {
     TMP_CONF="$CONF_FILE.tmp.$$"
     if [ -f "$CONF_FILE" ]; then
-        grep -v -i "^GROUP_ALERT_FIX=" "$CONF_FILE" | grep -v -i "^ANTI_MUTE_UPDATE=" | grep -v -i "^PROMOTE_HIGH_PRIORITY=" | grep -v -i "^PROMOTE_PRIORITY=" | grep -v -i "^UNTHROTTLE_ALERT=" > "$TMP_CONF"
+        grep -v -i "^GROUP_ALERT_FIX=" "$CONF_FILE" | grep -v -i "^GROUP_ALERT_BYPASS=" | grep -v -i "^ANTI_MUTE_UPDATE=" | grep -v -i "^PROMOTE_HIGH_PRIORITY=" | grep -v -i "^PROMOTE_PRIORITY=" | grep -v -i "^UNTHROTTLE_ALERT=" > "$TMP_CONF"
     else
         echo "# HyperOS FCM Dynamic Wake Filter Configuration" > "$TMP_CONF"
         echo "MODE=ALL" >> "$TMP_CONF"
     fi
 
-    [ "$ALERT_GROUP_FIX" = "false" ] && echo "GROUP_ALERT_FIX=0" >> "$TMP_CONF" || echo "GROUP_ALERT_FIX=1" >> "$TMP_CONF"
+    [ "$ALERT_GROUP_FIX" = "true" ] && echo "GROUP_ALERT_BYPASS=1" >> "$TMP_CONF" || echo "GROUP_ALERT_BYPASS=0" >> "$TMP_CONF"
     [ "$ALERT_ANTI_MUTE_UPDATE" = "false" ] && echo "ANTI_MUTE_UPDATE=0" >> "$TMP_CONF" || echo "ANTI_MUTE_UPDATE=1" >> "$TMP_CONF"
     [ "$ALERT_UNTHROTTLE_ALERT" = "true" ] && echo "UNTHROTTLE_ALERT=1" >> "$TMP_CONF" || echo "UNTHROTTLE_ALERT=0" >> "$TMP_CONF"
 
@@ -508,9 +524,15 @@ case "$ACTION" in
         fi
 
         format_fsi_packages_json
+        read_keep_config
 
-        printf '{"status":"ok","mode":"%s","packages":%s,"installed":%s,"prestart":"%s","sound_active":%s,"sound_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"channel_sync":{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s},"gms_parity":{"powerkeeper_gms_control":"%s","boot_apply":%s,"v18_active":%s},"fsi_packages":%s}\n' \
-            "$MODE" "$PACKAGES" "$USER_PKGS" "$PRESTART" "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY" "$SYNC_BOOT" "$SYNC_SOUND" "$SYNC_VIB" "$SYNC_LOCK" "$SYNC_FLOAT" "$ALERT_GROUP_FIX" "$ALERT_ANTI_MUTE_UPDATE" "$ALERT_UNTHROTTLE_ALERT" "$PK_GMS_CTRL" "$PK_GMS_BOOT" "$V18_ACTIVE" "$FSI_JSON"
+        V20_ACTIVE=false
+        if [ -n "$_MIUI_JAR" ] && grep -F -q "shouldKeepNotificationsOnClean" "$_MIUI_JAR" 2>/dev/null; then
+            V20_ACTIVE=true
+        fi
+
+        printf '{"status":"ok","mode":"%s","packages":%s,"installed":%s,"prestart":"%s","sound_active":%s,"sound_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"channel_sync":{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s},"gms_parity":{"powerkeeper_gms_control":"%s","boot_apply":%s,"v18_active":%s},"fsi_packages":%s,"keep_mode":"%s","keep_packages":%s,"v20_active":%s}\n' \
+            "$MODE" "$PACKAGES" "$USER_PKGS" "$PRESTART" "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY" "$SYNC_BOOT" "$SYNC_SOUND" "$SYNC_VIB" "$SYNC_LOCK" "$SYNC_FLOAT" "$ALERT_GROUP_FIX" "$ALERT_ANTI_MUTE_UPDATE" "$ALERT_UNTHROTTLE_ALERT" "$PK_GMS_CTRL" "$PK_GMS_BOOT" "$V18_ACTIVE" "$FSI_JSON" "$KEEP_MODE" "$KEEP_JSON" "$V20_ACTIVE"
         ;;
 
     stopped|capabilities)
@@ -567,6 +589,19 @@ case "$ACTION" in
         # Extract FSI packages
         FSI_NEW=$(echo "$BODY" | sed -n 's/.*"fsi_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '"  ' | grep -E '^[a-zA-Z0-9._-]+$')
 
+        # Keep-notifications policy (absent from older WebUI payloads: keep what is saved)
+        read_keep_config
+        NEW_KEEP_MODE=$(echo "$BODY" | grep -o '"keep_mode":"[^"]*"' | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        case "$NEW_KEEP_MODE" in
+            OFF|SELECTED|ALL) ;;
+            *) NEW_KEEP_MODE="$KEEP_MODE" ;;
+        esac
+        if echo "$BODY" | grep -q '"keep_packages":\['; then
+            KEEP_NEW=$(echo "$BODY" | sed -n 's/.*"keep_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        else
+            KEEP_NEW="$KEEP_PKGS"
+        fi
+
         read_alert_fix_config
         read_fsi_packages
 
@@ -576,12 +611,18 @@ case "$ACTION" in
             echo "# HyperOS FCM Dynamic Wake Filter Configuration"
             echo "# Modes: MODE=ALL | MODE=WHITELIST | MODE=BLACKLIST"
             echo "MODE=$NEW_MODE"
-            [ "$ALERT_GROUP_FIX" = "false" ] && echo "GROUP_ALERT_FIX=0" || echo "GROUP_ALERT_FIX=1"
+            [ "$ALERT_GROUP_FIX" = "true" ] && echo "GROUP_ALERT_BYPASS=1" || echo "GROUP_ALERT_BYPASS=0"
             [ "$ALERT_ANTI_MUTE_UPDATE" = "false" ] && echo "ANTI_MUTE_UPDATE=0" || echo "ANTI_MUTE_UPDATE=1"
             [ "$ALERT_UNTHROTTLE_ALERT" = "true" ] && echo "UNTHROTTLE_ALERT=1" || echo "UNTHROTTLE_ALERT=0"
             if [ -n "$FSI_NEW" ]; then
                 echo "$FSI_NEW" | while read -r _fpkg; do
                     [ -n "$_fpkg" ] && echo "FSI_PKG=$_fpkg"
+                done
+            fi
+            echo "KEEP_NOTIF=$NEW_KEEP_MODE"
+            if [ -n "$KEEP_NEW" ]; then
+                echo "$KEEP_NEW" | while read -r _kpkg; do
+                    [ -n "$_kpkg" ] && echo "KEEP_PKG=$_kpkg"
                 done
             fi
             if [ -n "$PKGS" ]; then
@@ -1005,7 +1046,7 @@ case "$ACTION" in
             restore_setting system obtain_mute_when_off_body "" || ERR=1
         fi
 
-        ALERT_GROUP_FIX=true
+        ALERT_GROUP_FIX=false
         ALERT_ANTI_MUTE_UPDATE=true
         ALERT_UNTHROTTLE_ALERT=false
         write_alert_fix_config || ERR=1

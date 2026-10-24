@@ -138,6 +138,7 @@
         if (DICT[code]) {
             applyI18n();
             updateModeUI();
+            updateKeepUI();
             updateSoundFixUI();
             updateChannelSyncUI();
             if (currentGmsParity) updateGmsParityUI(currentGmsParity);
@@ -147,6 +148,7 @@
         await loadDict(code);
         applyI18n();
         updateModeUI();
+        updateKeepUI();
         updateSoundFixUI();
         updateChannelSyncUI();
         if (currentGmsParity) updateGmsParityUI(currentGmsParity);
@@ -436,7 +438,7 @@
                         offbody_mute: false
                     });
                     updateAlertFixUI(res.data.alert_fix || {
-                        group_alert_fix: true,
+                        group_alert_fix: false,
                         anti_mute_update: true,
                         unthrottle_alert: false
                     });
@@ -464,7 +466,7 @@
      * Group Alert & Vibration Throttle Runtime Controls
      * ====================================================================== */
     let alertFixConfig = {
-        group_alert_fix: true,
+        group_alert_fix: false,
         anti_mute_update: true,
         unthrottle_alert: false
     };
@@ -941,14 +943,14 @@
         // 2. Messaging / Chat / Calling
         if (p.includes('whatsapp') || p.includes('telegram') || p.includes('orca') || p.includes('messenger') ||
             p.includes('tencent.mm') || p.includes('wechat') || p.includes('discord') || p.includes('slack') ||
-            p.includes('signal') || p.includes('viber') || p.includes('line') || p.includes('kakao') ||
-            p.includes('sip') || p.includes('softphone') || p.includes('chat') || p.includes('im') ||
-            p.includes('messaging')) {
+            p.includes('signal') || p.includes('viber') || p.includes('naver.line') || p.includes('kakao') ||
+            p.includes('linphone') || p.includes('softphone') || p.includes('chat') || p.includes('imo.android') ||
+            p.includes('messaging') || p.includes('instagram')) {
             return true;
         }
 
         // 3. Mail
-        if (p.includes('.gm') || p.includes('gmail') || p.includes('email') || p.includes('mail') ||
+        if (p === 'com.google.android.gm' || p.includes('gmail') || p.includes('email') || p.includes('mail') ||
             p.includes('outlook') || p.includes('proton') || p.includes('spark') || p.includes('zoho')) {
             return true;
         }
@@ -991,6 +993,20 @@
     let fsiApps = new Set();
     let savedFsiApps = new Set();
     let fsiCapableApps = new Set();
+    // Recents "clear all" keep-notifications policy (Vector 20)
+    let keepMode = 'SELECTED';
+    let savedKeepMode = 'SELECTED';
+    let keepApps = new Set();
+    let savedKeepApps = new Set();
+    let keepHookActive = null;
+
+    function setsDiffer(a, b) {
+        if (a.size !== b.size) return true;
+        for (const v of a) {
+            if (!b.has(v)) return true;
+        }
+        return false;
+    }
 
     function checkDraftChanges() {
         let isDirty = false;
@@ -1021,6 +1037,10 @@
             }
         }
 
+        if (!isDirty && (keepMode !== savedKeepMode || setsDiffer(keepApps, savedKeepApps))) {
+            isDirty = true;
+        }
+
         const saveBar = document.getElementById('saveBar');
         if (saveBar) {
             if (isDirty) {
@@ -1042,6 +1062,9 @@
                 packages: Array.from(savedApps),
                 fsi_packages: Array.from(savedFsiApps),
                 fsi_capable: Array.from(fsiCapableApps),
+                keep_mode: savedKeepMode,
+                keep_packages: Array.from(savedKeepApps),
+                keep_hook_active: keepHookActive,
                 installed: installedApps,
                 stopped: Array.from(stoppedApps),
                 sound_active: soundFixActive,
@@ -1074,6 +1097,17 @@
             if (Array.isArray(cache.fsi_packages)) {
                 savedFsiApps = new Set(cache.fsi_packages);
                 fsiApps = new Set(cache.fsi_packages);
+            }
+            if (cache.keep_mode) {
+                savedKeepMode = cache.keep_mode;
+                keepMode = cache.keep_mode;
+            }
+            if (Array.isArray(cache.keep_packages)) {
+                savedKeepApps = new Set(cache.keep_packages);
+                keepApps = new Set(cache.keep_packages);
+            }
+            if (cache.keep_hook_active !== undefined) {
+                keepHookActive = cache.keep_hook_active;
             }
             if (Array.isArray(cache.fsi_capable) && cache.fsi_capable.length) {
                 fsiCapableApps = new Set(cache.fsi_capable);
@@ -1195,6 +1229,18 @@
                     fsiCapableApps.add(pkg);
                 }
             }
+            if (data.keep_mode) {
+                savedKeepMode = String(data.keep_mode).toUpperCase();
+                keepMode = savedKeepMode;
+            }
+            if (Array.isArray(data.keep_packages)) {
+                savedKeepApps = new Set(data.keep_packages);
+                keepApps = new Set(data.keep_packages);
+            }
+            if (data.v20_active !== undefined) {
+                keepHookActive = !!data.v20_active;
+            }
+            updateKeepUI();
             filterApps();
             checkDraftChanges();
             saveStateCache();
@@ -1439,6 +1485,12 @@
             fsiBtnHtml = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" data-fsi-pkg="${pkg}" title="${fsiTitle}" onclick="toggleFsi('${pkg}', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12" y2="18.01"/></svg></button>`;
         }
 
+        let keepBtnHtml = '';
+        if (keepMode === 'SELECTED') {
+            const isKeep = keepApps.has(pkg);
+            keepBtnHtml = `<button class="keep-btn ${isKeep ? 'keep-active' : ''}" data-keep-pkg="${pkg}" title="${isKeep ? t('keep.btn.active') : t('keep.btn.hint')}" onclick="toggleKeep('${pkg}', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>`;
+        }
+
         return `
             <div class="app-item ${isChecked ? 'selected' : ''}" data-pkg="${pkg}">
                 <div class="app-pkg-container" onclick="copyPkg(event, '${pkg}')" title="Tap to copy package name">
@@ -1451,6 +1503,7 @@
                 </div>
                 <div class="app-actions">
                     ${badgeHtml}
+                    ${keepBtnHtml}
                     ${fsiBtnHtml}
                     <label class="switch" onclick="event.stopPropagation()">
                         <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleApp('${pkg}', this.checked)">
@@ -1594,6 +1647,78 @@
                   + ' ' + t(isActive ? 'fsi.btn.perms' : 'fsi.toast.restored'));
     }
 
+    /* === Keep notifications on recents clean (Vector 20) === */
+    function setKeepMode(mode) {
+        keepMode = mode;
+        updateKeepUI();
+        filterApps();
+        checkDraftChanges();
+    }
+
+    function updateKeepUI() {
+        const ids = { OFF: 'btnKeepOff', SELECTED: 'btnKeepSelected', ALL: 'btnKeepAll' };
+        Object.keys(ids).forEach(m => {
+            const el = document.getElementById(ids[m]);
+            if (el) el.className = 'mode-btn' + (keepMode === m ? (m === 'OFF' ? ' active' : ' active keep') : '');
+        });
+        const desc = document.getElementById('keepDescription');
+        if (desc) {
+            let text = t(keepMode === 'OFF' ? 'keep.desc.off' : (keepMode === 'ALL' ? 'keep.desc.all' : 'keep.desc.selected'), { n: keepApps.size });
+            if (keepHookActive === false) text += '<br><span style="color: var(--accent-rose);">' + t('keep.inactive') + '</span>';
+            desc.innerHTML = text;
+        }
+        const actions = document.getElementById('keepActions');
+        if (actions) actions.style.display = keepMode === 'SELECTED' ? '' : 'none';
+        const badge = document.getElementById('keepBadge');
+        if (badge) {
+            if (keepHookActive === false) {
+                badge.className = 'status-pill status-stopped';
+                badge.textContent = t('keep.badge.inactive');
+            } else if (keepMode === 'OFF') {
+                badge.className = 'status-pill status-stopped';
+                badge.textContent = t('keep.badge.off');
+            } else {
+                badge.className = 'status-pill status-running';
+                badge.textContent = keepMode === 'ALL' ? t('keep.badge.all') : t('keep.badge.selected', { n: keepApps.size });
+            }
+        }
+    }
+
+    function toggleKeep(pkg, event) {
+        if (event) event.stopPropagation();
+        const isActive = !keepApps.has(pkg);
+        if (isActive) keepApps.add(pkg); else keepApps.delete(pkg);
+        const btn = document.querySelector(`.keep-btn[data-keep-pkg="${CSS.escape(pkg)}"]`);
+        if (btn) {
+            btn.classList.toggle('keep-active', isActive);
+            btn.title = isActive ? t('keep.btn.active') : t('keep.btn.hint');
+        }
+        updateKeepUI();
+        checkDraftChanges();
+        showToast(t(isActive ? 'keep.toast.enabled' : 'keep.toast.disabled', { pkg }));
+    }
+
+    function selectKeepRecommended() {
+        let count = 0;
+        installedApps.forEach(pkg => {
+            if (isCriticalApp(pkg) && !keepApps.has(pkg)) {
+                keepApps.add(pkg);
+                count++;
+            }
+        });
+        updateKeepUI();
+        filterApps();
+        checkDraftChanges();
+        showToast(t('toast.recommended', { n: count }));
+    }
+
+    function clearKeep() {
+        keepApps.clear();
+        updateKeepUI();
+        filterApps();
+        checkDraftChanges();
+    }
+
     function copyPkg(event, pkg) {
         if (event) event.stopPropagation();
         copyText(pkg).then(() => {
@@ -1728,13 +1853,17 @@
             const payload = {
                 mode: currentMode,
                 packages: Array.from(selectedApps),
-                fsi_packages: Array.from(fsiApps)
+                fsi_packages: Array.from(fsiApps),
+                keep_mode: keepMode,
+                keep_packages: Array.from(keepApps)
             };
             const res = await execAction('save_config', payload);
             if (res.success) {
                 savedMode = currentMode;
                 savedApps = new Set(selectedApps);
                 savedFsiApps = new Set(fsiApps);
+                savedKeepMode = keepMode;
+                savedKeepApps = new Set(keepApps);
                 checkDraftChanges();
                 saveStateCache();
                 showToast(t('toast.saved'));
@@ -1774,6 +1903,7 @@
     initI18n().finally(() => {
         applyI18n();
         updateModeUI();
+        updateKeepUI();
         updateSoundFixUI();
         updateChannelSyncUI();
         if (currentGmsParity) updateGmsParityUI(currentGmsParity);

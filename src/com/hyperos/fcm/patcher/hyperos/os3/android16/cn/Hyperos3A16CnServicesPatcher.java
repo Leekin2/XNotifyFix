@@ -66,6 +66,7 @@ public class Hyperos3A16CnServicesPatcher {
 
             Map<String, byte[]> replacementDexMap = new HashMap<>();
             boolean targetFound = false;
+            boolean wakeHookInjected = false;
 
             for (String entryName : entryNames) {
                 MultiDexContainer.DexEntry<? extends DexBackedDexFile> dexEntry = container.getEntry(entryName);
@@ -95,7 +96,9 @@ public class Hyperos3A16CnServicesPatcher {
                                     pIdx++;
                                 }
 
-                                if (intentParamIdx == -1 || m.getImplementation() == null) {
+                                int ownLocals = m.getImplementation() == null ? 0
+                                    : m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m);
+                                if (intentParamIdx == -1 || m.getImplementation() == null || ownLocals < 1) {
                                     methods.add(m);
                                     continue;
                                 }
@@ -139,6 +142,7 @@ public class Hyperos3A16CnServicesPatcher {
                                     m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                     m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 dexModified = true;
+                                wakeHookInjected = true;
                             } else {
                                 methods.add(m);
                             }
@@ -153,39 +157,19 @@ public class Hyperos3A16CnServicesPatcher {
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
                             if (m.getName().equals("shouldMuteNotificationLocked") && m.getImplementation() != null) {
-                                MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
-                                int totalRegs = mut.getRegisterCount();
-                                int recordReg = totalRegs - 3;
-                                Label stockLabel = mut.newLabelForIndex(0);
-
-                                ImmutableMethodReference getSbnRef = new ImmutableMethodReference(
-                                    "Lcom/android/server/notification/NotificationRecord;", "getSbn",
-                                    Collections.emptyList(), "Landroid/service/notification/StatusBarNotification;");
-                                ImmutableMethodReference getPkgRef = new ImmutableMethodReference(
-                                    "Landroid/service/notification/StatusBarNotification;", "getPackageName",
-                                    Collections.emptyList(), "Ljava/lang/String;");
-                                ImmutableMethodReference bypassRef = new ImmutableMethodReference(
-                                    "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit",
-                                    Collections.singletonList("Ljava/lang/String;"), "Z");
-
-                                int cur = 0;
-                                mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, recordReg, 0, 0, 0, 0, getSbnRef));
-                                mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
-                                mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, getPkgRef));
-                                mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
-                                mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, bypassRef));
-                                mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
-                                mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stockLabel));
-                                mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 0)); // return 0 (MUTE_REASON_NOT_MUTED)
-                                mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
-
-                                    methods.add(new ImmutableMethod(
-                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
+                                // Wrap only the two mute reasons this module is meant to lift (group
+                                // suppression, recently-noisy rate limit). Every other reason - Do Not
+                                // Disturb, only-alert-once updates, silent posts, listener hints - stays stock.
+                                Method patched = wrapMuteReasons(m);
+                                if (patched != null) {
+                                    methods.add(patched);
                                     result.v5_group_alert_fix = true;
-                                    result.v5_note = "NotificationAttentionHelper.shouldMuteNotificationLocked (Group Alert & Cooldown Bypass)";
+                                    result.v5_note = "NotificationAttentionHelper.shouldMuteNotificationLocked (Group Alert & Rate-Limit Filters)";
                                     dexModified = true;
-                                    System.out.println("    -> [PASS] Injected shouldBypassAlertRateLimit preamble into shouldMuteNotificationLocked");
+                                } else {
+                                    System.err.println("    -> [WARNING] group/rate-limit sites not found in shouldMuteNotificationLocked");
+                                    methods.add(m);
+                                }
                             } else if (m.getName().equals("buzzBeepBlinkLocked") && m.getImplementation() != null) {
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 List<BuilderInstruction> insns = mut.getInstructions();
@@ -261,7 +245,7 @@ public class Hyperos3A16CnServicesPatcher {
                                     BuilderInstruction ins = insns.get(i);
                                     if (ins instanceof ReferenceInstruction) {
                                         String ref = ((ReferenceInstruction) ins).getReference().toString();
-                                        if (ref.contains("NotifAttentionHelper")) {
+                                        if (ref.contains("NotifAttentionHelper") && checkPlayIdx == -1) {
                                             checkPlayIdx = i + 1; // if-nez v3
                                         } else if (ref.contains("isDeniedPlaySound")) {
                                             deniedIdx = i + 2; // if-eqz v0
@@ -269,11 +253,16 @@ public class Hyperos3A16CnServicesPatcher {
                                     }
                                 }
 
-                                if (checkPlayIdx != -1 && deniedIdx != -1 &&
+                                int playLocals = mut.getRegisterCount() - DexUtils.paramRegCount(m);
+                                if (checkPlayIdx != -1 && deniedIdx != -1 && playLocals >= 1 &&
+                                    DexUtils.paramTypeIs(m, 0, "Lcom/android/server/notification/NotificationRecord;") &&
+                                    DexUtils.paramRegister(m, mut.getRegisterCount(), 0) >= 0 &&
+                                    DexUtils.paramRegister(m, mut.getRegisterCount(), 0) < 16 &&
                                     insns.get(checkPlayIdx) instanceof BuilderInstruction21t &&
                                     insns.get(deniedIdx) instanceof BuilderInstruction21t) {
 
-                                    int recordReg = mut.getRegisterCount() - 2;
+                                    int recordReg = DexUtils.paramTypeIs(m, 0, "Lcom/android/server/notification/NotificationRecord;")
+                                        ? DexUtils.paramRegister(m, mut.getRegisterCount(), 0) : -1;
                                     Label playLabel = ((BuilderInstruction21t) insns.get(deniedIdx)).getTarget();
                                     Label focusPassLabel = ((BuilderInstruction21t) insns.get(checkPlayIdx)).getTarget();
 
@@ -396,6 +385,10 @@ public class Hyperos3A16CnServicesPatcher {
                 result.details = "Target class Lcom/android/server/am/BroadcastController; not found in services.jar";
                 return result;
             }
+            if (!wakeHookInjected) {
+                result.details = "BroadcastController.broadcastIntentLockedTraced(..., Intent, ...) not found or not hookable in services.jar";
+                return result;
+            }
 
             System.out.println("[HyperOS 3.0 / A16 CN services.jar] Repacking with 4-byte DEX alignment...");
             AlignedJarRepacker.repackJar(sourceJar, replacementDexMap, destJar);
@@ -412,5 +405,68 @@ public class Hyperos3A16CnServicesPatcher {
             e.printStackTrace();
             return result;
         }
+    }
+    /**
+     * In shouldMuteNotificationLocked, routes two stock decisions through FcmWakeFilter:
+     *   suppressAlertingDueToGrouping() -> FcmWakeFilter.shouldSuppressGrouping(Z)Z   (GROUP_ALERT_BYPASS)
+     *   isAlertRateLimited(pkg)         -> FcmWakeFilter.filterAlertRateLimited(ZLjava/lang/String;)Z (UNTHROTTLE_ALERT)
+     * Each wrap rewrites only the register the stock code just produced, right after its
+     * move-result, so no other mute reason (DND, only-alert-once, silent) is touched.
+     * Returns null when neither site can be wrapped safely.
+     */
+    private static Method wrapMuteReasons(Method m) {
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        List<BuilderInstruction> insns = mut.getInstructions();
+        int groupIdx = -1, groupReg = -1, rateIdx = -1, rateReg = -1, ratePkgReg = -1;
+        for (int i = 0; i + 1 < insns.size(); i++) {
+            BuilderInstruction ins = insns.get(i);
+            if (!(ins instanceof BuilderInstruction35c)) continue;
+            Reference ref = ((BuilderInstruction35c) ins).getReference();
+            if (!(ref instanceof MethodReference)) continue;
+            MethodReference mr = (MethodReference) ref;
+            BuilderInstruction next = insns.get(i + 1);
+            if (next.getOpcode() != Opcode.MOVE_RESULT) continue;
+            int resReg = ((OneRegisterInstruction) next).getRegisterA();
+            if (resReg >= 16) continue;
+            if (groupIdx == -1 && mr.getName().equals("suppressAlertingDueToGrouping")
+                    && mr.getReturnType().equals("Z") && mr.getParameterTypes().isEmpty()) {
+                groupIdx = i + 1;
+                groupReg = resReg;
+            } else if (rateIdx == -1 && mr.getName().equals("isAlertRateLimited") && mr.getReturnType().equals("Z")
+                    && mr.getParameterTypes().size() == 1
+                    && mr.getParameterTypes().get(0).toString().equals("Ljava/lang/String;")) {
+                int pkgReg = ((BuilderInstruction35c) ins).getRegisterD(); // {stats, pkg}
+                if (((BuilderInstruction35c) ins).getRegisterCount() == 2 && pkgReg < 16) {
+                    rateIdx = i + 1;
+                    rateReg = resReg;
+                    ratePkgReg = pkgReg;
+                }
+            }
+        }
+        if (groupIdx == -1 && rateIdx == -1) return null;
+        ImmutableMethodReference groupRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldSuppressGrouping",
+            Collections.singletonList("Z"), "Z");
+        ImmutableMethodReference rateRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "filterAlertRateLimited",
+            Arrays.asList("Z", "Ljava/lang/String;"), "Z");
+        // Insert at the higher index first so the lower one stays valid.
+        int[][] sites = groupIdx > rateIdx
+            ? new int[][] { {groupIdx, groupReg, -1}, {rateIdx, rateReg, ratePkgReg} }
+            : new int[][] { {rateIdx, rateReg, ratePkgReg}, {groupIdx, groupReg, -1} };
+        for (int[] site : sites) {
+            if (site[0] == -1) continue;
+            boolean isRate = site[2] >= 0;
+            BuilderInstruction35c call = isRate
+                ? new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, site[1], site[2], 0, 0, 0, rateRef)
+                : new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, site[1], 0, 0, 0, 0, groupRef);
+            mut.addInstruction(site[0] + 1, call);
+            mut.addInstruction(site[0] + 2, new BuilderInstruction11x(Opcode.MOVE_RESULT, site[1]));
+            System.out.println("    -> [PASS] Wrapped " + (isRate ? "isAlertRateLimited" : "suppressAlertingDueToGrouping")
+                + " result (v" + site[1] + ") with FcmWakeFilter");
+        }
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
     }
 }

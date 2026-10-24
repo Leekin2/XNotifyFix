@@ -31,6 +31,11 @@ public class FcmWakeFilter {
     public static final int MODE_WHITELIST = 1;
     public static final int MODE_BLACKLIST = 2;
 
+    // Recents "clear all" / system clean keep-notifications policy (KEEP_NOTIF= in config)
+    public static final int KEEP_OFF = 0;
+    public static final int KEEP_SELECTED = 1;
+    public static final int KEEP_ALL = 2;
+
     private static final String GMS_PKG = "com.google.android.gms";
     private static final ThreadLocal<String> sPendingCallee = new ThreadLocal<String>();
 
@@ -44,7 +49,11 @@ public class FcmWakeFilter {
     private static volatile int sCurrentMode = MODE_ALL;
     private static volatile Set<String> sPackageFilterSet = Collections.emptySet();
     private static volatile Set<String> sFsiPackageSet = Collections.emptySet();
-    private static volatile boolean sGroupAlertFixEnabled = true;
+    private static volatile int sKeepMode = KEEP_SELECTED;
+    private static volatile Set<String> sKeepPackageSet = Collections.emptySet();
+    // GROUP_ALERT_BYPASS (default off). The old GROUP_ALERT_FIX key had no hook behind it
+    // since upstream v1.4, so it is ignored instead of silently changing behaviour on upgrade.
+    private static volatile boolean sGroupAlertFixEnabled = false;
     private static volatile boolean sAntiMuteUpdateEnabled = true;
     private static volatile boolean sUnthrottleAlertEnabled = false;
 
@@ -122,6 +131,16 @@ public class FcmWakeFilter {
         return true; // Preserve stock cancellation
     }
 
+    /**
+     * Wraps the result of NotificationUsageStats.isAlertRateLimited(pkg) inside
+     * NotificationAttentionHelper.shouldMuteNotificationLocked(...). Returns the stock
+     * verdict unless UNTHROTTLE_ALERT=1 and the package is allowed.
+     */
+    public static boolean filterAlertRateLimited(boolean stockLimited, String pkg) {
+        if (!stockLimited) return false;
+        return !shouldBypassAlertRateLimit(pkg);
+    }
+
     public static boolean isAntiMuteUpdateEnabled() {
         checkConfig();
         return sAntiMuteUpdateEnabled;
@@ -152,6 +171,25 @@ public class FcmWakeFilter {
         if (fsiSet.isEmpty()) return false;
         if (fsiSet.contains(pkg)) return true;
         return fsiSet.contains(pkg.toLowerCase());
+    }
+
+    /**
+     * Hooked at the head of ProcessManagerService.isForceStopEnable(ProcessRecord, int).
+     * China ROMs force-stop every app without auto-start when it is cleaned from recents
+     * (and always on AutoIdleKill), and force-stop cancels all of the app's notifications.
+     * Returning true makes the caller kill only the process, as Global ROMs do, so the
+     * app's notifications stay. KEEP_NOTIF=ALL covers every app, SELECTED only KEEP_PKG
+     * entries, OFF keeps the stock behaviour.
+     */
+    public static boolean shouldKeepNotificationsOnClean(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        checkConfig();
+        int mode = sKeepMode;
+        if (mode == KEEP_ALL) return true;
+        if (mode != KEEP_SELECTED) return false;
+        Set<String> keepSet = sKeepPackageSet;
+        if (keepSet.isEmpty()) return false;
+        return keepSet.contains(pkg) || keepSet.contains(pkg.toLowerCase());
     }
 
     /**
@@ -394,6 +432,8 @@ public class FcmWakeFilter {
                     sCurrentMode = MODE_ALL;
                     sPackageFilterSet = Collections.emptySet();
                     sFsiPackageSet = Collections.emptySet();
+                    sKeepMode = KEEP_SELECTED;
+                    sKeepPackageSet = Collections.emptySet();
                     sGeneration++;
                     sDecisionCache.clear();
                     sLastModified = 0;
@@ -408,8 +448,10 @@ public class FcmWakeFilter {
 
             Set<String> newFilterSet = new HashSet<String>();
             Set<String> newFsiSet = new HashSet<String>();
+            Set<String> newKeepSet = new HashSet<String>();
+            int keepMode = KEEP_SELECTED;
             int mode = MODE_ALL;
-            boolean groupAlertFix = true;
+            boolean groupAlertFix = false;
             boolean antiMuteUpdate = true;
             boolean unthrottleAlert = false;
 
@@ -428,9 +470,9 @@ public class FcmWakeFilter {
                         mode = MODE_BLACKLIST;
                     } else if (line.equalsIgnoreCase("MODE=ALL")) {
                         mode = MODE_ALL;
-                    } else if (line.equalsIgnoreCase("GROUP_ALERT_FIX=0") || line.equalsIgnoreCase("GROUP_ALERT_FIX=FALSE")) {
+                    } else if (line.equalsIgnoreCase("GROUP_ALERT_BYPASS=0") || line.equalsIgnoreCase("GROUP_ALERT_BYPASS=FALSE")) {
                         groupAlertFix = false;
-                    } else if (line.equalsIgnoreCase("GROUP_ALERT_FIX=1") || line.equalsIgnoreCase("GROUP_ALERT_FIX=TRUE")) {
+                    } else if (line.equalsIgnoreCase("GROUP_ALERT_BYPASS=1") || line.equalsIgnoreCase("GROUP_ALERT_BYPASS=TRUE")) {
                         groupAlertFix = true;
                     } else if (line.equalsIgnoreCase("ANTI_MUTE_UPDATE=0") || line.equalsIgnoreCase("ANTI_MUTE_UPDATE=FALSE")) {
                         antiMuteUpdate = false;
@@ -440,6 +482,18 @@ public class FcmWakeFilter {
                         unthrottleAlert = false;
                     } else if (line.equalsIgnoreCase("UNTHROTTLE_ALERT=1") || line.equalsIgnoreCase("UNTHROTTLE_ALERT=TRUE")) {
                         unthrottleAlert = true;
+                    } else if (line.equalsIgnoreCase("KEEP_NOTIF=OFF") || line.equalsIgnoreCase("KEEP_NOTIF=0")) {
+                        keepMode = KEEP_OFF;
+                    } else if (line.equalsIgnoreCase("KEEP_NOTIF=SELECTED")) {
+                        keepMode = KEEP_SELECTED;
+                    } else if (line.equalsIgnoreCase("KEEP_NOTIF=ALL")) {
+                        keepMode = KEEP_ALL;
+                    } else if (line.startsWith("KEEP_PKG=")) {
+                        String keepPkg = line.substring(9).trim();
+                        if (!keepPkg.isEmpty()) {
+                            newKeepSet.add(keepPkg);
+                            newKeepSet.add(keepPkg.toLowerCase());
+                        }
                     } else if (line.startsWith("FSI_PKG=")) {
                         String fsiPkg = line.substring(8).trim();
                         if (!fsiPkg.isEmpty()) {
@@ -462,6 +516,8 @@ public class FcmWakeFilter {
 
             sPackageFilterSet = Collections.unmodifiableSet(newFilterSet);
             sFsiPackageSet = Collections.unmodifiableSet(newFsiSet);
+            sKeepMode = keepMode;
+            sKeepPackageSet = Collections.unmodifiableSet(newKeepSet);
             sCurrentMode = mode;
             sGroupAlertFixEnabled = groupAlertFix;
             sAntiMuteUpdateEnabled = antiMuteUpdate;
@@ -478,7 +534,9 @@ public class FcmWakeFilter {
             sCurrentMode = MODE_ALL;
             sPackageFilterSet = Collections.emptySet();
             sFsiPackageSet = Collections.emptySet();
-            sGroupAlertFixEnabled = true;
+            sKeepMode = KEEP_SELECTED;
+            sKeepPackageSet = Collections.emptySet();
+            sGroupAlertFixEnabled = false;
             sAntiMuteUpdateEnabled = true;
             sUnthrottleAlertEnabled = false;
             sGeneration++;
