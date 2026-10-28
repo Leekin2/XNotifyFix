@@ -235,7 +235,8 @@
         document.getElementById('romCurrent').textContent = romState.current || '—';
         document.getElementById('romStored').textContent = romState.stored || '—';
         document.getElementById('romLive').textContent =
-            romState.active === 'yes' ? t('rom.live.patched') : t('rom.live.stock');
+            romState.active === 'yes' ? t('rom.live.patched') :
+            romState.active === 'partial' ? t('rom.live.partial') : t('rom.live.stock');
 
         const state = romState.state;
         badge.textContent = t('rom.state.' + state);
@@ -245,6 +246,8 @@
         );
         hint.innerHTML = t('rom.hint.' + state) + (
             state === 'failed' && romState.last ? '<br><code>' + romState.last + '</code>' : ''
+        ) + (
+            romState.conflicts ? '<br>' + t('rom.hint.conflicts', { mods: romState.conflicts }) : ''
         );
 
         if (state === 'reboot') {

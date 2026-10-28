@@ -248,6 +248,13 @@ _src_in_system=0
 case "$SERVICES_SRC" in "$MODDIR"/system/*) _src_in_system=1 ;; esac
 case "$MIUI_SRC" in "$MODDIR"/system/*) _src_in_system=1 ;; esac
 
+# Another enabled module that carries the same jars decides, not us, which
+# framework is on top under an overlay. Say so in the log the WebUI shows.
+_conflicts="$(framework_jar_conflicts 2>/dev/null)"
+if [ -n "$_conflicts" ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: other enabled module(s) also replace services.jar / miui-services.jar: $_conflicts - only one copy can be active; disable them or remove their framework jars" >> "$MODDIR/repatch.log"
+fi
+
 if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; then
     _srv_rel="$(target_to_module_rel "$SERVICES_DST")"
     _miui_rel="$(target_to_module_rel "$MIUI_DST")"
@@ -270,10 +277,14 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
     fi
     if [ "$_staged" -eq 1 ]; then
         rm -f "$MODDIR/skip_mount"
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] framework mount delegated to metamodule via system/ overlay (skip_mount cleared)" >> "$MODDIR/repatch.log"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] framework mount delegated to metamodule ${METAMODULE_ID:-?} via system/ (skip_mount cleared): $_srv_rel $(wc -c < "$MODDIR/system/$_srv_rel" 2>/dev/null) bytes, $_miui_rel $(wc -c < "$MODDIR/system/$_miui_rel" 2>/dev/null) bytes" >> "$MODDIR/repatch.log"
         exit 0
     fi
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule overlay staging unavailable, falling back to in-memory stealth mount" >> "$MODDIR/repatch.log"
+fi
+
+if [ -n "$METAMODULE_ID" ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule ${METAMODULE_ID} not used for delegation; using in-memory stealth mount (a metamodule that overlays /system/framework afterwards can hide it)" >> "$MODDIR/repatch.log"
 fi
 
 # Not delegating: drop only a staging tree we own - never one holding the
@@ -306,3 +317,7 @@ else
     rollback_mounts
     exit 0
 fi
+
+_ok_srv=no; grep -aqm1 FcmWakeFilter "$SERVICES_DST" 2>/dev/null && _ok_srv=yes
+_ok_miui=no; grep -aqm1 FcmWakeFilter "$MIUI_DST" 2>/dev/null && _ok_miui=yes
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth mount done: $SERVICES_DST ($(wc -c < "$SERVICES_SRC" 2>/dev/null) bytes, patched=$_ok_srv), $MIUI_DST ($(wc -c < "$MIUI_SRC" 2>/dev/null) bytes, patched=$_ok_miui)" >> "$MODDIR/repatch.log"

@@ -718,11 +718,12 @@ case "$ACTION" in
         ST_STORED=$(echo "$STATUS_OUT" | grep "^stored=" | cut -d= -f2- | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')
         ST_ACTIVE=$(echo "$STATUS_OUT" | grep "^active=" | cut -d= -f2- | tr -d '\r\n')
         ST_LAST=$(echo "$STATUS_OUT" | grep "^last=" | cut -d= -f2- | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')
+        ST_CONFLICTS=$(echo "$STATUS_OUT" | grep "^conflicts=" | cut -d= -f2- | tr -d '\r\n"\\')
         
         [ -z "$ST_STATE" ] && ST_STATE="ok"
         
-        printf '{"status":"ok","state":"%s","current":"%s","stored":"%s","active":"%s","last":"%s"}\n' \
-            "$ST_STATE" "$ST_CUR" "$ST_STORED" "$ST_ACTIVE" "$ST_LAST"
+        printf '{"status":"ok","state":"%s","current":"%s","stored":"%s","active":"%s","last":"%s","conflicts":"%s"}\n' \
+            "$ST_STATE" "$ST_CUR" "$ST_STORED" "$ST_ACTIVE" "$ST_LAST" "$ST_CONFLICTS"
         ;;
 
     repatch_run)

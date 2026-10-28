@@ -171,5 +171,9 @@
   "keep.toast.enabled": "{pkg}: Son uygulamalardan temizlenince bildirimleri kalacak. Uygulamak için Değişiklikleri Kaydet'e dokunun.",
   "keep.toast.disabled": "{pkg}: varsayılan temizleme davranışı geri geldi. Uygulamak için Değişiklikleri Kaydet'e dokunun.",
   "keep.act.recommended": "⭐ Önerilenleri Ekle",
-  "keep.act.clear": "Seçimi Temizle"
+  "keep.act.clear": "Seçimi Temizle",
+  "rom.live.partial": "kısmen yamalı",
+  "rom.state.inactive": "UYGULANMADI",
+  "rom.hint.inactive": "<strong>Yama uygulanmadı</strong>: yama bu yazılım için hazır ama sistem stok framework dosyalarıyla çalışıyor. Bir kez yeniden başlatın; böyle kalırsa başka bir modül ya da mount yöneticisi kendi kopyasını üste koyuyor.",
+  "rom.hint.conflicts": "<strong>Çakışma</strong>: şu etkin modüller de services.jar / miui-services.jar değiştiriyor: <code>{mods}</code>. Yalnızca bir kopya etkin olabilir - bu modülleri kapatın ya da framework dosyalarını kaldırın."
 }

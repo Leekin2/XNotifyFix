@@ -105,6 +105,17 @@ ui_print "- Found stock miui-services.jar ($(ls -lh "$MIUI_SERVICES_STOCK" | awk
 if [ -f /data/adb/modules/nomount/metamount.sh ] && [ ! -f /data/adb/modules/nomount/disable ] && [ ! -f /data/adb/modules/nomount/remove ]; then
     ui_print "- NoMount detected: the patched framework will be redirected by NoMount (no mounts) after reboot"
 fi
+_mm_dir="$(active_metamodule_dir 2>/dev/null)"
+[ -n "$_mm_dir" ] && ui_print "- Metamodule: ${_mm_dir##*/} (the framework is handed to it when supported)"
+_fw_conflicts="$(framework_jar_conflicts 2>/dev/null)"
+if [ -n "$_fw_conflicts" ]; then
+    ui_print ""
+    ui_print "[!] WARNING: these enabled modules also replace services.jar /"
+    ui_print "[!] miui-services.jar: $_fw_conflicts"
+    ui_print "[!] Only one copy can be active. Disable them, or the patch may"
+    ui_print "[!] not take effect."
+    ui_print ""
+fi
 
 # ==========================================
 # 4. Stock Jar Stash — upgrade support.

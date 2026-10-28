@@ -1,6 +1,16 @@
 # Changelog
 
-## v1.6.1 (versionCode: 17)
+## v1.6.2 (versionCode: 18)
+### Added
+- **Hybrid Mount support**: Hybrid Mount overlays whole `/system/framework` and `/system_ext/framework` directories for other modules, which buried the module's own single-file bind mount, so the patch never reached system_server (WebUI "Live framework: stock"). The framework is now handed to Hybrid Mount through `system/`, like mountify and NoMount, unless its `config.toml` sets this module to `ignore`.
+- **Metamodule detection**: the active metamodule is read from `/data/adb/metamodule` or, when that link is missing, from an enabled module whose `module.prop` has `metamodule=1/true`.
+- **Conflict warning**: other enabled modules that also ship `services.jar` / `miui-services.jar` (e.g. DisableApkVerification) are listed at install, in `repatch.log` and on the WebUI ROM card; only one copy can be on top.
+- **Logs**: every successful delegation or self-mount is logged with file sizes, and after boot `service.sh` records whether the live jars are really patched.
+
+### Fixed
+- **WebUI "Patch active"** compared only the firmware fingerprint. The ROM card now reports **NOT APPLIED** when the firmware matches but the live framework is stock (or only partly patched), and "Live framework" checks both jars.
+
+## v1.6.1 (versionCode: 17, not released)
 ### Added
 - **NoMount support**: when [NoMount](https://github.com/maxsteeel/nomount) is the active metamodule, the patched `services.jar` / `miui-services.jar` are staged under the module's `system/` tree and NoMount redirects them in the VFS (no bind mount, no overlay), the same delegation path already used for mountify. The firmware (OTA) guard still runs first; NoMount's safe mode falls back to the in-memory mount. The installer reports when NoMount is detected.
 

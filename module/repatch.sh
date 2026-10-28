@@ -110,9 +110,12 @@ cmd_status() {
     # reads, not of /proc/mounts: KernelSU and APatch serve modules through
     # OverlayFS, where individual file mounts are not listed there at all.
     ACTIVE=no
-    if [ -n "$MIUI_LIVE" ] && ! is_stock_jar "$MIUI_LIVE"; then
+    if [ -n "$MIUI_LIVE" ] && ! is_stock_jar "$MIUI_LIVE" && ! is_stock_jar "$SERVICES_LIVE"; then
         ACTIVE=yes
+    elif { [ -n "$MIUI_LIVE" ] && ! is_stock_jar "$MIUI_LIVE"; } || ! is_stock_jar "$SERVICES_LIVE"; then
+        ACTIVE=partial
     fi
+    CONFLICTS="$(framework_jar_conflicts 2>/dev/null)"
 
     if [ -f "$FLAG_RUNNING" ]; then
         STATE=running
@@ -124,6 +127,10 @@ cmd_status() {
         STATE=pending
     elif [ "$STORED" != "-" ] && ! is_fingerprint_match "$STORED" "$CUR"; then
         STATE=pending
+    elif [ "$ACTIVE" != yes ]; then
+        # Firmware matches, yet the system runs (partly) stock jars: something
+        # else is on top of our framework, or it was never mounted this boot.
+        STATE=inactive
     else
         STATE=ok
     fi
@@ -134,6 +141,7 @@ cmd_status() {
     echo "current=$CUR_DISPLAY"
     echo "stored=$STORED_DISPLAY"
     echo "active=$ACTIVE"
+    echo "conflicts=$CONFLICTS"
     echo "last=$LAST"
 }
 

@@ -480,15 +480,78 @@ live_miui_services() {
 # integrity checkers (banking / payment apps) no longer flag a module bind mount
 # sitting over /system. Only mountify is keyed on here because it is the one
 # metamodule verified to honour skip_mount in metamodule mode (its OTA guard).
+# Prints the directory of the active metamodule, if any: the /data/adb/metamodule
+# link KernelSU maintains, else an enabled module whose module.prop declares
+# metamodule=1/true (the link can be missing on older managers / APatch).
+active_metamodule_dir() {
+    _amd=""
+    [ -L /data/adb/metamodule ] && _amd="$(readlink -f /data/adb/metamodule 2>/dev/null)"
+    if [ -z "$_amd" ] || [ ! -d "$_amd" ]; then
+        _amd=""
+        for _amp in /data/adb/modules/*/module.prop; do
+            [ -f "$_amp" ] || continue
+            grep -Eqi '^metamodule=(1|true)[[:space:]]*$' "$_amp" 2>/dev/null || continue
+            _amd="${_amp%/module.prop}"
+            [ -f "$_amd/disable" ] || [ -f "$_amd/remove" ] || break
+            _amd=""
+        done
+    fi
+    [ -n "$_amd" ] && printf '%s\n' "$_amd"
+}
+
+# Enabled modules other than this one that also ship services.jar or
+# miui-services.jar. Under an overlay metamodule only one copy of a file can be
+# on top, so a second module carrying the same jars (DisableApkVerification and
+# similar framework patches) silently decides which framework boots.
+framework_jar_conflicts() {
+    _fjc=""
+    for _fjm in /data/adb/modules/*; do
+        [ -d "$_fjm" ] || continue
+        _fjid="${_fjm##*/}"
+        [ "$_fjid" = "fcm_notification_fix" ] && continue
+        [ -f "$_fjm/disable" ] || [ -f "$_fjm/remove" ] && continue
+        for _fjr in system/framework/services.jar \
+                    system/system_ext/framework/miui-services.jar system_ext/framework/miui-services.jar \
+                    system/product/framework/miui-services.jar product/framework/miui-services.jar \
+                    system/framework/miui-services.jar; do
+            if [ -f "$_fjm/$_fjr" ]; then
+                _fjc="$_fjc $_fjid"
+                break
+            fi
+        done
+    done
+    printf '%s\n' "${_fjc# }"
+}
+
 metamodule_will_mount() {
-    _mmp=""
-    [ -L /data/adb/metamodule ] && _mmp="$(readlink -f /data/adb/metamodule 2>/dev/null)"
+    METAMODULE_ID=""
+    _mmp="$(active_metamodule_dir)"
     [ -z "$_mmp" ] && [ -f /data/adb/modules/mountify/metamount.sh ] && _mmp="/data/adb/modules/mountify"
     [ -z "$_mmp" ] && [ -f /data/adb/modules/nomount/metamount.sh ] && _mmp="/data/adb/modules/nomount"
     [ -n "$_mmp" ] || return 1
+    METAMODULE_ID="$(basename "$_mmp")"
     [ -f "$_mmp/metamount.sh" ] || return 1
     [ -f "$_mmp/disable" ] && return 1
     [ -f "$_mmp/remove" ] && return 1
+
+    # Hybrid Mount (hybrid_mount): mounts at KernelSU metamount / APatch
+    # post-mount, after every post-fs-data.sh, honours skip_mount and maps
+    # system/system_ext and system/product like mountify. It overlays whole
+    # framework directories for other modules, which buries a single-file bind
+    # mount made earlier in post-fs-data, so delegating is the only way in. A
+    # rule that sets this module to "ignore" in its config.toml opts us out.
+    case "$METAMODULE_ID" in
+        *hybrid*)
+            if awk '
+                /^[[:space:]]*\[/ { insec = ($0 ~ /^[[:space:]]*\[rules\.(")?fcm_notification_fix(")?\][[:space:]]*$/) ; next }
+                insec && /^[[:space:]]*default_mode[[:space:]]*=[[:space:]]*"ignore"/ { found = 1 }
+                END { exit found ? 0 : 1 }
+            ' /data/adb/hybrid-mount/config.toml 2>/dev/null; then
+                return 1
+            fi
+            return 0
+            ;;
+    esac
 
     # NoMount (VFS path redirection, no mounts at all): its metamount.sh adds an
     # `nm rule add <virtual> <real>` for every file under a module's system/ tree,

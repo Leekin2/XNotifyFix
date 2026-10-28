@@ -9,6 +9,21 @@ done
 # Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
 rm -f "$MODDIR/boot_attempts" 2>/dev/null
 
+# Record what system_server really runs: the jars at the live paths, whoever
+# mounted them. A "mounted" log line alone proved nothing when another layer
+# (an overlay metamodule, a second framework module) ended up on top.
+if [ ! -f "$MODDIR/repatch_pending" ] && command -v is_stock_jar >/dev/null 2>&1; then
+    _live_miui="$(live_miui_services 2>/dev/null)"
+    _live_srv=patched; is_stock_jar /system/framework/services.jar && _live_srv=STOCK
+    _live_mi=patched; [ -n "$_live_miui" ] && is_stock_jar "$_live_miui" && _live_mi=STOCK
+    if [ "$_live_srv" = patched ] && [ "$_live_mi" = patched ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] boot check: live framework is patched (services.jar, miui-services.jar)" >> "$MODDIR/repatch.log"
+    else
+        _bc_conf="$(framework_jar_conflicts 2>/dev/null)"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] boot check: live framework NOT patched (services.jar=$_live_srv, miui-services.jar=$_live_mi)${_bc_conf:+; other modules carrying framework jars: $_bc_conf}" >> "$MODDIR/repatch.log"
+    fi
+fi
+
 # ==============================================================================
 # 0. Post-OTA Re-Patch
 # ==============================================================================
