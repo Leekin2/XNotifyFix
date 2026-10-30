@@ -13,8 +13,8 @@ MODDIR=${0%/*}
 # gets force-rebooted - tripping the anti-bootloop counter of any metamodule we
 # delegate the mount to. Never delete artifacts this module does not replace.
 if [ -f "$MODDIR/wipe_cache_once" ]; then
-    rm -rf /data/dalvik-cache/*/*services* 2>/dev/null
-    rm -rf /data/dalvik-cache/*/*miui-services* 2>/dev/null
+    rm -rf /data/dalvik-cache/*/*@framework@services.jar@classes.* 2>/dev/null
+    rm -rf /data/dalvik-cache/*/*@framework@miui-services.jar@classes.* 2>/dev/null
     rm -rf /data/dalvik-cache/*/*apprecovery* 2>/dev/null
     rm -rf /data/dalvik-cache/*/apex@*@javalib@service-* 2>/dev/null
     rm -rf "$MODDIR/cache" 2>/dev/null

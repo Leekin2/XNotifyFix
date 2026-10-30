@@ -8,6 +8,8 @@
 - **Logs**: every successful delegation or self-mount is logged with file sizes, and after boot `service.sh` records whether the live jars are really patched.
 
 ### Fixed
+- **OTA re-patch skipped the ART verifier**: the installer verifies the patched jars with dex2oat before they can boot, but the automatic re-patch after a firmware update did not, although that is exactly when a changed signature can break a hook. It now runs the same check and stays on stock framework when ART rejects the jars.
+- **Uninstall deleted unrelated compiled files**: the dalvik-cache cleanup matched any name containing "services" (e.g. GoogleServicesFramework); it now removes only the framework artifacts this module compiles.
 - **WebUI "Patch active"** compared only the firmware fingerprint. The ROM card now reports **NOT APPLIED** when the firmware matches but the live framework is stock (or only partly patched), and "Live framework" checks both jars.
 
 ## v1.6.1 (versionCode: 17, not released)

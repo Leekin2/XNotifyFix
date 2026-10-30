@@ -229,6 +229,25 @@ cmd_run() {
         return 1
     fi
 
+    # Same ART verifier gate as the installer. After an OTA is exactly when a
+    # changed method signature can make a hook resolve a register wrongly, and
+    # these jars are served on the next boot without anyone flashing anything.
+    VERIFY_RC=0
+    verify_patched_jars "$STAGE_DIR/services.jar" "$SERVICES_LIVE"                         "$STAGE_DIR/miui-services.jar" "$MIUI_LIVE" || VERIFY_RC=$?
+    if [ "$VERIFY_RC" -eq 1 ]; then
+        log "re-patch FAILED: ART rejected the patched $VERIFY_FAILED_JAR (${VERIFY_FAILED_REASON:-no reason given}) - device stays on stock framework"
+        rm -rf "$STAGE_DIR"
+        rm -f "$FLAG_RUNNING"
+        touch "$FLAG_FAILED"
+        notify "Automatic re-patch for firmware $CUR_DISPLAY was rejected by the ART verifier, so it was not applied. The device runs on stock framework."
+        echo "RESULT=FAIL"
+        return 1
+    elif [ "$VERIFY_RC" -eq 2 ]; then
+        log "re-patch: no dex2oat on this device, patched framework left unverified"
+    else
+        log "re-patch: patched framework passes ART verification"
+    fi
+
     PUB_DIR="$MODDIR/framework_staging_$$"
     rm -rf "$PUB_DIR"
     mkdir -p "$PUB_DIR"

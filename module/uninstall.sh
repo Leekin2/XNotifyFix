@@ -116,13 +116,12 @@ done
 # uninstall restores and therefore stay valid. Clearing them would force a full
 # boot-classpath and system-server recompile on the next boot for no benefit -
 # turning an uninstall into a multi-minute apparent hang.
-rm -rf /data/dalvik-cache/*/*services* 2>/dev/null
-rm -rf /data/dalvik-cache/*/*miui-services* 2>/dev/null
-rm -rf /data/dalvik-cache/*/*services.jar@classes.* 2>/dev/null
-rm -rf /data/dalvik-cache/*/*miui-services.jar@classes.* 2>/dev/null
+# Only the names compile_aot_cache writes (<path with @>@classes.*). A bare
+# "*services*" also matched unrelated artifacts such as GoogleServicesFramework.
+rm -rf /data/dalvik-cache/*/*@framework@services.jar@classes.* 2>/dev/null
+rm -rf /data/dalvik-cache/*/*@framework@miui-services.jar@classes.* 2>/dev/null
 rm -rf /data/dalvik-cache/*/*apprecovery* 2>/dev/null
 rm -rf /data/dalvik-cache/*/apex@*@javalib@service-* 2>/dev/null
-find /data/dalvik-cache -name "*services*" -exec rm -rf {} + 2>/dev/null || true
 # The archive under $MODDIR/cache and every name it lists, by manifest, so the
 # module leaves no artifact behind whatever the patterns above missed.
 if command -v forget_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
