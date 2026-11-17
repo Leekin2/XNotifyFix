@@ -1,7 +1,7 @@
 id=fcm_notification_fix
 name=XNotifyFix (HyperOS FCM Notification Fix)
-version=v1.6.2
-versionCode=18
+version=v1.6.3
+versionCode=19
 author=Leekin
 description=On-device patcher fixing Google FCM push notifications on HyperOS China ROMs, and keeping notifications when apps are cleared from Recents. Based on biplobsd/fcm_notification_fix (MIT).
 updateJson=https://raw.githubusercontent.com/Leekin2/XNotifyFix/main/update.json

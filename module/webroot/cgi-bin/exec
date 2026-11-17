@@ -1064,6 +1064,46 @@ case "$ACTION" in
             "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY" "$ALERT_GROUP_FIX" "$ALERT_ANTI_MUTE_UPDATE" "$ALERT_UNTHROTTLE_ALERT"
         ;;
 
+    notif_status)
+        # Third-party apps and whether they may show notifications.
+        SCAN=$(notif_scan)
+        printf '%s\n' "$SCAN" | notif_update_description "$MODDIR"
+        printf '%s\n' "$SCAN" | awk '
+            NF == 2 { if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\""; else off = off (off ? "," : "") "\"" $1 "\"" }
+            END { printf "{\"status\":\"ok\",\"on\":[%s],\"off\":[%s]}\n", on, off }'
+        ;;
+
+    notif_set)
+        # Payload: {"state":"on"|"off","scope":"all"} or {"state":...,"packages":[...]}
+        if [ -n "$2" ]; then BODY="$2"; else BODY="$(cat 2>/dev/null)"; fi
+        STATE=$(echo "$BODY" | grep -o '"state":"[a-z]*"' | cut -d'"' -f4)
+        case "$STATE" in
+            on|off) ;;
+            *) echo '{"status":"error","message":"Invalid state"}'; exit 1 ;;
+        esac
+        SCAN=$(notif_scan)
+        if echo "$BODY" | grep -q '"scope":"all"'; then
+            # Only apps that are not already in the wanted state.
+            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $2 != s { print $1 }')
+        else
+            # Only listed third-party apps that can post notifications.
+            LISTED=$(echo "$BODY" | sed -n 's/.*"packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$')
+            TARGETS=$(printf '%s\n' "$LISTED" | while read -r _pkg; do
+                printf '%s\n' "$SCAN" | grep -q "^$(printf '%s' "$_pkg" | sed 's/\./\\./g') " && echo "$_pkg"
+            done)
+        fi
+        DONE=0
+        FAILED=0
+        for _pkg in $TARGETS; do
+            if notif_set "$_pkg" "$STATE"; then DONE=$((DONE + 1)); else FAILED=$((FAILED + 1)); fi
+        done
+        SCAN=$(notif_scan)
+        printf '%s\n' "$SCAN" | notif_update_description "$MODDIR"
+        printf '%s\n' "$SCAN" | awk -v done="$DONE" -v failed="$FAILED" '
+            NF == 2 { if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\""; else off = off (off ? "," : "") "\"" $1 "\"" }
+            END { printf "{\"status\":\"ok\",\"changed\":%d,\"failed\":%d,\"on\":[%s],\"off\":[%s]}\n", done, failed, on, off }'
+        ;;
+
     *)
         echo '{"status":"error","message":"Unknown or unsupported action"}'
         ;;

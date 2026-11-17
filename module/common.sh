@@ -1272,3 +1272,79 @@ execute_patcher_engine() {
     echo "ERROR: Neither dalvikvm nor app_process runtime found." >&2
     return 1
 }
+
+# ==============================================================================
+# App notification permission
+# ==============================================================================
+# Since Android 13 the "Allow notifications" switch in an app's settings is the
+# POST_NOTIFICATIONS runtime permission. Many HyperOS China installs leave it
+# off for sideloaded apps, so FCM messages arrive but nothing is shown. These
+# helpers read and set it for third-party apps only; system apps are never
+# touched. Nothing runs on its own: the WebUI changes it only when the user
+# presses a button, and boot only refreshes the counts on the module card.
+
+NOTIF_PERM="android.permission.POST_NOTIFICATIONS"
+
+# Prints "<package> on|off" for every third-party app of user 0 that can post
+# notifications. Apps that never asked for the permission are left out.
+notif_scan() {
+    _ns_list="${TMPDIR:-/data/local/tmp}/xnf_pkgs.$$"
+    pm list packages -3 --user 0 2>/dev/null | sed 's/^package://' | tr -d '\r' > "$_ns_list"
+    dumpsys package 2>/dev/null | awk -v perm="$NOTIF_PERM: granted=" '
+        FNR == NR { user[$1] = 1; next }
+        /^[^ ]/ || /^  [^ ]/ { p = ""; u = "" }
+        /^  Package \[/ { p = $0; sub(/.*Package \[/, "", p); sub(/\].*/, "", p) }
+        /^    User [0-9]+:/ { u = $2; sub(/:.*/, "", u) }
+        p != "" && u == "0" && (p in user) && index($0, perm) {
+            state[p] = (index($0, "granted=true") ? "on" : "off")
+        }
+        END { for (k in state) print k, state[k] }
+    ' "$_ns_list" - | sort
+    rm -f "$_ns_list"
+}
+
+# notif_set <package> on|off: the same change the app's settings switch makes.
+notif_set() {
+    if [ "$2" = "on" ]; then
+        pm grant --user 0 "$1" "$NOTIF_PERM" >/dev/null 2>&1 || return 1
+    else
+        pm revoke --user 0 "$1" "$NOTIF_PERM" >/dev/null 2>&1 || return 1
+    fi
+    # Mark it as the user's own choice, as Settings does, so the system does not
+    # ask again or reset it.
+    pm set-permission-flags --user 0 "$1" "$NOTIF_PERM" user-set >/dev/null 2>&1
+    pm clear-permission-flags --user 0 "$1" "$NOTIF_PERM" review-required >/dev/null 2>&1
+    return 0
+}
+
+notif_is_turkish() {
+    case "$(getprop persist.sys.locale)$(getprop ro.product.locale)" in
+        tr*) return 0 ;;
+    esac
+    return 1
+}
+
+# Puts "🔔 N on · 🔕 N off" in front of the module description, so the counts
+# show on the module card in the root manager. Takes the scan output on stdin.
+notif_update_description() {
+    _nd_prop="$1/module.prop"
+    [ -f "$_nd_prop" ] || return 1
+    _nd_on=0
+    _nd_off=0
+    while read -r _nd_pkg _nd_state; do
+        [ "$_nd_state" = "on" ] && _nd_on=$((_nd_on + 1))
+        [ "$_nd_state" = "off" ] && _nd_off=$((_nd_off + 1))
+    done
+    _nd_base=$(grep '^description=' "$_nd_prop" | head -n1 | cut -d= -f2-)
+    case "$_nd_base" in
+        "🔔"*) _nd_base="${_nd_base#*— }" ;;
+    esac
+    if notif_is_turkish; then
+        _nd_count="🔔 ${_nd_on} açık · 🔕 ${_nd_off} kapalı"
+    else
+        _nd_count="🔔 ${_nd_on} on · 🔕 ${_nd_off} off"
+    fi
+    awk -v d="${_nd_count} — ${_nd_base}" '/^description=/ && !done { print "description=" d; done = 1; next } { print }' \
+        "$_nd_prop" > "$_nd_prop.tmp" && cat "$_nd_prop.tmp" > "$_nd_prop"
+    rm -f "$_nd_prop.tmp"
+}

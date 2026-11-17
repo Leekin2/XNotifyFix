@@ -146,6 +146,36 @@
         </div>
     </div>
 
+    <!-- App Notification Permission Card -->
+    <div class="card">
+        <div class="card-header">
+            <div class="card-title">
+                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
+                </svg>
+                <span data-i18n="notif.title">App Notifications</span>
+            </div>
+            <span id="notifBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+        </div>
+
+        <div class="mode-desc" data-i18n="notif.desc">Apps whose notifications are switched off show nothing, even when their messages arrive. Turn them on here instead of one by one in Settings. System apps are never changed.</div>
+
+        <div class="action-row" style="margin-top: 8px;">
+            <button class="btn btn-recommend" onclick="notifEnableRecommended()" data-i18n="notif.act.recommended">⭐ Turn On Recommended</button>
+            <button class="btn btn-accent" id="btnNotifAllOn" onclick="notifSetAll('on')" data-i18n="notif.act.allOn">🔔 Turn All On</button>
+            <button class="btn" id="btnNotifAllOff" onclick="notifSetAll('off')" data-i18n="notif.act.allOff">🔕 Turn All Off</button>
+        </div>
+
+        <div class="filter-tabs">
+            <button class="filter-tab active" id="tabNotifOff" onclick="setNotifFilter('OFF')"><span data-i18n="notif.tab.off">Off</span> (<span id="countNotifOff">&minus;</span>)</button>
+            <button class="filter-tab" id="tabNotifOn" onclick="setNotifFilter('ON')"><span data-i18n="notif.tab.on">On</span> (<span id="countNotifOn">&minus;</span>)</button>
+        </div>
+
+        <div class="app-list notif-list" id="notifList">
+            <div class="skeleton skeleton-text" style="width: 60%; height: 11px; margin: 8px auto;"></div>
+        </div>
+    </div>
+
     <!-- App Filter Manager Card -->
     <div class="card">
         <div class="card-header">

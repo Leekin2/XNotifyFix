@@ -925,3 +925,21 @@
             flex-shrink: 0;
         }
 
+
+        /* App notification permission list */
+        .notif-list {
+            max-height: 36vh;
+            max-height: 36dvh;
+        }
+
+        .notif-empty {
+            text-align: center;
+            color: var(--text-muted);
+            padding: 12px;
+            font-size: 0.75rem;
+        }
+
+        .btn.btn-confirm {
+            border-color: var(--accent-rose);
+            color: var(--accent-rose);
+        }

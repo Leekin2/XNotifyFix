@@ -144,6 +144,7 @@
             if (currentGmsParity) updateGmsParityUI(currentGmsParity);
             if (romState) renderRomStatus();
             if (installedApps.length) filterApps();
+            renderNotif();
         }
         await loadDict(code);
         applyI18n();
@@ -154,6 +155,7 @@
         if (currentGmsParity) updateGmsParityUI(currentGmsParity);
         if (installedApps.length) filterApps(); else loadStatus();
         renderRomStatus();
+        renderNotif();
     }
 
     async function initI18n() {
@@ -1722,6 +1724,122 @@
         checkDraftChanges();
     }
 
+    /* === App notification permission (POST_NOTIFICATIONS) ===
+     * Changes go to the system at once, like the switch in an app's settings;
+     * they are not part of the Save Changes draft. */
+    let notifOn = null;
+    let notifOff = null;
+    let notifFilter = 'OFF';
+    let notifBusy = false;
+    let notifOffConfirmTimer = null;
+
+    async function loadNotifStatus() {
+        const res = await execAction('notif_status');
+        if (res.success && res.data) {
+            notifOn = new Set(res.data.on || []);
+            notifOff = new Set(res.data.off || []);
+        }
+        renderNotif();
+    }
+
+    function renderNotif() {
+        const badge = document.getElementById('notifBadge');
+        const list = document.getElementById('notifList');
+        if (!badge || !list) return;
+        if (!notifOn) {
+            badge.className = 'status-pill status-stopped';
+            badge.textContent = t('notif.badge.unknown');
+            list.innerHTML = `<div class="notif-empty">${t('notif.unavailable')}</div>`;
+            return;
+        }
+        badge.className = 'status-pill ' + (notifOff.size ? 'status-stopped' : 'status-running');
+        badge.textContent = t('notif.badge', { on: notifOn.size, off: notifOff.size });
+        document.getElementById('countNotifOn').textContent = notifOn.size;
+        document.getElementById('countNotifOff').textContent = notifOff.size;
+        document.getElementById('tabNotifOff').classList.toggle('active', notifFilter === 'OFF');
+        document.getElementById('tabNotifOn').classList.toggle('active', notifFilter === 'ON');
+
+        const pkgs = [...(notifFilter === 'OFF' ? notifOff : notifOn)].sort();
+        if (!pkgs.length) {
+            list.innerHTML = `<div class="notif-empty">${t(notifFilter === 'OFF' ? 'notif.empty.off' : 'notif.empty.on')}</div>`;
+            return;
+        }
+        const isOn = notifFilter === 'ON';
+        list.innerHTML = pkgs.map(pkg => `
+            <div class="app-item ${isOn ? 'selected' : ''}">
+                <div class="app-pkg-container" onclick="copyPkg(event, '${pkg}')">
+                    <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
+                </div>
+                <div class="app-actions">
+                    <label class="switch" onclick="event.stopPropagation()">
+                        <input type="checkbox" ${isOn ? 'checked' : ''} ${notifBusy ? 'disabled' : ''} onchange="toggleNotif('${pkg}', this.checked)">
+                        <span class="slider cyan"></span>
+                    </label>
+                </div>
+            </div>`).join('');
+    }
+
+    function setNotifFilter(filter) {
+        notifFilter = filter;
+        renderNotif();
+    }
+
+    async function notifApply(payload) {
+        if (notifBusy) return null;
+        notifBusy = true;
+        renderNotif();
+        showToast(t('notif.toast.working'));
+        const res = await execAction('notif_set', payload);
+        notifBusy = false;
+        if (res.success && res.data) {
+            notifOn = new Set(res.data.on || []);
+            notifOff = new Set(res.data.off || []);
+        } else {
+            showToast(t('notif.toast.failed'));
+        }
+        renderNotif();
+        return res.success ? res.data : null;
+    }
+
+    async function toggleNotif(pkg, enable) {
+        const data = await notifApply({ state: enable ? 'on' : 'off', packages: [pkg] });
+        if (data) showToast(t(enable ? 'notif.toast.oneOn' : 'notif.toast.oneOff', { pkg }));
+    }
+
+    async function notifSetAll(state) {
+        const btn = document.getElementById('btnNotifAllOff');
+        // Turning everything off needs a second tap within a few seconds.
+        if (state === 'off' && !notifOffConfirmTimer) {
+            btn.textContent = t('notif.act.allOffConfirm');
+            btn.classList.add('btn-confirm');
+            notifOffConfirmTimer = setTimeout(() => {
+                notifOffConfirmTimer = null;
+                btn.textContent = t('notif.act.allOff');
+                btn.classList.remove('btn-confirm');
+            }, 4000);
+            return;
+        }
+        if (notifOffConfirmTimer) {
+            clearTimeout(notifOffConfirmTimer);
+            notifOffConfirmTimer = null;
+            btn.textContent = t('notif.act.allOff');
+            btn.classList.remove('btn-confirm');
+        }
+        const data = await notifApply({ state, scope: 'all' });
+        if (data) showToast(t(state === 'on' ? 'notif.toast.allOn' : 'notif.toast.allOff', { n: data.changed }));
+    }
+
+    async function notifEnableRecommended() {
+        if (!notifOff) return;
+        const pkgs = [...notifOff].filter(isCriticalApp);
+        if (!pkgs.length) {
+            showToast(t('notif.toast.noneRecommended'));
+            return;
+        }
+        const data = await notifApply({ state: 'on', packages: pkgs });
+        if (data) showToast(t('notif.toast.allOn', { n: data.changed }));
+    }
+
     function copyPkg(event, pkg) {
         if (event) event.stopPropagation();
         copyText(pkg).then(() => {
@@ -1913,4 +2031,5 @@
         if (romState) renderRomStatus();
         loadStatus();
         refreshRomStatus();
+        loadNotifStatus();
     });

@@ -267,3 +267,6 @@ chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null
 apply_pk_boot_disarm &
 sync_notification_channels &
 
+# Show how many apps may post notifications on the module card. Read only.
+( sleep 30; notif_scan | notif_update_description "$MODDIR" ) &
+
