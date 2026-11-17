@@ -14,6 +14,7 @@
 > - "Unthrottle alerts" no longer overrides Do Not Disturb, only-alert-once updates or silent posts.
 > - The grouped-alert switch works again (it had no effect since upstream v1.4).
 > - v1.6.1 / v1.6.2: **NoMount** and **Hybrid Mount** support, conflict warning for other modules that replace the same framework jars, and a live "patch applied" check.
+> - v1.6.3: **App notifications** card: turn on the notifications of every app (or chosen apps) that has them switched off, in one tap. The module card and the action button show how many apps have notifications on and off.
 
 <p align="center">
   <img src="banner.webp" alt="HyperOS FCM Surgical Fix Banner" width="100%">
@@ -48,6 +49,7 @@ A **patcher** and **KernelSU WebUI controller** for Xiaomi HyperOS China ROMs th
   - **🔄 Notification Channel Sync**:
     - Batch syncs sound, vibration, lock screen visibility, and floating banners across all target app notification channels.
     - **Auto-Sync on Boot**: Automatically re-applies channel permissions after device reboots.
+  - **🔔 App Notifications**: shows how many third-party apps have notifications switched off and turns them on in one tap, or one by one. System apps are never changed. The counts also appear on the module card, and the action button lists the apps that are off.
   - **Smart Management**: 1-tap recommended apps preset, real-time app status (`ACTIVE` / `STOPPED`), 5-way filter tabs, and preset import/export.
   - **Out-of-the-Box Visibility**: Automates Lock Screen, Floating/Banner, Badge, Vibration, and Screen Wakeup settings for all installed apps.
 

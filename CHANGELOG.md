@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.3 (versionCode: 19)
+### Added
+- **App notifications card** (WebUI): many China ROM installs leave the notification permission (`POST_NOTIFICATIONS`) off for sideloaded apps, so FCM messages arrive but nothing is shown. The card shows how many third-party apps have notifications on and off, turns them all on in one tap, or one by one from a folded list. It makes the same change as the app's own settings switch. System apps are never touched, and nothing is applied on its own at boot.
+- **Action button**: lists the apps with notifications off.
+- **Module card counts**: the module description starts with "🔔 N on · 🔕 N off" (Turkish on Turkish systems), refreshed after boot, on the action button and after every change.
 ## v1.6.2 (versionCode: 18)
 ### Added
 - **Hybrid Mount support**: Hybrid Mount overlays whole `/system/framework` and `/system_ext/framework` directories for other modules, which buried the module's own single-file bind mount, so the patch never reached system_server (WebUI "Live framework: stock"). The framework is now handed to Hybrid Mount through `system/`, like mountify and NoMount, unless its `config.toml` sets this module to `ignore`.
