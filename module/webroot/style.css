@@ -930,6 +930,7 @@
         .notif-list {
             max-height: 36vh;
             max-height: 36dvh;
+            margin-top: 8px;
         }
 
         .notif-empty {
@@ -952,8 +953,4 @@
             font-size: 0.75rem;
             padding: 6px 4px;
             cursor: pointer;
-        }
-
-        .notif-list {
-            margin-top: 8px;
         }

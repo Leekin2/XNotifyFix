@@ -1344,7 +1344,8 @@ notif_update_description() {
     else
         _nd_count="🔔 ${_nd_on} on · 🔕 ${_nd_off} off"
     fi
-    awk -v d="${_nd_count} — ${_nd_base}" '/^description=/ && !done { print "description=" d; done = 1; next } { print }' \
+    # Passed through the environment: awk -v would turn backslashes into escapes.
+    XNF_DESC="${_nd_count} — ${_nd_base}" awk '/^description=/ && !done { print "description=" ENVIRON["XNF_DESC"]; done = 1; next } { print }' \
         "$_nd_prop" > "$_nd_prop.tmp" && cat "$_nd_prop.tmp" > "$_nd_prop"
     rm -f "$_nd_prop.tmp"
 }
