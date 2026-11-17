@@ -1801,8 +1801,9 @@
         const res = await execAction('notif_set', payload);
         notifBusy = false;
         if (res.success && res.data) {
-            notifOn = new Set(res.data.on || []);
-            notifOff = new Set(res.data.off || []);
+            // The reply only lists the apps it checked.
+            (res.data.on || []).forEach(pkg => { notifOff.delete(pkg); notifOn.add(pkg); });
+            (res.data.off || []).forEach(pkg => { notifOn.delete(pkg); notifOff.add(pkg); });
         } else {
             showToast(t('notif.toast.failed'));
         }

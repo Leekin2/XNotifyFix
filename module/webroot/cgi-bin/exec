@@ -1081,25 +1081,33 @@ case "$ACTION" in
             on|off) ;;
             *) echo '{"status":"error","message":"Invalid state"}'; exit 1 ;;
         esac
-        SCAN=$(notif_scan)
         if echo "$BODY" | grep -q '"scope":"all"'; then
             # Only apps that are not already in the wanted state.
+            SCAN=$(notif_scan)
             TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $2 != s { print $1 }')
         else
-            # Only listed third-party apps that can post notifications.
+            # Only listed third-party apps that can post notifications, each
+            # checked on its own: a full scan takes seconds.
             LISTED=$(echo "$BODY" | sed -n 's/.*"packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$')
-            TARGETS=$(printf '%s\n' "$LISTED" | while read -r _pkg; do
-                printf '%s\n' "$SCAN" | grep -q "^$(printf '%s' "$_pkg" | sed 's/\./\\./g') " && echo "$_pkg"
-            done)
+            SCAN=$(for _pkg in $LISTED; do notif_scan "$_pkg"; done)
+            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $2 != s { print $1 }')
         fi
         DONE=0
         FAILED=0
+        OK=" "
         for _pkg in $TARGETS; do
-            if notif_set "$_pkg" "$STATE"; then DONE=$((DONE + 1)); else FAILED=$((FAILED + 1)); fi
+            if notif_set "$_pkg" "$STATE"; then
+                DONE=$((DONE + 1))
+                OK="$OK$_pkg "
+            else
+                FAILED=$((FAILED + 1))
+            fi
         done
-        SCAN=$(notif_scan)
-        printf '%s\n' "$SCAN" | notif_update_description "$MODDIR"
-        printf '%s\n' "$SCAN" | awk -v done="$DONE" -v failed="$FAILED" '
+        # The new state of the apps checked above, without scanning again.
+        RESULT=$(printf '%s\n' "$SCAN" | XNF_OK="$OK" awk -v s="$STATE" 'NF == 2 { print $1, (index(ENVIRON["XNF_OK"], " " $1 " ") ? s : $2) }')
+        # The counts on the module card are refreshed in the background.
+        ( notif_scan | notif_update_description "$MODDIR" ) </dev/null >/dev/null 2>&1 &
+        printf '%s\n' "$RESULT" | awk -v done="$DONE" -v failed="$FAILED" '
             NF == 2 { if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\""; else off = off (off ? "," : "") "\"" $1 "\"" }
             END { printf "{\"status\":\"ok\",\"changed\":%d,\"failed\":%d,\"on\":[%s],\"off\":[%s]}\n", done, failed, on, off }'
         ;;

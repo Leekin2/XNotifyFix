@@ -1287,10 +1287,13 @@ NOTIF_PERM="android.permission.POST_NOTIFICATIONS"
 
 # Prints "<package> on|off" for every third-party app of user 0 that can post
 # notifications. Apps that never asked for the permission are left out.
+# notif_scan <package> checks only that app, which is much faster.
 notif_scan() {
     _ns_list="${TMPDIR:-/data/local/tmp}/xnf_pkgs.$$"
     pm list packages -3 --user 0 2>/dev/null | sed 's/^package://' | tr -d '\r' > "$_ns_list"
-    dumpsys package 2>/dev/null | awk -v perm="$NOTIF_PERM: granted=" '
+    # Only the "packages" section: the full dumpsys package is several MB and
+    # takes seconds to read.
+    dumpsys package ${1:-packages} 2>/dev/null | awk -v perm="$NOTIF_PERM: granted=" -v only="$1" '
         FNR == NR { user[$1] = 1; next }
         /^[^ ]/ || /^  [^ ]/ { p = ""; u = "" }
         /^  Package \[/ { p = $0; sub(/.*Package \[/, "", p); sub(/\].*/, "", p) }
@@ -1298,7 +1301,7 @@ notif_scan() {
         p != "" && u == "0" && (p in user) && index($0, perm) {
             state[p] = (index($0, "granted=true") ? "on" : "off")
         }
-        END { for (k in state) print k, state[k] }
+        END { for (k in state) if (only == "" || k == only) print k, state[k] }
     ' "$_ns_list" - | sort
     rm -f "$_ns_list"
 }
