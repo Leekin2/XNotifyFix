@@ -1729,9 +1729,10 @@
      * they are not part of the Save Changes draft. */
     let notifOn = null;
     let notifOff = null;
-    let notifFilter = 'OFF';
     let notifBusy = false;
-    let notifOffConfirmTimer = null;
+    // Apps listed while the picker is open: those that were off when it opened,
+    // so a row stays in place after its switch is turned on.
+    let notifShown = null;
 
     async function loadNotifStatus() {
         const res = await execAction('notif_status');
@@ -1745,27 +1746,35 @@
     function renderNotif() {
         const badge = document.getElementById('notifBadge');
         const list = document.getElementById('notifList');
+        const allOn = document.getElementById('btnNotifAllOn');
+        const pick = document.getElementById('btnNotifPick');
         if (!badge || !list) return;
         if (!notifOn) {
             badge.className = 'status-pill status-stopped';
             badge.textContent = t('notif.badge.unknown');
-            list.innerHTML = `<div class="notif-empty">${t('notif.unavailable')}</div>`;
+            allOn.disabled = true;
+            pick.style.display = 'none';
             return;
         }
         badge.className = 'status-pill ' + (notifOff.size ? 'status-stopped' : 'status-running');
-        badge.textContent = t('notif.badge', { on: notifOn.size, off: notifOff.size });
-        document.getElementById('countNotifOn').textContent = notifOn.size;
-        document.getElementById('countNotifOff').textContent = notifOff.size;
-        document.getElementById('tabNotifOff').classList.toggle('active', notifFilter === 'OFF');
-        document.getElementById('tabNotifOn').classList.toggle('active', notifFilter === 'ON');
+        badge.textContent = notifOff.size ? t('notif.badge', { on: notifOn.size, off: notifOff.size }) : t('notif.badge.allOn');
+        allOn.disabled = notifBusy || !notifOff.size;
+        pick.style.display = notifOff.size || notifShown ? '' : 'none';
+        pick.textContent = t(notifShown ? 'notif.pick.hide' : 'notif.pick.show');
 
-        const pkgs = [...(notifFilter === 'OFF' ? notifOff : notifOn)].sort();
-        if (!pkgs.length) {
-            list.innerHTML = `<div class="notif-empty">${t(notifFilter === 'OFF' ? 'notif.empty.off' : 'notif.empty.on')}</div>`;
+        if (!notifShown) {
+            list.style.display = 'none';
             return;
         }
-        const isOn = notifFilter === 'ON';
-        list.innerHTML = pkgs.map(pkg => `
+        list.style.display = '';
+        const pkgs = [...notifShown].sort();
+        if (!pkgs.length) {
+            list.innerHTML = `<div class="notif-empty">${t('notif.empty')}</div>`;
+            return;
+        }
+        list.innerHTML = pkgs.map(pkg => {
+            const isOn = notifOn.has(pkg);
+            return `
             <div class="app-item ${isOn ? 'selected' : ''}">
                 <div class="app-pkg-container" onclick="copyPkg(event, '${pkg}')">
                     <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
@@ -1776,11 +1785,12 @@
                         <span class="slider cyan"></span>
                     </label>
                 </div>
-            </div>`).join('');
+            </div>`;
+        }).join('');
     }
 
-    function setNotifFilter(filter) {
-        notifFilter = filter;
+    function toggleNotifList() {
+        notifShown = notifShown ? null : new Set(notifOff || []);
         renderNotif();
     }
 
@@ -1788,7 +1798,6 @@
         if (notifBusy) return null;
         notifBusy = true;
         renderNotif();
-        showToast(t('notif.toast.working'));
         const res = await execAction('notif_set', payload);
         notifBusy = false;
         if (res.success && res.data) {
@@ -1806,37 +1815,9 @@
         if (data) showToast(t(enable ? 'notif.toast.oneOn' : 'notif.toast.oneOff', { pkg }));
     }
 
-    async function notifSetAll(state) {
-        const btn = document.getElementById('btnNotifAllOff');
-        // Turning everything off needs a second tap within a few seconds.
-        if (state === 'off' && !notifOffConfirmTimer) {
-            btn.textContent = t('notif.act.allOffConfirm');
-            btn.classList.add('btn-confirm');
-            notifOffConfirmTimer = setTimeout(() => {
-                notifOffConfirmTimer = null;
-                btn.textContent = t('notif.act.allOff');
-                btn.classList.remove('btn-confirm');
-            }, 4000);
-            return;
-        }
-        if (notifOffConfirmTimer) {
-            clearTimeout(notifOffConfirmTimer);
-            notifOffConfirmTimer = null;
-            btn.textContent = t('notif.act.allOff');
-            btn.classList.remove('btn-confirm');
-        }
-        const data = await notifApply({ state, scope: 'all' });
-        if (data) showToast(t(state === 'on' ? 'notif.toast.allOn' : 'notif.toast.allOff', { n: data.changed }));
-    }
-
-    async function notifEnableRecommended() {
-        if (!notifOff) return;
-        const pkgs = [...notifOff].filter(isCriticalApp);
-        if (!pkgs.length) {
-            showToast(t('notif.toast.noneRecommended'));
-            return;
-        }
-        const data = await notifApply({ state: 'on', packages: pkgs });
+    async function notifAllOn() {
+        showToast(t('notif.toast.working'));
+        const data = await notifApply({ state: 'on', scope: 'all' });
         if (data) showToast(t('notif.toast.allOn', { n: data.changed }));
     }
 

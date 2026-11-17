@@ -939,7 +939,21 @@
             font-size: 0.75rem;
         }
 
-        .btn.btn-confirm {
-            border-color: var(--accent-rose);
-            color: var(--accent-rose);
+        .notif-actions {
+            margin-top: 8px;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .notif-pick {
+            background: none;
+            border: none;
+            color: var(--text-muted);
+            font-size: 0.75rem;
+            padding: 6px 4px;
+            cursor: pointer;
+        }
+
+        .notif-list {
+            margin-top: 8px;
         }

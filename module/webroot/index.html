@@ -158,22 +158,14 @@
             <span id="notifBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
-        <div class="mode-desc" data-i18n="notif.desc">Apps whose notifications are switched off show nothing, even when their messages arrive. Turn them on here instead of one by one in Settings. System apps are never changed.</div>
+        <div class="mode-desc" data-i18n="notif.desc">Apps with notifications switched off show nothing, even when their messages arrive.</div>
 
-        <div class="action-row" style="margin-top: 8px;">
-            <button class="btn btn-recommend" onclick="notifEnableRecommended()" data-i18n="notif.act.recommended">⭐ Turn On Recommended</button>
-            <button class="btn btn-accent" id="btnNotifAllOn" onclick="notifSetAll('on')" data-i18n="notif.act.allOn">🔔 Turn All On</button>
-            <button class="btn" id="btnNotifAllOff" onclick="notifSetAll('off')" data-i18n="notif.act.allOff">🔕 Turn All Off</button>
+        <div class="action-row notif-actions">
+            <button class="btn btn-accent" id="btnNotifAllOn" onclick="notifAllOn()" data-i18n="notif.act.allOn">🔔 Turn All On</button>
+            <button class="notif-pick" id="btnNotifPick" onclick="toggleNotifList()" data-i18n="notif.pick.show">Choose apps ▾</button>
         </div>
 
-        <div class="filter-tabs">
-            <button class="filter-tab active" id="tabNotifOff" onclick="setNotifFilter('OFF')"><span data-i18n="notif.tab.off">Off</span> (<span id="countNotifOff">&minus;</span>)</button>
-            <button class="filter-tab" id="tabNotifOn" onclick="setNotifFilter('ON')"><span data-i18n="notif.tab.on">On</span> (<span id="countNotifOn">&minus;</span>)</button>
-        </div>
-
-        <div class="app-list notif-list" id="notifList">
-            <div class="skeleton skeleton-text" style="width: 60%; height: 11px; margin: 8px auto;"></div>
-        </div>
+        <div class="app-list notif-list" id="notifList" style="display: none;"></div>
     </div>
 
     <!-- App Filter Manager Card -->
