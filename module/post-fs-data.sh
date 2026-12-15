@@ -24,32 +24,67 @@ fi
 # A re-patch cannot survive a reboot, so a running flag found this early was
 # left behind by one that was killed. Drop it, or the module would report
 # "re-patching" forever and refuse to start a new attempt.
-if [ -f "$MODDIR/repatch_running" ]; then
-    rm -f "$MODDIR/repatch_running"
+if [ -f "$MODDIR/repatch_running" ] || [ -d "$MODDIR/.repatch.lock" ]; then
+    rm -rf "$MODDIR/repatch_running" "$MODDIR/.repatch.lock" 2>/dev/null
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] previous re-patch was interrupted by a reboot" >> "$MODDIR/repatch.log"
+fi
+
+# Keep repatch.log bounded (last 500 lines) so it never grows unboundedly across reboots.
+if [ -f "$MODDIR/repatch.log" ]; then
+    _log_lines=$(wc -l < "$MODDIR/repatch.log" 2>/dev/null | tr -cd '0-9')
+    if [ "${_log_lines:-0}" -gt 500 ]; then
+        tail -n 500 "$MODDIR/repatch.log" > "$MODDIR/repatch.log.tmp.$$" 2>/dev/null && \
+            mv -f "$MODDIR/repatch.log.tmp.$$" "$MODDIR/repatch.log" 2>/dev/null || \
+            rm -f "$MODDIR/repatch.log.tmp.$$" 2>/dev/null
+    fi
 fi
 
 # Ensure skip_mount is always enforced so root managers (KernelSU/APatch/Magisk)
 # never auto-mount disk directories into the global namespace.
 touch "$MODDIR/skip_mount"
 
+# Sourced helpers (e.g. get_rom_fingerprint, live_miui_services, _aot_sync, forget_aot_cache)
+[ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
+
+# Helper to drop our staged $MODDIR/system overlay dir without touching legacy
+# installs whose published jars actually live inside $MODDIR/system/.
+cleanup_staged_system_dir() {
+    if [ -f "$MODDIR/framework/services.jar" ] && [ -f "$MODDIR/framework/miui-services.jar" ]; then
+        rm -rf "$MODDIR/system" 2>/dev/null
+    fi
+}
+
+# Helper to purge archived AOT cache and patched dalvik-cache artifacts when
+# falling back to stock framework (boot-loop guard trip or post-OTA mismatch).
+cleanup_aot_leftovers() {
+    if command -v forget_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
+        for _aot_isa_dir in "$MODDIR"/cache/*/; do
+            [ -d "$_aot_isa_dir" ] || continue
+            forget_aot_cache "$MODDIR/cache" "$(basename "$_aot_isa_dir")"
+        done
+    fi
+    rm -f /data/dalvik-cache/*/*@framework@services.jar@classes.* 2>/dev/null
+    rm -f /data/dalvik-cache/*/*@framework@miui-services.jar@classes.* 2>/dev/null
+}
+
 # Boot-loop guard. service.sh deletes boot_attempts once sys.boot_completed=1, so
 # a count that is still here means the previous boots never reached the home
 # screen with the patched framework. After two such boots in a row, boot stock
-# (nothing mounted) and disable the module, so a phone is never stuck in a loop
-# waiting for the user to find Safe Mode.
+# (nothing mounted), drop staged overlay/AOT leftovers, and disable the module,
+# so a phone is never stuck in a loop waiting for the user to find Safe Mode.
+# Note: the counter is only incremented further below, right before we actually
+# mount or delegate the patched framework (never on OTA mismatch or missing jars).
 _attempts=$(cat "$MODDIR/boot_attempts" 2>/dev/null | tr -cd '0-9')
 _attempts=${_attempts:-0}
 if [ "$_attempts" -ge 2 ]; then
     rm -f "$MODDIR/boot_attempts"
+    cleanup_staged_system_dir
+    cleanup_aot_leftovers
     touch "$MODDIR/disable"
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR/disable" "$MODDIR"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] boot-loop guard: $_attempts boots did not complete with the patched framework; module disabled, booting stock" >> "$MODDIR/repatch.log"
     exit 0
 fi
-echo $((_attempts + 1)) > "$MODDIR/boot_attempts" 2>/dev/null
-
-# Sourced helpers (e.g. get_rom_fingerprint, live_miui_services)
-[ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 
 # 2. Firmware Change Guard (OTA safety)
 # The patched jars are built against one specific firmware build. After an OTA
@@ -73,6 +108,8 @@ else
 fi
 
 if [ "$MATCH_OK" -ne 1 ]; then
+    cleanup_staged_system_dir
+    cleanup_aot_leftovers
     touch "$MODDIR/repatch_pending"
     rm -f "$MODDIR/repatch_reboot"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] firmware changed or unverified ($STORED_FP -> $CURRENT_FP): module not mounted, re-patch pending" >> "$MODDIR/repatch.log"
@@ -109,7 +146,7 @@ mount_stealth_jar() {
     _sz=$(wc -c < "$_src" 2>/dev/null || echo 0)
     [ "$_sz" -gt 1000000 ] || return 1
 
-    TMP_DIR="/dev/.fcm_stage_${$}_$(date +%s%N 2>/dev/null || echo $$)"
+    TMP_DIR="/dev/.fcm_stage_${$}_${_name}"
     mkdir -p "$TMP_DIR" || return 1
     if ! mount -t tmpfs -o mode=0755,size=100M fcm_stage "$TMP_DIR" 2>/dev/null; then
         rm -rf "$TMP_DIR" 2>/dev/null
@@ -138,8 +175,9 @@ mount_stealth_jar() {
     fi
 
     # Staging succeeded: validate any existing mount before replacing
-    _existing_src=$(awk -v tgt="$_dst" '
+    _existing_info=$(awk -v tgt="$_dst" '
         $5 == tgt {
+            r = $4;
             for (i = 6; i <= NF; i++) {
                 if ($i == "-") {
                     src = $(i+2);
@@ -147,20 +185,30 @@ mount_stealth_jar() {
                 }
             }
         }
-        END { if (src != "") print src; }
+        END { if (src != "") print src, r; }
     ' /proc/self/mountinfo 2>/dev/null)
-    if [ -n "$_existing_src" ]; then
+    if [ -n "$_existing_info" ]; then
+        _existing_src="${_existing_info%% *}"
+        _existing_root="${_existing_info#* }"
+        _owned_mount=0
         case "$_existing_src" in
             fcm_stage|"$MODDIR"/*|/data/adb/modules/fcm_notification_fix/*|/data/adb/modules_update/fcm_notification_fix/*)
-                umount "$_dst" 2>/dev/null || umount -l "$_dst" 2>/dev/null || true
-                ;;
-            *)
-                # Foreign module mount detected on target: abort to avoid detaching or clobbering other modules
-                umount -l "$TMP_DIR" 2>/dev/null || true
-                rm -rf "$TMP_DIR" 2>/dev/null
-                return 1
+                _owned_mount=1
                 ;;
         esac
+        case "$_existing_root" in
+            /adb/modules/fcm_notification_fix/*|/adb/modules_update/fcm_notification_fix/*)
+                _owned_mount=1
+                ;;
+        esac
+        if [ "$_owned_mount" -eq 1 ]; then
+            umount "$_dst" 2>/dev/null || umount -l "$_dst" 2>/dev/null || true
+        else
+            # Foreign module mount detected on target: abort to avoid detaching or clobbering other modules
+            umount -l "$TMP_DIR" 2>/dev/null || true
+            rm -rf "$TMP_DIR" 2>/dev/null
+            return 1
+        fi
     fi
 
     if ! mount -o bind "$_staged" "$_dst" 2>/dev/null; then
@@ -229,6 +277,12 @@ if [ -z "$SERVICES_SRC" ] || [ ! -f "$SERVICES_SRC" ] || [ ! -e "$SERVICES_DST" 
     exit 0
 fi
 
+# Only count this boot against the boot-loop guard now that firmware matched and
+# valid patched jars are about to be served; flush to disk so a sudden crash
+# still records the attempt.
+echo $((_attempts + 1)) > "$MODDIR/boot_attempts" 2>/dev/null
+command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR/boot_attempts" "$MODDIR"
+
 # 3a. Prefer handing the mount to a skip_mount-respecting metamodule (mountify,
 #     or NoMount, which redirects the paths in the VFS without any mount).
 # Its OverlayFS mounts show a clean /mnt/vendor source with no /adb/modules token
@@ -269,6 +323,12 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
             if mkdir -p "$MODDIR/system/${_srv_rel%/*}" "$MODDIR/system/${_miui_rel%/*}" 2>/dev/null && \
                ln -f "$SERVICES_SRC" "$MODDIR/system/$_srv_rel" 2>/dev/null && \
                ln -f "$MIUI_SRC" "$MODDIR/system/$_miui_rel" 2>/dev/null; then
+                # Ensure staged directories and hardlinked jars carry clean system_file
+                # permissions & SELinux contexts for OverlayFS / NoMount consumers.
+                find "$MODDIR/system" -type d -exec chmod 0755 {} + 2>/dev/null || true
+                find "$MODDIR/system" -type d -exec chcon u:object_r:system_file:s0 {} + 2>/dev/null || true
+                chmod 0644 "$MODDIR/system/$_srv_rel" "$MODDIR/system/$_miui_rel" 2>/dev/null || true
+                chcon u:object_r:system_file:s0 "$MODDIR/system/$_srv_rel" "$MODDIR/system/$_miui_rel" 2>/dev/null || true
                 _staged=1
             else
                 rm -rf "$MODDIR/system"

@@ -2,26 +2,31 @@ package com.hyperos.fcm.patcher.test;
 
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcode;
-import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
+import com.android.tools.smali.dexlib2.iface.reference.StringReference;
 import com.hyperos.fcm.patcher.common.LinkageVerifier;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Automated Multi-ROM Integration Test Runner for FCM Bytecode Patcher.
+ * Automated Multi-ROM Integration Test Runner for XNotifyFix Bytecode Patcher.
  * Verifies patcher execution, transactional commit, 4-byte DEX alignment,
- * bytecode linkage & register safety, and semantic hook invariants.
+ * bytecode linkage & register safety (with ported-ROM stock duplicate tolerance),
+ * and semantic hook invariants across all vectors (V1-V5, V7, V8 non-regression,
+ * V9, V14, V17-V20, and isGmsApp).
  */
 public class PatcherIntegrationTest {
 
@@ -40,7 +45,7 @@ public class PatcherIntegrationTest {
 
     public static void main(String[] args) {
         System.out.println("=================================================");
-        System.out.println("  Universal FCM Patcher Automated Test Suite     ");
+        System.out.println("  XNotifyFix Multi-ROM Automated Test Suite      ");
         System.out.println("=================================================");
 
         String fixturesPath = args.length > 0 ? args[0] : "tests/fixtures";
@@ -69,6 +74,9 @@ public class PatcherIntegrationTest {
             String fixtureName = fixturesDir.exists() && fixDir.getAbsolutePath().startsWith(fixturesDir.getAbsolutePath()) ?
                 fixDir.getAbsolutePath().substring(fixturesDir.getAbsolutePath().length()).replaceAll("^[\\\\/]+", "") :
                 fixDir.getName();
+            if (fixtureName.isEmpty()) {
+                fixtureName = fixDir.getName();
+            }
 
             File servicesSrc = new File(fixDir, "services.jar");
             File miuiServicesSrc = new File(fixDir, "miui-services.jar");
@@ -129,6 +137,7 @@ public class PatcherIntegrationTest {
         }
         File[] children = dir.listFiles();
         if (children != null) {
+            Arrays.sort(children);
             for (File c : children) {
                 if (c.isDirectory()) {
                     discoverFixturesRecursively(c, accumulator);
@@ -137,13 +146,32 @@ public class PatcherIntegrationTest {
         }
     }
 
+    private static String extractJsonString(String json, String key) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    private static String extractJsonIntOrString(String json, String key) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"?([0-9]+)\"?").matcher(json);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    private static String normalizeOsArg(String rawOs, int sdk) {
+        if (rawOs != null && !rawOs.isEmpty()) {
+            String lower = rawOs.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("miui")) return "miui14";
+            if (lower.startsWith("hyperos")) return "hyperos";
+        }
+        return sdk == 33 ? "miui14" : "hyperos";
+    }
+
     private static TestResult runFixtureTest(String archetypeId, File servicesSrc, File miuiServicesSrc, File patcherJar, File stageOut) {
         TestResult tr = new TestResult();
         tr.archetypeId = archetypeId;
 
         try {
-            // Infer OS profile arguments from directory path
-            String osArg = "hyperos3";
+            // Infer fallback OS profile from directory path, then override with version.json
+            String osArg = "hyperos";
             String regionArg = "cn";
             String sdkArg = "36";
 
@@ -152,7 +180,7 @@ public class PatcherIntegrationTest {
                 regionArg = "global";
                 sdkArg = "33";
             } else if (archetypeId.contains("OS4") || archetypeId.contains("hyperos4")) {
-                osArg = "hyperos4";
+                osArg = "hyperos";
                 regionArg = "cn";
                 sdkArg = "37";
             }
@@ -161,16 +189,36 @@ public class PatcherIntegrationTest {
             if (versionMeta.exists()) {
                 try {
                     String meta = new String(java.nio.file.Files.readAllBytes(versionMeta.toPath()), StandardCharsets.UTF_8);
-                    if (meta.contains("\"sdk\": 37") || meta.contains("\"sdk\": \"37\"")) {
-                        sdkArg = "37";
-                        osArg = "hyperos4";
+                    String metaSdk = extractJsonIntOrString(meta, "sdk");
+                    String metaOs = extractJsonString(meta, "os");
+                    String metaRegion = extractJsonString(meta, "region");
+
+                    if (metaSdk != null && !metaSdk.isEmpty()) {
+                        sdkArg = metaSdk;
                     }
-                    if (meta.contains("\"os\": \"hyperos4\"")) {
-                        osArg = "hyperos4";
+                    int parsedSdk = 36;
+                    try {
+                        parsedSdk = Integer.parseInt(sdkArg);
+                    } catch (NumberFormatException ignored) {}
+
+                    if (metaOs != null && !metaOs.isEmpty()) {
+                        osArg = normalizeOsArg(metaOs, parsedSdk);
+                    } else if (metaSdk != null) {
+                        osArg = parsedSdk == 33 ? "miui14" : "hyperos";
+                    }
+
+                    if (metaRegion != null && !metaRegion.isEmpty()) {
+                        regionArg = metaRegion.toLowerCase(Locale.ROOT);
                     }
                 } catch (Exception ignored) {
                 }
             }
+
+            int sdkInt = 36;
+            try {
+                sdkInt = Integer.parseInt(sdkArg);
+            } catch (NumberFormatException ignored) {}
+            boolean isHyperos = "hyperos".equalsIgnoreCase(osArg) || sdkInt >= 34;
 
             // Execute patcher via Java sub-process
             List<String> cmd = new ArrayList<>();
@@ -200,10 +248,27 @@ public class PatcherIntegrationTest {
 
             File patchedServices = new File(stageOut, "services.jar");
             File patchedMiuiServices = new File(stageOut, "miui-services.jar");
+            File patchReport = new File(stageOut, "patch_report.json");
 
             if (!patchedServices.exists() || !patchedMiuiServices.exists()) {
                 tr.patchSuccess = false;
                 tr.details += "Output JARs missing. ";
+                return tr;
+            }
+            if (!patchReport.exists() || patchReport.length() == 0) {
+                tr.patchSuccess = false;
+                tr.details += "patch_report.json missing or empty. ";
+                return tr;
+            }
+            String reportJson = new String(java.nio.file.Files.readAllBytes(patchReport.toPath()), StandardCharsets.UTF_8).trim();
+            if (!reportJson.startsWith("{") || !reportJson.endsWith("}")
+                    || !reportJson.contains("\"strategy\"")
+                    || !reportJson.contains("\"vectors\"")
+                    || !reportJson.contains("\"v1\"")
+                    || !reportJson.contains("\"v9\"")
+                    || !reportJson.contains("\"v21\"")) {
+                tr.patchSuccess = false;
+                tr.details += "patch_report.json malformed or missing required keys. ";
                 return tr;
             }
 
@@ -213,15 +278,15 @@ public class PatcherIntegrationTest {
                 tr.details += "DEX alignment/storage check failed (SIGBUS risk on ART). ";
             }
 
-            // Verify Bytecode Linkage, Register Bounds, Duplicate Classes, and 64K Tables
-            tr.linkageVerified = LinkageVerifier.verifyJarLinkage(patchedServices, "Lcom/android/server/am/FcmWakeFilter") &&
-                                 LinkageVerifier.verifyJarLinkage(patchedMiuiServices, "Lcom/android/server/am/FcmWakeFilter");
+            // Verify Bytecode Linkage, Register Bounds, Stock-Aware Duplicate Classes, and 64K Tables
+            tr.linkageVerified = LinkageVerifier.verifyJarLinkage(patchedServices, "Lcom/android/server/am/FcmWakeFilter", servicesSrc) &&
+                                 LinkageVerifier.verifyJarLinkage(patchedMiuiServices, "Lcom/android/server/am/FcmWakeFilter", miuiServicesSrc);
             if (!tr.linkageVerified) {
                 tr.details += "Bytecode linkage/structural integrity check failed. ";
             }
 
             // Verify Semantic Vector Hook Invariants
-            tr.semanticVerified = verifySemanticInvariants(patchedServices, patchedMiuiServices, archetypeId, tr);
+            tr.semanticVerified = verifySemanticInvariants(patchedServices, patchedMiuiServices, miuiServicesSrc, isHyperos, tr);
             if (!tr.semanticVerified) {
                 tr.details += "Semantic vector verification failed. ";
             }
@@ -234,44 +299,140 @@ public class PatcherIntegrationTest {
         return tr;
     }
 
-    private static boolean verifySemanticInvariants(File servicesJar, File miuiServicesJar, String archetypeId, TestResult tr) {
+    private static boolean readsIsInternationalBuild(Method m) {
+        if (m.getImplementation() == null) return false;
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if (ins instanceof ReferenceInstruction) {
+                Reference ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof FieldReference) {
+                    FieldReference fr = (FieldReference) ref;
+                    if ("IS_INTERNATIONAL_BUILD".equals(fr.getName()) && fr.getDefiningClass().contains("Build")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsLiteralOne(Method m) {
+        if (m.getImplementation() == null) return false;
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if ((ins.getOpcode() == Opcode.CONST_4 || ins.getOpcode() == Opcode.CONST_16)
+                    && ins instanceof NarrowLiteralInstruction
+                    && ((NarrowLiteralInstruction) ins).getNarrowLiteral() == 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsString(Method m, String value) {
+        if (m.getImplementation() == null) return false;
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if (ins instanceof ReferenceInstruction) {
+                Reference ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof StringReference && value.equals(((StringReference) ref).getString())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean callsFcmFilter(Method m, String... methodNames) {
+        if (m.getImplementation() == null) return false;
+        Set<String> allowed = new HashSet<>(Arrays.asList(methodNames));
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if (ins instanceof ReferenceInstruction) {
+                Reference ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof MethodReference) {
+                    MethodReference mr = (MethodReference) ref;
+                    if ("Lcom/android/server/am/FcmWakeFilter;".equals(mr.getDefiningClass())
+                            && (allowed.isEmpty() || allowed.contains(mr.getName()))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<String> getPolicyManagerClinitOpcodes(File miuiJar) throws IOException {
+        List<String> sig = new ArrayList<>();
+        MultiDexContainer<? extends DexBackedDexFile> c = DexFileFactory.loadDexContainer(miuiJar, null);
+        for (String entry : c.getDexEntryNames()) {
+            DexBackedDexFile df = c.getEntry(entry).getDexFile();
+            for (ClassDef cd : df.getClasses()) {
+                if ("Lcom/miui/server/greeze/PolicyManager;".equals(cd.getType())) {
+                    for (Method m : cd.getMethods()) {
+                        if ("<clinit>".equals(m.getName()) && m.getImplementation() != null) {
+                            for (Instruction ins : m.getImplementation().getInstructions()) {
+                                sig.add(ins.getOpcode().name);
+                            }
+                            return sig;
+                        }
+                    }
+                }
+            }
+        }
+        return sig;
+    }
+
+    private static boolean verifySemanticInvariants(File servicesJar, File miuiServicesJar, File stockMiuiServicesJar,
+                                                    boolean isHyperos, TestResult tr) {
         try {
             MultiDexContainer<? extends DexBackedDexFile> servicesContainer =
-                DexFileFactory.loadDexContainer(servicesJar, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(servicesJar, null);
             MultiDexContainer<? extends DexBackedDexFile> miuiContainer =
-                DexFileFactory.loadDexContainer(miuiServicesJar, Opcodes.getDefault());
-
-            boolean isHyperos = archetypeId.contains("OS") || archetypeId.contains("WNVCNXM") ||
-                                archetypeId.contains("WOKCNXM") || archetypeId.contains("WOLCNXM");
+                DexFileFactory.loadDexContainer(miuiServicesJar, null);
 
             boolean foundVector1 = false;
             boolean foundVector2 = false;
             boolean foundVector3 = false;
             boolean foundVector4 = false;
+            boolean hasNotifAttention = false;
+            boolean foundVector5 = false;
+            boolean foundVector7 = false;
+            boolean hasPlaySound = false;
+            boolean foundVector14 = false;
+            boolean hasAurogonFilter = false;
+            boolean foundVector9 = false;
+            boolean hasIsGmsApp = false;
+            boolean foundIsGmsAppStub = false;
             boolean foundVector17 = false;
             boolean foundVector18 = false;
             boolean foundVector19 = false;
+            boolean hasForceStopEnable = false;
+            boolean foundVector20 = false;
+            boolean foundVector21 = false;
 
             // Check services.jar
             for (String entry : servicesContainer.getDexEntryNames()) {
                 DexBackedDexFile df = servicesContainer.getEntry(entry).getDexFile();
                 for (ClassDef cd : df.getClasses()) {
                     String type = cd.getType();
-                    if (type.equals("Lcom/android/server/am/BroadcastController;") || type.equals("Lcom/android/server/am/ActivityManagerService;")) {
+                    if ("Lcom/android/server/am/BroadcastController;".equals(type)
+                            || "Lcom/android/server/am/ActivityManagerService;".equals(type)) {
                         for (Method m : cd.getMethods()) {
-                            if (m.getName().startsWith("broadcastIntentLocked") && m.getImplementation() != null) {
-                                for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins instanceof ReferenceInstruction) {
-                                        Reference ref = ((ReferenceInstruction) ins).getReference();
-                                        if (ref instanceof MethodReference) {
-                                            MethodReference mr = (MethodReference) ref;
-                                            if (mr.getDefiningClass().equals("Lcom/android/server/am/FcmWakeFilter;") &&
-                                                (mr.getName().equals("applyFlags") || mr.getName().equals("shouldAllowFcmBroadcast"))) {
-                                                foundVector1 = true;
-                                                break;
-                                            }
-                                        }
-                                    }
+                            if (m.getName().startsWith("broadcastIntentLocked")
+                                    && callsFcmFilter(m, "applyFlags", "shouldAllowFcmBroadcast")) {
+                                foundVector1 = true;
+                            }
+                        }
+                    } else if ("Lcom/android/server/notification/NotificationAttentionHelper;".equals(type)) {
+                        hasNotifAttention = true;
+                        for (Method m : cd.getMethods()) {
+                            if ("shouldMuteNotificationLocked".equals(m.getName())
+                                    && callsFcmFilter(m, "shouldSuppressGrouping", "filterAlertRateLimited")) {
+                                foundVector5 = true;
+                            } else if ("buzzBeepBlinkLocked".equals(m.getName())
+                                    && callsFcmFilter(m, "shouldCancelEffectsOnUpdate")) {
+                                foundVector7 = true;
+                            } else if ("playSound".equals(m.getName()) && m.getImplementation() != null) {
+                                hasPlaySound = true;
+                                if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
+                                    foundVector14 = true;
                                 }
                             }
                         }
@@ -285,92 +446,124 @@ public class PatcherIntegrationTest {
                 for (ClassDef cd : df.getClasses()) {
                     String type = cd.getType();
 
-                    // Vector 2 & 3: GreezeManagerService
-                    if (type.equals("Lcom/miui/server/greeze/GreezeManagerService;")) {
+                    // Vector 2, Vector 3 & isGmsApp: GreezeManagerService
+                    if ("Lcom/miui/server/greeze/GreezeManagerService;".equals(type)) {
                         for (Method m : cd.getMethods()) {
-                            if ((m.getName().equals("isAllowBroadcast") || m.getName().equals("isNeedAllowRequest")) && m.getImplementation() != null) {
-                                for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins instanceof ReferenceInstruction) {
-                                        Reference ref = ((ReferenceInstruction) ins).getReference();
-                                        if (ref instanceof MethodReference && ((MethodReference) ref).getDefiningClass().equals("Lcom/android/server/am/FcmWakeFilter;")) {
-                                            foundVector2 = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if (m.getName().equals("triggerGMSLimitAction") && m.getImplementation() != null) {
+                            if (("isAllowBroadcast".equals(m.getName()) || "isNeedAllowRequest".equals(m.getName()))
+                                    && callsFcmFilter(m)) {
+                                foundVector2 = true;
+                            } else if ("triggerGMSLimitAction".equals(m.getName()) && m.getImplementation() != null) {
                                 Iterator<? extends Instruction> it = m.getImplementation().getInstructions().iterator();
                                 if (it.hasNext() && it.next().getOpcode() == Opcode.RETURN_VOID) {
                                     foundVector3 = true;
+                                }
+                            } else if ("isGmsApp".equals(m.getName()) && "Z".equals(m.getReturnType())
+                                    && m.getImplementation() != null) {
+                                hasIsGmsApp = true;
+                                Iterator<? extends Instruction> it = m.getImplementation().getInstructions().iterator();
+                                if (it.hasNext()) {
+                                    Instruction first = it.next();
+                                    if (first.getOpcode() == Opcode.CONST_4
+                                            && first instanceof NarrowLiteralInstruction
+                                            && ((NarrowLiteralInstruction) first).getNarrowLiteral() == 0
+                                            && it.hasNext() && it.next().getOpcode() == Opcode.RETURN) {
+                                        foundIsGmsAppStub = true;
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Vector 4: AutoStart C2DM Permission Bypass
-                    if (type.equals("Lcom/android/server/am/BroadcastQueueModernStubImpl;") || type.equals("Lcom/android/server/am/BroadcastQueueImpl;")) {
+                    // Vector 9: AurogonFilterManager.filter(I, String, I)Z -> FcmWakeFilter.shouldShieldFromFreeze
+                    if ("Lcom/miui/server/greeze/AurogonFilterManager;".equals(type)) {
                         for (Method m : cd.getMethods()) {
-                            if (m.getName().equals("checkApplicationAutoStart") && m.getImplementation() != null) {
+                            List<? extends CharSequence> params = m.getParameterTypes();
+                            if ("filter".equals(m.getName()) && "Z".equals(m.getReturnType())
+                                    && params.size() == 3
+                                    && "I".equals(params.get(0).toString())
+                                    && "Ljava/lang/String;".equals(params.get(1).toString())
+                                    && "I".equals(params.get(2).toString())
+                                    && m.getImplementation() != null) {
+                                hasAurogonFilter = true;
+                                boolean callsShield = callsFcmFilter(m, "shouldShieldFromFreeze");
+                                boolean hasReasonWrite = false;
                                 for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins.getOpcode() == Opcode.CONST_4 && ins instanceof OneRegisterInstruction) {
-                                        foundVector4 = true;
-                                        break;
+                                    if (ins instanceof ReferenceInstruction) {
+                                        Reference ref = ((ReferenceInstruction) ins).getReference();
+                                        if (ref instanceof FieldReference
+                                                && "mContinueReason".equals(((FieldReference) ref).getName())) {
+                                            hasReasonWrite = true;
+                                            break;
+                                        }
                                     }
+                                }
+                                if (callsShield && hasReasonWrite) {
+                                    foundVector9 = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Vector 4: AutoStart C2DM Permission Bypass (must NOT still read IS_INTERNATIONAL_BUILD)
+                    if ("Lcom/android/server/am/BroadcastQueueModernStubImpl;".equals(type)
+                            || "Lcom/android/server/am/BroadcastQueueImpl;".equals(type)) {
+                        for (Method m : cd.getMethods()) {
+                            if ("checkApplicationAutoStart".equals(m.getName()) && m.getImplementation() != null) {
+                                if (!readsIsInternationalBuild(m)
+                                        && (containsLiteralOne(m) || containsString(m, "com.google.android.c2dm.intent.RECEIVE"))) {
+                                    foundVector4 = true;
                                 }
                             }
                         }
                     }
 
                     // Vector 17: ActivityManagerServiceImpl.checkRunningCompatibility
-                    if (type.equals("Lcom/android/server/am/ActivityManagerServiceImpl;")) {
+                    if ("Lcom/android/server/am/ActivityManagerServiceImpl;".equals(type)) {
                         for (Method m : cd.getMethods()) {
-                            if (m.getName().equals("checkRunningCompatibility") && m.getImplementation() != null) {
-                                for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins instanceof ReferenceInstruction) {
-                                        Reference ref = ((ReferenceInstruction) ins).getReference();
-                                        if (ref instanceof MethodReference) {
-                                            MethodReference mr = (MethodReference) ref;
-                                            if (mr.getDefiningClass().equals("Lcom/android/server/am/FcmWakeFilter;") && mr.getName().equals("shouldAllowRunningCompatibility")) {
-                                                foundVector17 = true;
-                                                break;
-                                            }
-                                        }
-                                    }
+                            if ("checkRunningCompatibility".equals(m.getName())
+                                    && callsFcmFilter(m, "shouldAllowRunningCompatibility")) {
+                                foundVector17 = true;
+                            }
+                        }
+                    }
+
+                    // Vector 18 & optional Vector 21: NotificationManagerServiceImpl / NotificationFilterHelper
+                    if ("Lcom/android/server/notification/NotificationManagerServiceImpl;".equals(type)
+                            || "Lcom/android/server/notification/NotificationFilterHelper;".equals(type)) {
+                        for (Method m : cd.getMethods()) {
+                            if ("checkFullScreenIntent".equals(m.getName())
+                                    && callsFcmFilter(m, "shouldBypassFullScreenIntent")) {
+                                foundVector18 = true;
+                            }
+                            if (callsFcmFilter(m, "shouldPreventFold")) {
+                                foundVector21 = true;
+                            }
+                        }
+                    }
+
+                    // Vector 19: AlarmManagerServiceStubImpl.init (must NOT still read IS_INTERNATIONAL_BUILD)
+                    if ("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;".equals(type)) {
+                        for (Method m : cd.getMethods()) {
+                            if ("init".equals(m.getName()) && m.getImplementation() != null) {
+                                if (!readsIsInternationalBuild(m) && containsLiteralOne(m)) {
+                                    foundVector19 = true;
                                 }
                             }
                         }
                     }
 
-                    // Vector 18: NotificationManagerServiceImpl.checkFullScreenIntent
-                    if (type.equals("Lcom/android/server/notification/NotificationManagerServiceImpl;")) {
+                    // Vector 20: ProcessManagerService.isForceStopEnable(ProcessRecord, int)Z
+                    if ("Lcom/android/server/am/ProcessManagerService;".equals(type)) {
                         for (Method m : cd.getMethods()) {
-                            if (m.getName().equals("checkFullScreenIntent") && m.getImplementation() != null) {
-                                for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins instanceof ReferenceInstruction) {
-                                        Reference ref = ((ReferenceInstruction) ins).getReference();
-                                        if (ref instanceof MethodReference) {
-                                            MethodReference mr = (MethodReference) ref;
-                                            if (mr.getDefiningClass().equals("Lcom/android/server/am/FcmWakeFilter;") && mr.getName().equals("shouldBypassFullScreenIntent")) {
-                                                foundVector18 = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Vector 19: AlarmManagerServiceStubImpl.init
-                    if (type.equals("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;")) {
-                        for (Method m : cd.getMethods()) {
-                            if (m.getName().equals("init") && m.getImplementation() != null) {
-                                for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins.getOpcode() == Opcode.CONST_4 && ins instanceof OneRegisterInstruction) {
-                                        foundVector19 = true;
-                                        break;
-                                    }
+                            List<? extends CharSequence> params = m.getParameterTypes();
+                            if ("isForceStopEnable".equals(m.getName()) && "Z".equals(m.getReturnType())
+                                    && params.size() == 2
+                                    && "Lcom/android/server/am/ProcessRecord;".equals(params.get(0).toString())
+                                    && "I".equals(params.get(1).toString())
+                                    && m.getImplementation() != null) {
+                                hasForceStopEnable = true;
+                                if (callsFcmFilter(m, "shouldKeepNotificationsOnClean")) {
+                                    foundVector20 = true;
                                 }
                             }
                         }
@@ -378,15 +571,48 @@ public class PatcherIntegrationTest {
                 }
             }
 
-            boolean ok = foundVector1 && foundVector2 && foundVector4;
-            if (isHyperos) {
-                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19;
+            // Vector 8 non-regression: PolicyManager.<clinit> must remain stock (CN_MODEL preserved)
+            boolean v8Preserved = true;
+            if (isHyperos && stockMiuiServicesJar != null && stockMiuiServicesJar.exists()) {
+                List<String> stockPm = getPolicyManagerClinitOpcodes(stockMiuiServicesJar);
+                List<String> patchedPm = getPolicyManagerClinitOpcodes(miuiServicesJar);
+                v8Preserved = stockPm.equals(patchedPm);
             }
 
+            boolean ok = foundVector1 && foundVector2 && foundVector4;
+            if (isHyperos) {
+                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved;
+                if (hasNotifAttention) {
+                    ok = ok && foundVector5 && foundVector7;
+                }
+                if (hasAurogonFilter) {
+                    ok = ok && foundVector9;
+                }
+                if (hasIsGmsApp) {
+                    ok = ok && foundIsGmsAppStub;
+                }
+                if (hasForceStopEnable) {
+                    ok = ok && foundVector20;
+                }
+            }
+
+            System.out.println("  -> Vectors: [V1=" + foundVector1 + ", V2=" + foundVector2
+                + ", V3=" + foundVector3 + ", V4=" + foundVector4
+                + ", V5=" + foundVector5 + ", V7=" + foundVector7
+                + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
+                + ", V14=" + foundVector14 + (hasPlaySound ? "" : "(n/a)")
+                + ", V17=" + foundVector17 + ", V18=" + foundVector18
+                + ", V19=" + foundVector19 + ", V20=" + foundVector20
+                + ", V21=" + foundVector21 + ", isGmsApp=" + foundIsGmsAppStub + "]");
+
             if (!ok) {
-                tr.details += "Semantic invariants missing: [V1=" + foundVector1 + ", V2=" + foundVector2 +
-                              ", V3=" + foundVector3 + ", V4=" + foundVector4 + ", V17=" + foundVector17 +
-                              ", V18=" + foundVector18 + ", V19=" + foundVector19 + "]. ";
+                tr.details += "Semantic invariants missing: [V1=" + foundVector1 + ", V2=" + foundVector2
+                    + ", V3=" + foundVector3 + ", V4=" + foundVector4
+                    + ", V5=" + foundVector5 + ", V7=" + foundVector7
+                    + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
+                    + ", V14=" + foundVector14 + ", V17=" + foundVector17
+                    + ", V18=" + foundVector18 + ", V19=" + foundVector19
+                    + ", V20=" + foundVector20 + ", isGmsApp=" + foundIsGmsAppStub + "]. ";
             }
             return ok;
 
@@ -396,44 +622,73 @@ public class PatcherIntegrationTest {
         }
     }
 
+    private static int readU16(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8);
+    }
+
+    private static long readU32(byte[] b, int off) {
+        return (b[off] & 0xffL)
+            | ((b[off + 1] & 0xffL) << 8)
+            | ((b[off + 2] & 0xffL) << 16)
+            | ((b[off + 3] & 0xffL) << 24);
+    }
+
     private static boolean checkZipDexAlignment(File jarFile) {
         try (RandomAccessFile raf = new RandomAccessFile(jarFile, "r")) {
             long fileLength = raf.length();
-            long pos = 0;
+            long scanStart = Math.max(0, fileLength - 65558);
+            int tailLen = (int) (fileLength - scanStart);
+            byte[] tail = new byte[tailLen];
+            raf.seek(scanStart);
+            raf.readFully(tail);
 
-            while (pos < fileLength - 30) {
-                raf.seek(pos);
-                int sig = Integer.reverseBytes(raf.readInt());
-                if (sig == 0x04034b50) { // Local File Header Signature
-                    raf.seek(pos + 8);
-                    short compressionMethod = Short.reverseBytes(raf.readShort());
-                    raf.seek(pos + 26);
-                    int nameLen = Short.reverseBytes(raf.readShort()) & 0xffff;
-                    int extraLen = Short.reverseBytes(raf.readShort()) & 0xffff;
-
-                    byte[] nameBytes = new byte[nameLen];
-                    raf.readFully(nameBytes);
-                    String fileName = new String(nameBytes, StandardCharsets.UTF_8);
-
-                    long dataOffset = pos + 30 + nameLen + extraLen;
-                    if (fileName.endsWith(".dex")) {
-                        if (compressionMethod != 0) {
-                            System.err.println("[!] DEX file not STORED (uncompressed): " + fileName);
-                            return false;
-                        }
-                        if (dataOffset % 4 != 0) {
-                            System.err.println("[!] DEX file not 4-byte aligned: " + fileName + " at offset " + dataOffset);
-                            return false;
-                        }
-                    }
-                    raf.seek(pos + 18);
-                    long compSize = Integer.reverseBytes(raf.readInt()) & 0xffffffffL;
-                    pos = dataOffset + compSize;
-                } else {
-                    pos++;
+            int eocdPos = -1;
+            for (int i = tailLen - 22; i >= 0; i--) {
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+                    eocdPos = i;
+                    break;
                 }
             }
-            return true;
+            if (eocdPos < 0) {
+                System.err.println("[!] ZIP EOCD not found in " + jarFile.getName());
+                return false;
+            }
+
+            long cdSize = readU32(tail, eocdPos + 12);
+            long cdOffset = readU32(tail, eocdPos + 16);
+            byte[] cd = new byte[(int) cdSize];
+            raf.seek(cdOffset);
+            raf.readFully(cd);
+
+            int p = 0;
+            int dexCount = 0;
+            while (p + 46 <= cd.length) {
+                if (readU32(cd, p) != 0x02014b50L) break;
+                int compressionMethod = readU16(cd, p + 10);
+                int nameLen = readU16(cd, p + 28);
+                int extraLen = readU16(cd, p + 30);
+                int commentLen = readU16(cd, p + 32);
+                long lfhOffset = readU32(cd, p + 42);
+                String fileName = new String(cd, p + 46, nameLen, StandardCharsets.UTF_8);
+
+                if (fileName.endsWith(".dex")) {
+                    dexCount++;
+                    if (compressionMethod != 0) {
+                        System.err.println("[!] DEX file not STORED (uncompressed): " + fileName);
+                        return false;
+                    }
+                    raf.seek(lfhOffset + 26);
+                    int lfhNameLen = Short.reverseBytes(raf.readShort()) & 0xffff;
+                    int lfhExtraLen = Short.reverseBytes(raf.readShort()) & 0xffff;
+                    long dataOffset = lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+                    if (dataOffset % 4 != 0) {
+                        System.err.println("[!] DEX file not 4-byte aligned: " + fileName + " at offset " + dataOffset);
+                        return false;
+                    }
+                }
+                p += 46 + nameLen + extraLen + commentLen;
+            }
+            return dexCount > 0;
         } catch (Exception e) {
             System.err.println("[!] Error checking DEX alignment: " + e.getMessage());
             return false;

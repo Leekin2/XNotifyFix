@@ -7,6 +7,10 @@
     <script>
         (function() {
             try {
+                var savedTheme = localStorage.getItem('xnf_ui_theme');
+                if (savedTheme === 'light' || savedTheme === 'dark') {
+                    document.documentElement.setAttribute('data-theme', savedTheme);
+                }
                 var saved = localStorage.getItem('fcm_ui_lang');
                 var nav = (navigator.language || navigator.userLanguage || '').toLowerCase().slice(0, 2);
                 var supported = ['ru', 'tr', 'zh', 'hi', 'bn', 'pt', 'ja'];
@@ -30,53 +34,119 @@
 </head>
 <body>
 
-<div class="toast" id="toast">Saved Successfully ✓</div>
+<div class="toast" id="toast">Saved Successfully</div>
 
 <!-- Import / Export Modal -->
 <div class="modal-overlay" id="ioModal" onclick="closeModal(event)">
     <div class="modal-box" onclick="event.stopPropagation()">
         <div class="modal-header">
             <div class="modal-title" id="modalTitle" data-i18n="modal.title.io">Preset Import / Export</div>
-            <button class="modal-close" onclick="closeModal()">✕</button>
+            <button class="modal-close" type="button" onclick="closeModal()" aria-label="Close">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
+            </button>
         </div>
         <p class="modal-hint" id="modalHelp">
             <span data-i18n="modal.help.import">Tap inside to paste or type package names (separated by newlines or commas):</span>
         </p>
         <textarea class="modal-textarea" id="modalTextarea" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp" autofocus></textarea>
         <div class="modal-actions">
-            <button class="btn" id="modalClearBtn" onclick="clearModalText()" data-i18n="modal.clear">Clear Box</button>
-            <button class="btn btn-preset" id="modalApplyBtn" onclick="applyImport()" data-i18n="modal.apply">Apply to List</button>
+            <button class="btn" id="modalClearBtn" type="button" onclick="clearModalText()" data-i18n="modal.clear">Clear Box</button>
+            <button class="btn btn-primary" id="modalApplyBtn" type="button" onclick="applyModalAction()" data-i18n="modal.apply">Apply to List</button>
+        </div>
+    </div>
+</div>
+
+<!-- Diagnostics, Live Telemetry & Log Viewer Modal -->
+<div class="modal-overlay" id="diagModal" onclick="closeDiagModal(event)">
+    <div class="modal-box diag-modal-box" onclick="event.stopPropagation()">
+        <div class="modal-header">
+            <div class="modal-title-row">
+                <span class="modal-title-icon">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-1 10h-3.2l-1.5 4.5c-.15.45-.78.48-.97.04L9.7 10.7 8.4 13H6c-.55 0-1-.45-1-1s.45-1 1-1h1.78l1.62-2.85c.2-.36.74-.32.89.07l2.22 5.91 1.07-3.2c.13-.39.5-.65.91-.65H18c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>
+                </span>
+                <span class="modal-title" data-i18n="diag.title" data-strip-emoji="1">Diagnostics &amp; Logs</span>
+            </div>
+            <button class="modal-close" type="button" onclick="closeDiagModal()" aria-label="Close">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
+            </button>
+        </div>
+        <div class="diag-body">
+            <div class="diag-section">
+                <div class="diag-section-title" data-i18n="diag.sec.health">System Health</div>
+                <div class="diag-grid" id="diagHealthGrid"></div>
+            </div>
+            <div class="diag-section" id="diagVectorsSection">
+                <div class="diag-section-title" data-i18n="diag.sec.vectors">Hook Vectors</div>
+                <div class="diag-vectors" id="diagVectorsGrid"></div>
+            </div>
+            <div class="diag-section" id="diagStatsSection">
+                <div class="diag-section-title" data-i18n="diag.sec.stats">Live Hook Counters</div>
+                <div class="diag-stats-grid" id="diagStatsGrid"></div>
+            </div>
+            <div class="diag-section">
+                <div class="diag-section-title" data-i18n="diag.sec.push">Push Wake Tester</div>
+                <div class="diag-push-row">
+                    <select class="diag-select" id="pushTestSelect" aria-label="Target app"></select>
+                    <button class="btn btn-primary btn-compact" id="btnRunPushTest" type="button" onclick="runPushTest()">
+                        <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66l.1-.16C8.55 10.8 10.58 7.26 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C14.37 15.1 12.22 18.87 11 21z"/></svg>
+                        <span data-i18n="diag.push.run" data-strip-emoji="1">Test Push</span>
+                    </button>
+                </div>
+                <div class="diag-push-result" id="pushTestResult" style="display: none;"></div>
+            </div>
+            <div class="diag-section">
+                <div class="diag-section-title" data-i18n="diag.sec.logs">Module Log (repatch.log)</div>
+                <pre class="diag-log" id="diagLogs"></pre>
+            </div>
+        </div>
+        <div class="modal-actions" style="margin-top: 12px;">
+            <button class="btn" type="button" onclick="loadDiagnostics()" data-i18n="rom.refresh">Refresh</button>
+            <button class="btn btn-primary" type="button" onclick="copyDiagnosticReport()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
+                <span data-i18n="diag.copy" data-strip-emoji="1">Copy Report</span>
+            </button>
         </div>
     </div>
 </div>
 
 <div class="container">
-    <!-- Header -->
-    <div class="header" style="position: relative;">
-        <div class="lang-switch">
-            <select class="lang-select" id="langSelect" aria-label="Language" onchange="setLang(this.value)">
-                <option value="en">English</option>
-                <option value="ru">Русский</option>
-                <option value="tr">Türkçe</option>
-                <option value="zh">简体中文</option>
-                <option value="hi">हिन्दी</option>
-                <option value="bn">বাংলা</option>
-                <option value="pt">Português</option>
-                <option value="ja">日本語</option>
-            </select>
+    <!-- HyperOS / Miuix TopAppBar -->
+    <header class="header">
+        <div class="header-top-row">
+            <div class="header-brand">
+                <h1>XNotifyFix</h1>
+                <p data-i18n="header.subtitle">Wake-on-Push Whitelist &amp; Blacklist Manager</p>
+            </div>
+            <div class="header-controls">
+                <button class="theme-btn" id="themeToggleBtn" type="button" onclick="toggleTheme()" aria-label="Toggle theme" title="Theme">
+                    <svg class="icon-sun" viewBox="0 0 24 24" fill="currentColor"><path d="M6.76 4.84l-1.8-1.79-1.41 1.41 1.79 1.79 1.42-1.41zM4 10.5H1v2h3v-2zm9-9.95h-2V3.5h2V.55zm7.45 3.91l-1.41-1.41-1.79 1.79 1.41 1.41 1.79-1.79zm-3.21 13.7l1.79 1.8 1.41-1.41-1.8-1.79-1.4 1.4zM20 10.5v2h3v-2h-3zm-8-5c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm-1 16.95h2V19.5h-2v2.95zm-7.45-3.91l1.41 1.41 1.79-1.8-1.41-1.41-1.79 1.8z"/></svg>
+                    <svg class="icon-moon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
+                </button>
+                <div class="lang-switch">
+                    <select class="lang-select" id="langSelect" aria-label="Language" onchange="setLang(this.value)">
+                        <option value="en">English</option>
+                        <option value="ru">Русский</option>
+                        <option value="tr">Türkçe</option>
+                        <option value="zh">简体中文</option>
+                        <option value="hi">हिन्दी</option>
+                        <option value="bn">বাংলা</option>
+                        <option value="pt">Português</option>
+                        <option value="ja">日本語</option>
+                    </select>
+                    <svg class="lang-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
+                </div>
+            </div>
         </div>
-        <h1>XNotifyFix</h1>
-        <p data-i18n="header.subtitle">Wake-on-Push Whitelist &amp; Blacklist Manager</p>
-    </div>
+    </header>
 
     <!-- ROM / Patch State Card -->
-    <div class="card">
+    <div class="card card-hero">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01" />
-                </svg>
-                <span data-i18n="rom.title">Framework Patch</span>
+                <span class="card-icon-tile tile-blue">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.06 13.54L7.4 12l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41-5.64 5.66z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="rom.title">Framework Patch</span>
             </div>
             <span id="romBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
@@ -89,9 +159,31 @@
 
         <div class="mode-desc" id="romHint"><span class="skeleton skeleton-text" style="width: 65%; height: 11px;"></span></div>
 
-        <div class="action-row" style="margin-top: 10px;">
-            <button class="btn btn-accent" id="btnRepatch" onclick="runRepatch()" data-i18n="rom.repatch">Re-patch now</button>
-            <button class="btn" onclick="refreshRomStatus()" data-i18n="rom.refresh">Refresh</button>
+        <div class="btn-grid-2" id="romActions" style="margin-top: 12px;">
+            <button class="btn btn-primary" id="btnRepatch" type="button" onclick="runRepatch()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+                <span data-i18n="rom.repatch">Re-patch now</span>
+            </button>
+            <button class="btn" type="button" onclick="refreshRomStatus(true)">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
+                <span data-i18n="rom.refresh">Refresh</span>
+            </button>
+        </div>
+
+        <button class="btn btn-accent btn-full" id="btnDiagnostics" type="button" onclick="openDiagnosticsModal()" style="margin-top: 8px;">
+            <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-1 10h-3.2l-1.5 4.5c-.15.45-.78.48-.97.04L9.7 10.7 8.4 13H6c-.55 0-1-.45-1-1s.45-1 1-1h1.78l1.62-2.85c.2-.36.74-.32.89.07l2.22 5.91 1.07-3.2c.13-.39.5-.65.91-.65H18c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>
+            <span data-i18n="rom.diagnostics" data-strip-emoji="1">Diagnostics &amp; Logs</span>
+        </button>
+
+        <div class="btn-grid-2" style="margin-top: 8px;">
+            <button class="btn" type="button" onclick="exportFullProfile()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+                <span data-i18n="profile.backup" data-strip-emoji="1">Backup All</span>
+            </button>
+            <button class="btn" type="button" onclick="openProfileImportModal()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
+                <span data-i18n="profile.restore" data-strip-emoji="1">Restore All</span>
+            </button>
         </div>
     </div>
 
@@ -99,18 +191,18 @@
     <div class="card">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
-                </svg>
-                <span data-i18n="mode.title">Wake Mode</span>
+                <span class="card-icon-tile tile-indigo">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="mode.title">Wake Mode</span>
             </div>
             <span id="modeBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-segmented">
-            <button class="mode-btn" id="btnModeAll" onclick="setMode('ALL')" data-i18n="mode.all">Allow All</button>
-            <button class="mode-btn" id="btnModeWhitelist" onclick="setMode('WHITELIST')" data-i18n="mode.whitelist">Whitelist</button>
-            <button class="mode-btn" id="btnModeBlacklist" onclick="setMode('BLACKLIST')" data-i18n="mode.blacklist">Blacklist</button>
+            <button class="mode-btn" id="btnModeAll" type="button" onclick="setMode('ALL')" data-i18n="mode.all">Allow All</button>
+            <button class="mode-btn" id="btnModeWhitelist" type="button" onclick="setMode('WHITELIST')" data-i18n="mode.whitelist">Whitelist</button>
+            <button class="mode-btn" id="btnModeBlacklist" type="button" onclick="setMode('BLACKLIST')" data-i18n="mode.blacklist">Blacklist</button>
         </div>
 
         <div class="mode-desc" id="modeDescription">
@@ -122,27 +214,67 @@
     <div class="card">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
-                </svg>
-                <span data-i18n="keep.title">Keep Notifications on Clear</span>
+                <span class="card-icon-tile tile-orange">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="keep.title">Keep Notifications on Clear</span>
             </div>
             <span id="keepBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-segmented">
-            <button class="mode-btn" id="btnKeepOff" onclick="setKeepMode('OFF')" data-i18n="keep.mode.off">Off</button>
-            <button class="mode-btn" id="btnKeepSelected" onclick="setKeepMode('SELECTED')" data-i18n="keep.mode.selected">Selected Apps</button>
-            <button class="mode-btn" id="btnKeepAll" onclick="setKeepMode('ALL')" data-i18n="keep.mode.all">All Apps</button>
+            <button class="mode-btn" id="btnKeepOff" type="button" onclick="setKeepMode('OFF')" data-i18n="keep.mode.off">Off</button>
+            <button class="mode-btn" id="btnKeepSelected" type="button" onclick="setKeepMode('SELECTED')" data-i18n="keep.mode.selected">Selected Apps</button>
+            <button class="mode-btn" id="btnKeepAll" type="button" onclick="setKeepMode('ALL')" data-i18n="keep.mode.all">All Apps</button>
         </div>
 
         <div class="mode-desc" id="keepDescription">
             <span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>
         </div>
 
-        <div class="action-row" id="keepActions" style="margin-top: 8px;">
-            <button class="btn btn-recommend" onclick="selectKeepRecommended()" data-i18n="keep.act.recommended">⭐ Add Recommended</button>
-            <button class="btn" onclick="clearKeep()" data-i18n="keep.act.clear">Clear Selection</button>
+        <div class="btn-grid-2" id="keepActions" style="margin-top: 10px;">
+            <button class="btn btn-recommend" type="button" onclick="selectKeepRecommended()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                <span data-i18n="keep.act.recommended" data-strip-emoji="1">Add Recommended</span>
+            </button>
+            <button class="btn" type="button" onclick="clearKeep()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+                <span data-i18n="keep.act.clear">Clear Selection</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- Unimportant Notifications Protection Card (Vector 21) -->
+    <div class="card">
+        <div class="card-header">
+            <div class="card-title">
+                <span class="card-icon-tile tile-purple">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="unfold.title">Unimportant Notifications</span>
+            </div>
+            <span id="unfoldBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+        </div>
+
+        <div class="mode-segmented">
+            <button class="mode-btn" id="btnUnfoldOff" type="button" onclick="setUnfoldMode('OFF')" data-i18n="keep.mode.off">Off</button>
+            <button class="mode-btn" id="btnUnfoldSelected" type="button" onclick="setUnfoldMode('SELECTED')" data-i18n="keep.mode.selected">Selected Apps</button>
+            <button class="mode-btn" id="btnUnfoldAll" type="button" onclick="setUnfoldMode('ALL')" data-i18n="keep.mode.all">All Apps</button>
+        </div>
+
+        <div class="mode-desc" id="unfoldDescription">
+            <span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>
+        </div>
+
+        <div class="btn-grid-2" id="unfoldActions" style="margin-top: 10px; display: none;">
+            <button class="btn btn-recommend" type="button" onclick="selectUnfoldRecommended()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                <span data-i18n="keep.act.recommended" data-strip-emoji="1">Add Recommended</span>
+            </button>
+            <button class="btn" type="button" onclick="clearUnfold()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+                <span data-i18n="keep.act.clear">Clear Selection</span>
+            </button>
         </div>
     </div>
 
@@ -150,130 +282,111 @@
     <div class="card">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" />
-                </svg>
-                <span data-i18n="notif.title">App Notifications</span>
+                <span class="card-icon-tile tile-green">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7.58 4.08L6.15 2.65C3.75 4.48 2.17 7.3 2.03 10.5h2a8.445 8.445 0 0 1 3.55-6.42zm12.39 6.42h2c-.15-3.2-1.73-6.02-4.12-7.85l-1.42 1.43a8.495 8.495 0 0 1 3.54 6.42zM18 11c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2v-5zm-6 11c.14 0 .27-.01.4-.04a2.008 2.008 0 0 0 1.44-1.18c.1-.24.15-.5.15-.78h-4c.01 1.1.9 2 2.01 2z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="notif.title">App Notifications</span>
             </div>
             <span id="notifBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-desc" data-i18n="notif.desc">Apps with notifications switched off show nothing, even when their messages arrive.</div>
 
-        <div class="action-row notif-actions">
-            <button class="btn btn-accent" id="btnNotifAllOn" onclick="notifAllOn()" data-i18n="notif.act.allOn">🔔 Turn All On</button>
-            <button class="notif-pick" id="btnNotifPick" onclick="toggleNotifList()" data-i18n="notif.pick.show">Choose apps ▾</button>
+        <div class="notif-actions">
+            <button class="btn btn-accent" id="btnNotifAllOn" type="button" onclick="notifAllOn()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+                <span data-i18n="notif.act.allOn" data-strip-emoji="1">Turn All On</span>
+            </button>
+            <button class="notif-pick" id="btnNotifPick" type="button" onclick="toggleNotifList()" data-i18n="notif.pick.show">Choose apps ▾</button>
         </div>
 
         <div class="app-list notif-list" id="notifList" style="display: none;"></div>
     </div>
 
-    <!-- App Filter Manager Card -->
-    <div class="card">
-        <div class="card-header">
+    <!-- App Filter Manager Card (Collapsible Miuix Panel) -->
+    <div class="card" id="appManagerCard">
+        <div class="card-header card-header-toggle" id="appPanelToggle" role="button" tabindex="0" aria-expanded="false" aria-controls="appPanelBody" onclick="toggleAppPanel()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleAppPanel();}">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
-                <span id="listTitle" data-i18n="list.title.all">Package Filter List</span>
+                <span class="card-icon-tile tile-teal">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>
+                </span>
+                <span class="card-title-text" id="listTitle" data-i18n="list.title.all">Installed Apps</span>
             </div>
-            <span id="selectedCount" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 52px; height: 10px;"></span></span>
+            <div class="card-header-right">
+                <span id="selectedCount" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 52px; height: 10px;"></span></span>
+                <svg class="panel-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
+            </div>
         </div>
 
-        <!-- Clean Essential Action Bar -->
-        <div class="action-row">
-            <button class="btn btn-recommend" onclick="selectRecommended()" data-i18n="act.recommended">⭐ Recommended</button>
-            <button class="btn btn-accent" onclick="openImportModal()" data-i18n="act.import">📥 Import</button>
-            <button class="btn btn-accent" onclick="exportToClipboard()" data-i18n="act.export">📋 Export</button>
-            <button class="btn" onclick="selectAll(true)" data-i18n="act.selectAll">Select All</button>
-            <button class="btn" onclick="selectAll(false)" data-i18n="act.clear">Clear</button>
+        <div class="collapsible-panel" id="appPanelBody" style="display: none;">
+        <!-- Clean Balanced Action Grid -->
+        <button class="btn btn-recommend btn-full" type="button" onclick="selectRecommended()" style="margin-bottom: 8px;">
+            <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+            <span data-i18n="act.recommended" data-strip-emoji="1">Recommended</span>
+        </button>
+        <div class="btn-grid-2" style="margin-bottom: 8px;">
+            <button class="btn btn-accent" type="button" onclick="openImportModal()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+                <span data-i18n="act.import" data-strip-emoji="1">Import</span>
+            </button>
+            <button class="btn btn-accent" type="button" onclick="exportToClipboard()">
+                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z"/></svg>
+                <span data-i18n="act.export" data-strip-emoji="1">Export</span>
+            </button>
+        </div>
+        <div class="btn-grid-2" style="margin-bottom: 12px;">
+            <button class="btn" type="button" onclick="selectAll(true)" data-i18n="act.selectAll">Select All</button>
+            <button class="btn" type="button" onclick="selectAll(false)" data-i18n="act.clear">Clear</button>
         </div>
 
-        <!-- View Filter Tabs: All / Enabled / Disabled / Active / Stopped -->
+        <!-- View Filter Tabs: All / Enabled / Disabled / Active / Stopped / Kept / FSI -->
         <div class="filter-tabs">
-            <button class="filter-tab active" id="tabFilterAll" onclick="setViewFilter('ALL')"><span data-i18n="tab.all">All</span> (<span id="countAll">&minus;</span>)</button>
-            <button class="filter-tab" id="tabFilterEnabled" onclick="setViewFilter('ENABLED')"><span data-i18n="tab.enabled">Enabled</span> (<span id="countEnabled">&minus;</span>)</button>
-            <button class="filter-tab" id="tabFilterDisabled" onclick="setViewFilter('DISABLED')"><span data-i18n="tab.disabled">Disabled</span> (<span id="countDisabled">&minus;</span>)</button>
-            <button class="filter-tab" id="tabFilterActive" onclick="setViewFilter('ACTIVE')"><span data-i18n="tab.active">Active</span> (<span id="countActive"><span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span></span>)</button>
-            <button class="filter-tab" id="tabFilterStopped" onclick="setViewFilter('STOPPED')"><span data-i18n="tab.stopped">Stopped</span> (<span id="countStopped"><span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span></span>)</button>
+            <button class="filter-tab active" id="tabFilterAll" type="button" onclick="setViewFilter('ALL')"><span data-i18n="tab.all">All</span> (<span id="countAll">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterEnabled" type="button" onclick="setViewFilter('ENABLED')"><span data-i18n="tab.enabled">Enabled</span> (<span id="countEnabled">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterDisabled" type="button" onclick="setViewFilter('DISABLED')"><span data-i18n="tab.disabled">Disabled</span> (<span id="countDisabled">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterActive" type="button" onclick="setViewFilter('ACTIVE')"><span data-i18n="tab.active">Active</span> (<span id="countActive"><span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span></span>)</button>
+            <button class="filter-tab" id="tabFilterStopped" type="button" onclick="setViewFilter('STOPPED')"><span data-i18n="tab.stopped">Stopped</span> (<span id="countStopped"><span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span></span>)</button>
+            <button class="filter-tab" id="tabFilterKept" type="button" onclick="setViewFilter('KEPT')"><span data-i18n="tab.kept">Kept</span> (<span id="countKept">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterFsi" type="button" onclick="setViewFilter('FSI')"><span data-i18n="tab.fsi">FSI</span> (<span id="countFsi">&minus;</span>)</button>
         </div>
 
         <!-- Search Bar -->
         <div class="search-box">
-            <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-            </svg>
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
             <input type="text" id="searchInput" placeholder="Search package name..." data-i18n-ph="search.placeholder" oninput="onSearchInput()">
         </div>
 
         <!-- Dynamic App List -->
         <div class="app-list" id="appList" onscroll="handleListScroll()">
             <div class="skeleton-app-item">
-                <div class="skeleton skeleton-icon"></div>
                 <div class="skeleton-app-info">
-                    <span class="skeleton skeleton-text" style="width: 62%; height: 13px;"></span>
-                    <span class="skeleton skeleton-text" style="width: 42%; height: 9px;"></span>
+                    <span class="skeleton skeleton-text" style="width: 66%; height: 13px;"></span>
+                    <span class="skeleton skeleton-pill" style="width: 48px; height: 15px;"></span>
                 </div>
-                <div class="skeleton-app-actions">
-                    <span class="skeleton skeleton-pill" style="width: 42px; height: 16px;"></span>
-                    <span class="skeleton skeleton-switch"></span>
-                </div>
+                <span class="skeleton skeleton-switch"></span>
             </div>
             <div class="skeleton-app-item">
-                <div class="skeleton skeleton-icon"></div>
                 <div class="skeleton-app-info">
                     <span class="skeleton skeleton-text" style="width: 78%; height: 13px;"></span>
-                    <span class="skeleton skeleton-text" style="width: 50%; height: 9px;"></span>
+                    <span class="skeleton skeleton-pill" style="width: 52px; height: 15px;"></span>
                 </div>
-                <div class="skeleton-app-actions">
-                    <span class="skeleton skeleton-pill" style="width: 46px; height: 16px;"></span>
-                    <span class="skeleton skeleton-switch"></span>
-                </div>
+                <span class="skeleton skeleton-switch"></span>
             </div>
             <div class="skeleton-app-item">
-                <div class="skeleton skeleton-icon"></div>
                 <div class="skeleton-app-info">
-                    <span class="skeleton skeleton-text" style="width: 55%; height: 13px;"></span>
-                    <span class="skeleton skeleton-text" style="width: 35%; height: 9px;"></span>
+                    <span class="skeleton skeleton-text" style="width: 58%; height: 13px;"></span>
+                    <span class="skeleton skeleton-pill" style="width: 44px; height: 15px;"></span>
                 </div>
-                <div class="skeleton-app-actions">
-                    <span class="skeleton skeleton-pill" style="width: 40px; height: 16px;"></span>
-                    <span class="skeleton skeleton-switch"></span>
-                </div>
+                <span class="skeleton skeleton-switch"></span>
             </div>
             <div class="skeleton-app-item">
-                <div class="skeleton skeleton-icon"></div>
                 <div class="skeleton-app-info">
-                    <span class="skeleton skeleton-text" style="width: 84%; height: 13px;"></span>
-                    <span class="skeleton skeleton-text" style="width: 48%; height: 9px;"></span>
+                    <span class="skeleton skeleton-text" style="width: 72%; height: 13px;"></span>
+                    <span class="skeleton skeleton-pill" style="width: 48px; height: 15px;"></span>
                 </div>
-                <div class="skeleton-app-actions">
-                    <span class="skeleton skeleton-pill" style="width: 44px; height: 16px;"></span>
-                    <span class="skeleton skeleton-switch"></span>
-                </div>
+                <span class="skeleton skeleton-switch"></span>
             </div>
-            <div class="skeleton-app-item">
-                <div class="skeleton skeleton-icon"></div>
-                <div class="skeleton-app-info">
-                    <span class="skeleton skeleton-text" style="width: 68%; height: 13px;"></span>
-                    <span class="skeleton skeleton-text" style="width: 38%; height: 9px;"></span>
-                </div>
-                <div class="skeleton-app-actions">
-                    <span class="skeleton skeleton-pill" style="width: 42px; height: 16px;"></span>
-                    <span class="skeleton skeleton-switch"></span>
-                </div>
-            </div>
-            <div class="skeleton-app-item">
-                <div class="skeleton skeleton-icon"></div>
-                <div class="skeleton-app-info">
-                    <span class="skeleton skeleton-text" style="width: 50%; height: 13px;"></span>
-                    <span class="skeleton skeleton-text" style="width: 30%; height: 9px;"></span>
-                </div>
-                <div class="skeleton-app-actions">
-                    <span class="skeleton skeleton-pill" style="width: 40px; height: 16px;"></span>
-                    <span class="skeleton skeleton-switch"></span>
-                </div>
-            </div>
+        </div>
         </div>
     </div>
 
@@ -281,15 +394,15 @@
     <div class="card">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" />
-                </svg>
-                <span data-i18n="sound.title">Sound Anti-Mute</span>
+                <span class="card-icon-tile tile-red">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="sound.title">Sound Anti-Mute</span>
             </div>
             <span id="soundBadge" class="status-pill status-stopped" data-i18n="sound.badge.stock">STOCK DEFAULT</span>
         </div>
 
-        <div class="mode-desc" data-i18n="sound.desc" style="margin-bottom: 8px;">
+        <div class="mode-desc" data-i18n="sound.desc" style="margin-bottom: 6px;">
             Prevent HyperOS from auto-silencing or throttling notification sound alerts.
         </div>
 
@@ -330,14 +443,13 @@
             <div class="sound-row">
                 <div class="sound-info">
                     <div class="sound-name" id="labelGroupAlertFix" data-i18n="sound.feat.group_alert">Grouped Notification Alerts</div>
-                    <div class="sound-hint" data-i18n="sound.feat.group_alert.hint">Bypasses AOSP group muting so email/thread notifications always sound & vibrate</div>
+                    <div class="sound-hint" data-i18n="sound.feat.group_alert.hint">Bypasses AOSP group muting so email/thread notifications always sound &amp; vibrate</div>
                 </div>
                 <label class="switch" onclick="event.stopPropagation()">
                     <input type="checkbox" id="switchGroupAlertFix" aria-labelledby="labelGroupAlertFix" onchange="toggleAlertFix('group_alert_fix', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
-
 
             <div class="sound-row">
                 <div class="sound-info">
@@ -362,9 +474,9 @@
             </div>
         </div>
 
-        <div class="action-row" style="margin-top: 10px;">
-            <button class="btn btn-recommend" id="btnApplySound" onclick="applySoundFix()" data-i18n="sound.btn.apply">⚡ Eliminate Sound Silencing</button>
-            <button class="btn" id="btnRestoreSound" onclick="restoreSoundFix()" data-i18n="sound.btn.restore" style="display: none;">↺ Restore Defaults</button>
+        <div class="action-stack" style="margin-top: 10px;">
+            <button class="btn btn-primary btn-full" id="btnApplySound" type="button" onclick="applySoundFix()" data-i18n="sound.btn.apply" data-strip-emoji="1">Eliminate Sound Silencing</button>
+            <button class="btn btn-full" id="btnRestoreSound" type="button" onclick="restoreSoundFix()" data-i18n="sound.btn.restore" data-strip-emoji="1" style="display: none;">Restore Defaults</button>
         </div>
     </div>
 
@@ -372,15 +484,15 @@
     <div class="card">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                </svg>
-                <span data-i18n="sync.title">Channel Permission Sync</span>
+                <span class="card-icon-tile tile-cyan">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="sync.title">Channel Permission Sync</span>
             </div>
             <span id="syncBadge" class="status-pill status-running" data-i18n="sync.badge.auto">AUTO-SYNC ON</span>
         </div>
 
-        <div class="mode-desc" data-i18n="sync.desc" style="margin-bottom: 8px;">
+        <div class="mode-desc" data-i18n="sync.desc" style="margin-bottom: 6px;">
             Auto-grant notification permissions to target apps according to your active FCM Wake Mode.
         </div>
 
@@ -421,7 +533,7 @@
             <div class="sound-row">
                 <div class="sound-info">
                     <div class="sound-name" data-i18n="sync.feat.lockscreen">Lockscreen Display</div>
-                    <div class="sound-hint" data-i18n="sync.feat.lockscreen.hint">Show notifications & wake screen on keyguard</div>
+                    <div class="sound-hint" data-i18n="sync.feat.lockscreen.hint">Show notifications &amp; wake screen on keyguard</div>
                 </div>
                 <label class="switch" onclick="event.stopPropagation()">
                     <input type="checkbox" id="switchSyncLock" onchange="updateChannelSyncConfig('sync_lockscreen', this.checked)">
@@ -441,8 +553,9 @@
             </div>
         </div>
 
-        <div class="action-row" style="margin-top: 10px;">
-            <button class="btn btn-recommend" id="btnRunSync" onclick="triggerChannelSync()" data-i18n="sync.btn.run">⚡ Sync Channels Now</button>
+        <div class="btn-grid-2" style="margin-top: 10px;">
+            <button class="btn btn-primary" id="btnRunSync" type="button" onclick="triggerChannelSync(false)" data-i18n="sync.btn.run" data-strip-emoji="1">Sync Channels Now</button>
+            <button class="btn" id="btnForceSync" type="button" onclick="triggerChannelSync(true)" data-i18n="sync.btn.force" data-strip-emoji="1">Force Re-Sync</button>
         </div>
     </div>
 
@@ -450,15 +563,15 @@
     <div class="card">
         <div class="card-header">
             <div class="card-title">
-                <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
-                </svg>
-                <span data-i18n="parity.title">GMS Global Parity</span>
+                <span class="card-icon-tile tile-shield">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>
+                </span>
+                <span class="card-title-text" data-i18n="parity.title">GMS Global Parity</span>
             </div>
             <span id="parityBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
-        <div class="mode-desc" data-i18n="parity.desc" style="margin-bottom: 8px;">
+        <div class="mode-desc" data-i18n="parity.desc" style="margin-bottom: 6px;">
             Enforces Global ROM network and notification behavior on China ROM.
         </div>
 
@@ -466,9 +579,9 @@
             <div class="sound-row">
                 <div class="sound-info">
                     <div class="sound-name" data-i18n="parity.feat.pk">PowerKeeper GMS Firewall</div>
-                    <div class="sound-hint" data-i18n="parity.feat.pk.hint">Disarms Netd iptables CHAIN_GMS_WALL & DNS blocker</div>
+                    <div class="sound-hint" data-i18n="parity.feat.pk.hint">Disarms Netd iptables CHAIN_GMS_WALL &amp; DNS blocker</div>
                 </div>
-                <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                <div class="row-trailing">
                     <span class="status-pill status-running" id="badgePkGms"><span class="skeleton skeleton-text" style="width: 44px; height: 11px;"></span></span>
                     <div class="spinner-small" id="spinPkGms" style="display: none;"></div>
                     <label class="switch" id="lblSwitchPkGms" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
@@ -483,13 +596,24 @@
                     <div class="sound-name" data-i18n="parity.feat.boot">Apply on Boot</div>
                     <div class="sound-hint" data-i18n="parity.feat.boot.hint">Automatically disarm PowerKeeper firewall on device startup</div>
                 </div>
-                <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                <div class="row-trailing">
                     <div class="spinner-small" id="spinPkGmsBoot" style="display: none;"></div>
                     <label class="switch" id="lblSwitchPkGmsBoot" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
                         <input type="checkbox" id="switchPkGmsBoot" disabled onchange="onTogglePkGmsBoot(this.checked)">
                         <span class="slider green"></span>
                     </label>
                 </div>
+            </div>
+
+            <div class="sound-row">
+                <div class="sound-info">
+                    <div class="sound-name" data-i18n="parity.feat.grace">15s Post-Wake Freeze Grace</div>
+                    <div class="sound-hint" data-i18n="parity.feat.grace.hint">Holds an app unfrozen for 15s after an allowed push so it finishes posting notifications (0 idle battery drain)</div>
+                </div>
+                <label class="switch" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchWakeGrace" checked onchange="onToggleWakeGrace(this.checked)">
+                    <span class="slider green"></span>
+                </label>
             </div>
 
             <div class="sound-row">
@@ -505,13 +629,15 @@
 
 <!-- Floating Save Bar -->
 <div class="save-bar" id="saveBar">
-    <div>
-        <div style="font-size: 0.78rem; font-weight: 600;" id="saveBarStatus" data-i18n="save.ready">Changes Ready</div>
-        <div style="font-size: 0.65rem; color: var(--text-muted);" data-i18n="save.hint">Syncs live without reboot</div>
+    <div class="save-bar-copy">
+        <div class="save-bar-title" id="saveBarStatus" data-i18n="save.ready">Changes Ready</div>
+        <div class="save-bar-hint" data-i18n="save.hint">Syncs live without reboot</div>
     </div>
-    <button class="save-btn" onclick="saveConfiguration()" data-i18n="save.button">Save Changes</button>
+    <div class="save-bar-actions">
+        <button class="btn save-discard-btn" id="btnDiscardDraft" type="button" onclick="discardDraftChanges()" data-i18n="save.discard" data-strip-emoji="1">Discard</button>
+        <button class="save-btn" type="button" onclick="saveConfiguration()" data-i18n="save.button">Save Changes</button>
+    </div>
 </div>
-
 
 <script src="app.js"></script>
 </body>

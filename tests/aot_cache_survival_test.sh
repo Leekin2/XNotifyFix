@@ -50,7 +50,7 @@ cat > "$WORK/bin/pidof" <<'STUB'
 exit 1
 STUB
 for t in chcon restorecon; do
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/$t"
+  printf '#!/usr/bin/env bash\n[ -n "${CHCON_LOG:-}" ] && printf "%%s\\n" "$*" >> "$CHCON_LOG"\nexit 0\n' > "$WORK/bin/$t"
 done
 chmod 0755 "$WORK/bin"/*
 PATH="$WORK/bin:$PATH"
@@ -224,6 +224,22 @@ rm -rf "$CACHE/$ISA"
 mkdir -p "$CACHE/$ISA.old"; : > "$CACHE/$ISA.old/$AOT_CACHE_MANIFEST"
 check "nothing restorable -> 0" 0 "$(restore_aot_cache "$CACHE" "$ISA")"
 check "unusable .old is not deleted when nothing replaces it" 1 "$([ -d "$CACHE/$ISA.old" ] && echo 1 || echo 0)"
+rm -rf "$CACHE"
+
+# ── 13. SELinux label repair on already-present dalvik-cache files ───────────
+# KernelSU install/restorecon can relabel hardlinked archive inodes under
+# /data/adb/modules to adb_data_file, poisoning the live /data/dalvik-cache
+# entries and forcing system_server to JIT. restore_aot_cache must re-enforce
+# u:object_r:dalvikcache_data_file:s0 on EVERY manifest entry even when already
+# present (and still return 0 restored, never overwriting file content).
+compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE"
+export CHCON_LOG="$WORK/chcon.log"
+: > "$CHCON_LOG"
+check "already-present dalvik-cache returns 0 restored" 0 "$(restore_aot_cache "$CACHE" "$ISA")"
+check "chcon re-enforced dalvikcache_data_file on all 8 present entries" 8 "$(grep -Fc "u:object_r:dalvikcache_data_file:s0 $DC/" "$CHCON_LOG")"
+check "chcon repaired services.jar oat label" 1 "$(grep -Fqx "u:object_r:dalvikcache_data_file:s0 $SVC_DEX" "$CHCON_LOG" && echo 1 || echo 0)"
+check "chcon repaired miui-services.jar oat label" 1 "$(grep -Fqx "u:object_r:dalvikcache_data_file:s0 $MIUI_DEX" "$CHCON_LOG" && echo 1 || echo 0)"
+unset CHCON_LOG
 rm -rf "$CACHE"
 
 echo

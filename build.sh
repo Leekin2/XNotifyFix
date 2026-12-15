@@ -3,10 +3,34 @@
 # HyperOS FCM Surgical Fix - Portable Flashable Module Builder
 # Builds self-contained, lightweight on-device patching zip locally or in CI.
 # ==============================================================================
-set -e
+set -eo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
+
+# Portable version-sort helper (falls back to plain sort on BSD/macOS if -V unsupported)
+sort_versions() {
+    if printf '1\n2\n' | sort -V >/dev/null 2>&1; then
+        sort -V
+    else
+        sort
+    fi
+}
+
+# Atomic verified download (fails on HTTP 4xx/5xx; never caches corrupt HTML)
+download_jar() {
+    local url="$1"
+    local dst="$2"
+    local tmp="${dst}.tmp.$$"
+    rm -f "$tmp"
+    curl -fsSL "$url" -o "$tmp"
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        echo "[!] ERROR: Downloaded file is empty: $url" >&2
+        exit 1
+    fi
+    mv -f "$tmp" "$dst"
+}
 
 echo "================================================="
 echo " Building HyperOS FCM On-The-Fly KernelSU Module "
@@ -21,10 +45,10 @@ if [ ! -d "$ANDROID_SDK" ]; then
     exit 1
 fi
 
-D8_BIN=$(find "$ANDROID_SDK/build-tools" -name d8 -type f 2>/dev/null | sort -V | tail -n 1)
-ANDROID_JAR=$(find "$ANDROID_SDK/platforms" -name android.jar -type f 2>/dev/null | sort -V | tail -n 1)
+D8_BIN=$( { find "$ANDROID_SDK/build-tools" \( -name d8 -o -name d8.bat \) -type f 2>/dev/null || true; } | sort_versions | tail -n 1)
+ANDROID_JAR=$( { find "$ANDROID_SDK/platforms" -name android.jar -type f 2>/dev/null || true; } | sort_versions | tail -n 1)
 
-if [ -z "$D8_BIN" ] || [ ! -x "$D8_BIN" ]; then
+if [ -z "$D8_BIN" ] || [ ! -f "$D8_BIN" ]; then
     echo "[!] ERROR: d8 tool not found in $ANDROID_SDK/build-tools"
     exit 1
 fi
@@ -46,15 +70,20 @@ DEXLIB2_VER="3.0.9"
 GUAVA_VER="33.4.0-jre"
 
 # Check if SDK has smali jars, otherwise fetch from Maven Central
-DEXLIB2_JAR=$(find "$ANDROID_SDK/cmdline-tools" -name "smali-dexlib2-*.jar" -type f 2>/dev/null | head -n 1)
-UTIL_JAR=$(find "$ANDROID_SDK/cmdline-tools" -name "smali-util-*.jar" -type f 2>/dev/null | head -n 1)
-GUAVA_JAR=$(find "$ANDROID_SDK/cmdline-tools" -name "guava-*.jar" -type f 2>/dev/null | head -n 1)
+DEXLIB2_JAR=""
+UTIL_JAR=""
+GUAVA_JAR=""
+if [ -d "$ANDROID_SDK/cmdline-tools" ]; then
+    DEXLIB2_JAR=$( { find "$ANDROID_SDK/cmdline-tools" -name "smali-dexlib2-*.jar" -type f 2>/dev/null || true; } | head -n 1)
+    UTIL_JAR=$( { find "$ANDROID_SDK/cmdline-tools" -name "smali-util-*.jar" -type f 2>/dev/null || true; } | head -n 1)
+    GUAVA_JAR=$( { find "$ANDROID_SDK/cmdline-tools" -name "guava-*.jar" -type f 2>/dev/null || true; } | head -n 1)
+fi
 
 if [ -z "$DEXLIB2_JAR" ]; then
     DEXLIB2_JAR="$DEPS_DIR/smali-dexlib2-$DEXLIB2_VER.jar"
     if [ ! -f "$DEXLIB2_JAR" ]; then
         echo "[*] Downloading smali-dexlib2-$DEXLIB2_VER.jar from Google Maven..."
-        curl -sSL "https://dl.google.com/dl/android/maven2/com/android/tools/smali/smali-dexlib2/$DEXLIB2_VER/smali-dexlib2-$DEXLIB2_VER.jar" -o "$DEXLIB2_JAR"
+        download_jar "https://dl.google.com/dl/android/maven2/com/android/tools/smali/smali-dexlib2/$DEXLIB2_VER/smali-dexlib2-$DEXLIB2_VER.jar" "$DEXLIB2_JAR"
     fi
 fi
 
@@ -62,7 +91,7 @@ if [ -z "$UTIL_JAR" ]; then
     UTIL_JAR="$DEPS_DIR/smali-util-$DEXLIB2_VER.jar"
     if [ ! -f "$UTIL_JAR" ]; then
         echo "[*] Downloading smali-util-$DEXLIB2_VER.jar from Google Maven..."
-        curl -sSL "https://dl.google.com/dl/android/maven2/com/android/tools/smali/smali-util/$DEXLIB2_VER/smali-util-$DEXLIB2_VER.jar" -o "$UTIL_JAR"
+        download_jar "https://dl.google.com/dl/android/maven2/com/android/tools/smali/smali-util/$DEXLIB2_VER/smali-util-$DEXLIB2_VER.jar" "$UTIL_JAR"
     fi
 fi
 
@@ -70,14 +99,17 @@ if [ -z "$GUAVA_JAR" ]; then
     GUAVA_JAR="$DEPS_DIR/guava-$GUAVA_VER.jar"
     if [ ! -f "$GUAVA_JAR" ]; then
         echo "[*] Downloading guava-$GUAVA_VER.jar from Maven Central..."
-        curl -sSL "https://repo1.maven.org/maven2/com/google/guava/guava/$GUAVA_VER/guava-$GUAVA_VER.jar" -o "$GUAVA_JAR"
+        download_jar "https://repo1.maven.org/maven2/com/google/guava/guava/$GUAVA_VER/guava-$GUAVA_VER.jar" "$GUAVA_JAR"
     fi
 fi
 
-CP="$DEXLIB2_JAR:$UTIL_JAR:$GUAVA_JAR"
+CP_SEP=":"
+case "$(uname -s 2>/dev/null || echo Linux)" in
+    MINGW*|MSYS*|CYGWIN*) CP_SEP=";" ;;
+esac
+CP="${DEXLIB2_JAR}${CP_SEP}${UTIL_JAR}${CP_SEP}${GUAVA_JAR}"
 
-BUILD_TMP="/tmp/fcm_patcher_build_$$"
-mkdir -p "$BUILD_TMP"
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/fcm_patcher_build.XXXXXX")"
 mkdir -p "$DIR/module/tools"
 mkdir -p "$DIR/out"
 
@@ -105,13 +137,16 @@ if [ ${#JAVAC_FLAGS[@]} -eq 0 ]; then
     fi
 fi
 
-javac "${JAVAC_FLAGS[@]}" -cp "$CP:$ANDROID_JAR" @"$BUILD_TMP/sources.txt" -d "$BUILD_TMP"
+javac "${JAVAC_FLAGS[@]}" -cp "${CP}${CP_SEP}${ANDROID_JAR}" @"$BUILD_TMP/sources.txt" -d "$BUILD_TMP"
 
 # 4. Dex with Android SDK d8
 echo "[2/4] Dexing patcher engine & libraries into patcher.jar (d8)..."
-find "$BUILD_TMP" -name "*.class" > "$BUILD_TMP/classes.txt"
+CLASSES=()
+while IFS= read -r _cls; do
+    [ -n "$_cls" ] && CLASSES+=("$_cls")
+done < <(find "$BUILD_TMP" -name "*.class" | sort)
 "$D8_BIN" --min-api 26 --lib "$ANDROID_JAR" \
-    $(cat "$BUILD_TMP/classes.txt") \
+    "${CLASSES[@]}" \
     "$DEXLIB2_JAR" \
     "$UTIL_JAR" \
     "$GUAVA_JAR" \
@@ -120,7 +155,25 @@ find "$BUILD_TMP" -name "*.class" > "$BUILD_TMP/classes.txt"
 PATCHER_SIZE=$(ls -lh "$DIR/module/tools/patcher.jar" | awk '{print $5}')
 echo "  -> Compiled module/tools/patcher.jar ($PATCHER_SIZE)"
 
-# 5. Set Execution Permissions
+# 5. Normalize LF Line Endings on Module Scripts & Set Execution Permissions
+for _sf in \
+    "$DIR/module/customize.sh" \
+    "$DIR/module/post-fs-data.sh" \
+    "$DIR/module/service.sh" \
+    "$DIR/module/uninstall.sh" \
+    "$DIR/module/restore-on-boot.sh" \
+    "$DIR/module/common.sh" \
+    "$DIR/module/repatch.sh" \
+    "$DIR/module/action.sh" \
+    "$DIR/module/tools/patcher" \
+    "$DIR/module/webroot/cgi-bin/exec" \
+    "$DIR/module/module.prop"; do
+    if [ -f "$_sf" ] && grep -q $'\r' "$_sf" 2>/dev/null; then
+        echo "  -> Normalizing CRLF -> LF on ${_sf#$DIR/}"
+        tr -d '\r' < "$_sf" > "${_sf}.lf.$$" && mv -f "${_sf}.lf.$$" "$_sf"
+    fi
+done
+
 chmod +x "$DIR/module/customize.sh" 2>/dev/null || true
 chmod +x "$DIR/module/post-fs-data.sh" 2>/dev/null || true
 chmod +x "$DIR/module/service.sh" 2>/dev/null || true
@@ -128,16 +181,17 @@ chmod +x "$DIR/module/uninstall.sh" 2>/dev/null || true
 chmod +x "$DIR/module/restore-on-boot.sh" 2>/dev/null || true
 chmod +x "$DIR/module/common.sh" 2>/dev/null || true
 chmod +x "$DIR/module/repatch.sh" 2>/dev/null || true
+chmod +x "$DIR/module/action.sh" 2>/dev/null || true
 chmod +x "$DIR/module/tools/patcher" 2>/dev/null || true
 chmod +x "$DIR/module/webroot/cgi-bin/exec" 2>/dev/null || true
 
 # 6. Package Flashable Module ZIP into out/
 OUT_DIR="$DIR/out"
 MODULE_VER=$(grep "^version=" "$DIR/module/module.prop" | cut -d= -f2 | tr -d '\r')
-[ -z "$MODULE_VER" ] && MODULE_VER="v1.2"
+[ -z "$MODULE_VER" ] && MODULE_VER="dev"
 ZIP_NAME="XNotifyFix-${MODULE_VER}.zip"
 FINAL_ZIP="$OUT_DIR/$ZIP_NAME"
-rm -f "$FINAL_ZIP"
+rm -f "$FINAL_ZIP" "$OUT_DIR/${ZIP_NAME}.sha256"
 
 echo "[3/4] Packaging flashable KernelSU/Magisk module zip into out/$ZIP_NAME..."
 cd "$DIR/module"
@@ -147,9 +201,11 @@ cd "$DIR"
 ZIP_SIZE=$(ls -lh "$FINAL_ZIP" | awk '{print $5}')
 echo "  -> Created: $FINAL_ZIP ($ZIP_SIZE)"
 
-# 7. Generate SHA256 Checksum
+# 7. Generate SHA256 Checksum & Sidecar File
 if command -v sha256sum >/dev/null 2>&1; then
-    echo "  -> SHA256: $(sha256sum "$FINAL_ZIP" | awk '{print $1}')"
+    (cd "$OUT_DIR" && sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256")
+    echo "  -> SHA256: $(awk '{print $1}' "$OUT_DIR/${ZIP_NAME}.sha256")"
+    echo "  -> Checksum file: $OUT_DIR/${ZIP_NAME}.sha256"
 fi
 
 echo "================================================="

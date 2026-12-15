@@ -8,14 +8,12 @@ import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.builder.instruction.*;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
-import com.android.tools.smali.dexlib2.iface.DexFile;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
-import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.hyperos.fcm.patcher.common.AlignedJarRepacker;
 import com.hyperos.fcm.patcher.common.DexUtils;
@@ -40,7 +38,7 @@ public class Miui14A13GlobalMiuiServicesPatcher {
 
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(sourceJar, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(sourceJar, null);
 
             List<String> entryNames = container.getDexEntryNames();
             System.out.println("[MIUI 14 / A13 Global miui-services.jar] Scanning Multi-DEX container (" + entryNames.size() + " DEX entries)...");
@@ -56,19 +54,35 @@ public class Miui14A13GlobalMiuiServicesPatcher {
             System.out.println("  -> [DEX-GUARD] Designated carrier entry for FcmWakeFilter: " + carrierEntryName);
 
             Map<String, byte[]> replacementDexMap = new HashMap<>();
+            List<ClassDef> spilledClasses = new ArrayList<>();
+            Opcodes detectedOpcodes = null;
             boolean greezeFound = false;
             boolean bqFound = false;
 
-            for (String entryName : entryNames) {
+            List<String> orderedEntryNames = new ArrayList<>(entryNames);
+            if (orderedEntryNames.remove(carrierEntryName)) {
+                orderedEntryNames.add(carrierEntryName);
+            }
+
+            for (String entryName : orderedEntryNames) {
                 MultiDexContainer.DexEntry<? extends DexBackedDexFile> dexEntry = container.getEntry(entryName);
                 if (dexEntry == null) continue;
                 DexBackedDexFile dexFile = dexEntry.getDexFile();
+                Opcodes entryOpcodes = DexUtils.resolveOpcodes(dexFile, detectedOpcodes);
+                if (detectedOpcodes == null) {
+                    detectedOpcodes = entryOpcodes;
+                }
 
                 boolean dexModified = false;
                 List<ClassDef> classesList = new ArrayList<>();
 
                 for (ClassDef cd : dexFile.getClasses()) {
                     String type = cd.getType();
+                    if (DexUtils.isFcmWakeFilterType(type)) {
+                        // Strip any pre-existing FcmWakeFilter classes so re-patching is idempotent.
+                        dexModified = true;
+                        continue;
+                    }
 
                     // Vector 2 & 3: GreezeManagerService
                     if (type.equals(GREEZE_CLASS)) {
@@ -82,17 +96,22 @@ public class Miui14A13GlobalMiuiServicesPatcher {
                         for (Method m : cd.getMethods()) {
                             // 1. Hook isRestrictBackgroundAction(String localhost, int callerUid, String callerPkgName, int calleeUid, String calleePkgName)Z
                             if (m.getName().equals("isRestrictBackgroundAction") && m.getImplementation() != null) {
-                                int paramCount = 0;
-                                for (CharSequence pt : m.getParameterTypes()) paramCount++;
+                                int paramCount = m.getParameterTypes().size();
+                                int ownLocals = m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m);
+                                boolean sigOk = paramCount == 5
+                                    && DexUtils.paramTypeIs(m, 4, "Ljava/lang/String;")
+                                    && ownLocals >= 1;
 
-                                if (paramCount == 5) {
-                                    System.out.println("    -> Injecting noteGreezeCallee hook into isRestrictBackgroundAction (5 params)");
+                                if (sigOk) {
                                     MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                     int totalRegs = mut.getRegisterCount();
-                                    int paramRegs = DexUtils.paramRegCount(m);
-                                    int p0 = totalRegs - paramRegs;
-                                    int pCallee = p0 + 5; // calleePkgName
+                                    int pCallee = DexUtils.paramRegister(m, totalRegs, 4); // calleePkgName
+                                    if (pCallee < 0) {
+                                        methods.add(m);
+                                        continue;
+                                    }
 
+                                    System.out.println("    -> Injecting noteGreezeCallee hook into isRestrictBackgroundAction (5 params, callee=v" + pCallee + ")");
                                     ImmutableMethodReference noteCalleeRef = new ImmutableMethodReference(
                                         "Lcom/android/server/am/FcmWakeFilter;", "noteGreezeCallee",
                                         Collections.singletonList("Ljava/lang/String;"), "V");
@@ -107,22 +126,32 @@ public class Miui14A13GlobalMiuiServicesPatcher {
                                     hookedRestrictAction = true;
                                     dexModified = true;
                                 } else {
+                                    if (paramCount == 5) {
+                                        System.err.println("    -> [SKIP] isRestrictBackgroundAction has an unexpected signature/frame");
+                                    }
                                     methods.add(m);
                                 }
 
                             // 2. Hook isNeedAllowRequest(int callerUid, String callerPkgName, int calleeUid)Z
                             } else if (m.getName().equals("isNeedAllowRequest") && m.getImplementation() != null) {
-                                int paramCount = 0;
-                                for (CharSequence pt : m.getParameterTypes()) paramCount++;
+                                int paramCount = m.getParameterTypes().size();
+                                int ownLocals = m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m);
+                                boolean returnOk = m.getReturnType().equals("Z") || m.getReturnType().equals("I");
+                                boolean sigOk = paramCount == 3
+                                    && returnOk
+                                    && DexUtils.paramTypeIs(m, 1, "Ljava/lang/String;")
+                                    && ownLocals >= 1;
 
-                                if (paramCount == 3) {
-                                    System.out.println("    -> Injecting checkGreezeAllowRequest hook into isNeedAllowRequest (3 params)");
+                                if (sigOk) {
                                     MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                     int totalRegs = mut.getRegisterCount();
-                                    int paramRegs = DexUtils.paramRegCount(m);
-                                    int p0 = totalRegs - paramRegs;
-                                    int pCaller = p0 + 2; // callerPkgName
+                                    int pCaller = DexUtils.paramRegister(m, totalRegs, 1); // callerPkgName
+                                    if (pCaller < 0) {
+                                        methods.add(m);
+                                        continue;
+                                    }
 
+                                    System.out.println("    -> Injecting checkGreezeAllowRequest hook into isNeedAllowRequest (3 params, caller=v" + pCaller + ")");
                                     Label stockLabel = mut.newLabelForIndex(0);
 
                                     ImmutableMethodReference checkAllowRef = new ImmutableMethodReference(
@@ -142,18 +171,21 @@ public class Miui14A13GlobalMiuiServicesPatcher {
                                     hookedNeedAllow = true;
                                     dexModified = true;
                                 } else {
+                                    if (paramCount == 3) {
+                                        System.err.println("    -> [SKIP] isNeedAllowRequest has an unexpected signature/frame");
+                                    }
                                     methods.add(m);
                                 }
 
                             // 3. Optional triggerGMSLimitAction (Vector 3)
-                            } else if (m.getName().equals("triggerGMSLimitAction") && m.getReturnType().equals("V")) {
+                            } else if (m.getName().equals("triggerGMSLimitAction") && m.getReturnType().equals("V") && m.getImplementation() != null) {
                                 System.out.println("    -> Rewriting triggerGMSLimitAction()V to return-void");
                                 List<com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction> insns = Collections.singletonList(
                                     new com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x(Opcode.RETURN_VOID)
                                 );
                                 com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation newImpl =
                                     new com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation(
-                                        com.hyperos.fcm.patcher.common.DexUtils.paramRegCount(m), insns, null, null);
+                                        DexUtils.paramRegCount(m), insns, null, null);
                                 methods.add(new ImmutableMethod(
                                     m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                     m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), newImpl));
@@ -198,7 +230,7 @@ public class Miui14A13GlobalMiuiServicesPatcher {
 
                                 int idx = 0;
                                 for (BuilderInstruction ins : mut.getInstructions()) {
-                                    if (ins instanceof BuilderInstruction21c) {
+                                    if (ins instanceof BuilderInstruction21c && ins.getOpcode() == Opcode.SGET_BOOLEAN) {
                                         BuilderInstruction21c refIns = (BuilderInstruction21c) ins;
                                         if (refIns.getReference() instanceof FieldReference) {
                                             FieldReference fr = (FieldReference) refIns.getReference();
@@ -213,18 +245,20 @@ public class Miui14A13GlobalMiuiServicesPatcher {
                                 }
 
                                 if (replaceIdx != -1) {
-                                    mut.replaceInstruction(replaceIdx, new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1));
-                                    System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const/4 v" + targetReg + ", 1 at index " + replaceIdx);
+                                    mut.replaceInstruction(replaceIdx, targetReg < 16
+                                        ? new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1)
+                                        : new BuilderInstruction21s(Opcode.CONST_16, targetReg, 1));
+                                    System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const v" + targetReg + ", 1 at index " + replaceIdx);
                                     result.v4_autostart_bypass = true;
-                                    result.v4_note = type.substring(1, type.length() - 1) + ".checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const/4 1)";
+                                    result.v4_note = type.substring(1, type.length() - 1) + ".checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const 1)";
                                     dexModified = true;
+                                    methods.add(new ImmutableMethod(
+                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 } else {
                                     System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD instruction not found in " + type + "#checkApplicationAutoStart");
+                                    methods.add(m);
                                 }
-
-                                methods.add(new ImmutableMethod(
-                                    m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                    m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                             } else {
                                 methods.add(m);
                             }
@@ -239,45 +273,51 @@ public class Miui14A13GlobalMiuiServicesPatcher {
                     }
                 }
 
-                // Inject FcmWakeFilter into designated carrier entry to prevent 64K method table overflow
-                if (entryName.equals(carrierEntryName) && !fcmFilterClassDefs.isEmpty()) {
-                    classesList.addAll(fcmFilterClassDefs);
-                    dexModified = true;
-                    System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into carrier entry " + entryName);
+                // Inject FcmWakeFilter and any spilled classes into designated carrier entry
+                if (entryName.equals(carrierEntryName)) {
+                    if (!fcmFilterClassDefs.isEmpty()) {
+                        classesList.addAll(fcmFilterClassDefs);
+                        dexModified = true;
+                        System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into carrier entry " + entryName);
+                    }
+                    if (!spilledClasses.isEmpty()) {
+                        classesList.addAll(spilledClasses);
+                        dexModified = true;
+                        System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into carrier entry " + entryName);
+                        spilledClasses.clear();
+                    }
                 }
 
                 if (dexModified) {
-                    final Set<ClassDef> classesSet = new LinkedHashSet<>(classesList);
-                    DexFile outDexFile = new DexFile() {
-                        @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                        @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                    };
-
-                    File tempDex = new File(workDir, "patched_miui14_a13_global_miui_" + entryName);
-                    DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                    byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                    tempDex.delete();
-
+                    byte[] patchedBytes = DexUtils.writeDexWithSpill(
+                        workDir, "patched_miui14_a13_global_miui_", entryName, carrierEntryName,
+                        classesList, spilledClasses, entryOpcodes, Miui14A13GlobalMiuiServicesPatcher::isProtectedClass);
                     replacementDexMap.put(entryName, patchedBytes);
                     System.out.println("  -> [PASS] Patched and buffered " + entryName + " (" + patchedBytes.length + " bytes)");
                 }
             }
 
             // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it
-            if (!fcmFilterClassDefs.isEmpty() && !replacementDexMap.containsKey(carrierEntryName)) {
-                final Set<ClassDef> classesSet = new LinkedHashSet<>(fcmFilterClassDefs);
-                DexFile outDexFile = new DexFile() {
-                    @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                    @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                };
-
-                File tempDex = new File(workDir, "patched_miui14_a13_global_miui_" + carrierEntryName);
-                DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                tempDex.delete();
-
+            if (!replacementDexMap.containsKey(carrierEntryName) && (!fcmFilterClassDefs.isEmpty() || !spilledClasses.isEmpty())) {
+                List<ClassDef> carrierClasses = new ArrayList<>();
+                carrierClasses.addAll(fcmFilterClassDefs);
+                carrierClasses.addAll(spilledClasses);
+                int spillCount = spilledClasses.size();
+                spilledClasses.clear();
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_miui14_a13_global_miui_" + carrierEntryName, carrierClasses, detectedOpcodes);
                 replacementDexMap.put(carrierEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into newly allocated carrier entry " + carrierEntryName);
+                System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) ("
+                    + spillCount + " spilled classes) into newly allocated carrier entry " + carrierEntryName);
+            }
+
+            if (!spilledClasses.isEmpty()) {
+                String overflowEntryName = DexUtils.nextOverflowDexName(entryNames, replacementDexMap.keySet());
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_miui14_a13_global_miui_" + overflowEntryName, spilledClasses, detectedOpcodes);
+                replacementDexMap.put(overflowEntryName, patchedBytes);
+                System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into overflow entry " + overflowEntryName);
+                spilledClasses.clear();
             }
 
             if (!greezeFound || !result.v2_screenoff_thaw) {
@@ -305,5 +345,12 @@ public class Miui14A13GlobalMiuiServicesPatcher {
             e.printStackTrace();
             return result;
         }
+    }
+
+    private static boolean isProtectedClass(String type) {
+        return GREEZE_CLASS.equals(type)
+            || BQ_IMPL_CLASS.equals(type)
+            || BQ_MODERN_CLASS.equals(type)
+            || DexUtils.isFcmWakeFilterType(type);
     }
 }

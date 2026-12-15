@@ -10,7 +10,7 @@ on:
         description: 'Direct download URL for user miui-services.jar'
         required: true
       sdk_version:
-        description: 'Android SDK level (e.g. 33 for A13, 34 for A14, 35 for A15, 36 for A16)'
+        description: 'Android SDK level (e.g. 33 for A13, 34 for A14, 35 for A15, 36 for A16, 37 for A17)'
         required: false
         default: '36'
       os_type:
@@ -21,6 +21,9 @@ on:
         description: 'Region (cn or global)'
         required: false
         default: 'cn'
+
+permissions:
+  contents: read
 
 jobs:
   test-user:
@@ -50,13 +53,54 @@ jobs:
           yes | sdkmanager --licenses || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Download User Jars
+      - name: Validate Inputs & Download User Jars
+        env:
+          SERVICES_URL: ${{ github.event.inputs.services_url }}
+          MIUI_SERVICES_URL: ${{ github.event.inputs.miui_services_url }}
+          SDK_VERSION: ${{ github.event.inputs.sdk_version }}
+          OS_TYPE: ${{ github.event.inputs.os_type }}
+          REGION: ${{ github.event.inputs.region }}
         run: |
+          set -euo pipefail
+          if ! [[ "$SDK_VERSION" =~ ^[0-9]+$ ]]; then
+            echo "[!] Invalid sdk_version: must be numeric" >&2
+            exit 1
+          fi
+          case "$OS_TYPE" in
+            hyperos|hyperos3|hyperos4|miui14) ;;
+            *) echo "[!] Invalid os_type: must be hyperos or miui14" >&2; exit 1 ;;
+          esac
+          case "$REGION" in
+            cn|global) ;;
+            *) echo "[!] Invalid region: must be cn or global" >&2; exit 1 ;;
+          esac
+          case "$SERVICES_URL" in
+            http://*|https://*) ;;
+            *) echo "[!] Invalid services_url: must start with http:// or https://" >&2; exit 1 ;;
+          esac
+          case "$MIUI_SERVICES_URL" in
+            http://*|https://*) ;;
+            *) echo "[!] Invalid miui_services_url: must start with http:// or https://" >&2; exit 1 ;;
+          esac
+
           mkdir -p /tmp/user_test_fixture
           echo "[*] Downloading user services.jar..."
-          curl -sSL "${{ github.event.inputs.services_url }}" -o /tmp/user_test_fixture/services.jar
+          curl -fsSL -- "$SERVICES_URL" -o /tmp/user_test_fixture/services.jar
           echo "[*] Downloading user miui-services.jar..."
-          curl -sSL "${{ github.event.inputs.miui_services_url }}" -o /tmp/user_test_fixture/miui-services.jar
+          curl -fsSL -- "$MIUI_SERVICES_URL" -o /tmp/user_test_fixture/miui-services.jar
+
+          for jar in /tmp/user_test_fixture/services.jar /tmp/user_test_fixture/miui-services.jar; do
+            sz=$(stat -c%s "$jar")
+            if [ "$sz" -lt 100000 ]; then
+              echo "[!] Downloaded $jar is too small ($sz bytes) - check that the URL is a direct download link." >&2
+              exit 1
+            fi
+            magic=$(od -An -tx1 -N4 "$jar" | tr -d ' \n')
+            if [ "$magic" != "504b0304" ]; then
+              echo "[!] Downloaded $jar is not a valid ZIP/JAR archive (magic: $magic)." >&2
+              exit 1
+            fi
+          done
           ls -lh /tmp/user_test_fixture/
 
       - name: Build Patcher Engine
@@ -65,19 +109,27 @@ jobs:
           ./build.sh
 
       - name: Execute Test on User JARs
+        env:
+          SDK_VERSION: ${{ github.event.inputs.sdk_version }}
+          OS_TYPE: ${{ github.event.inputs.os_type }}
+          REGION: ${{ github.event.inputs.region }}
         run: |
+          set -euo pipefail
           mkdir -p tests/fixtures/user_submitted
           cp /tmp/user_test_fixture/services.jar tests/fixtures/user_submitted/services.jar
           cp /tmp/user_test_fixture/miui-services.jar tests/fixtures/user_submitted/miui-services.jar
-          cat <<EOF > tests/fixtures/user_submitted/version.json
-          {
-            "codename": "user_submitted",
-            "device": "User Device",
-            "version": "user-test",
-            "sdk": ${{ github.event.inputs.sdk_version }},
-            "os": "${{ github.event.inputs.os_type }}",
-            "region": "${{ github.event.inputs.region }}"
+          python3 -c '
+          import json, os
+          meta = {
+              "codename": "user_submitted",
+              "device": "User Device",
+              "version": "user-test",
+              "sdk": int(os.environ["SDK_VERSION"]),
+              "os": os.environ["OS_TYPE"],
+              "region": os.environ["REGION"],
           }
-          EOF
+          with open("tests/fixtures/user_submitted/version.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          '
           chmod +x tests/run_ci_tests.sh
-          ./tests/run_ci_tests.sh
+          ./tests/run_ci_tests.sh tests/fixtures/user_submitted

@@ -1,41 +1,81 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Automated CI & Local Test Runner for HyperOS FCM Bytecode Patcher
-# Verifies all ROM archetypes in test matrix with multi-DEX structural validation
+# Automated CI & Local Test Runner for XNotifyFix Bytecode Patcher
+# Modes:
+#   ./tests/run_ci_tests.sh [fixtures_dir]              Run unit + integration tests
+#   ./tests/run_ci_tests.sh --unit-only                 Run fast unit, shell & static tests only
+#   ./tests/run_ci_tests.sh --integration-only [dir]    Run ROM fixture integration tests only
 # ==============================================================================
-set -e
+set -eo pipefail
+
+sort_versions() {
+    if printf '1\n2\n' | sort -V >/dev/null 2>&1; then
+        sort -V
+    else
+        sort
+    fi
+}
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$DIR"
 
+RUN_UNIT=1
+RUN_INTEGRATION=1
+FIXTURES_ARG=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --unit-only)
+            RUN_UNIT=1
+            RUN_INTEGRATION=0
+            shift
+            ;;
+        --integration-only)
+            RUN_UNIT=0
+            RUN_INTEGRATION=1
+            shift
+            ;;
+        *)
+            FIXTURES_ARG="$1"
+            shift
+            ;;
+    esac
+done
+
 echo "================================================="
-echo " Starting Automated FCM Patcher CI Test Suite    "
+echo " Starting XNotifyFix Automated Test Suite        "
 echo "================================================="
 
-# 0. Shell-side tests. No JDK, no fixtures, no device: these run first because
-# they need nothing at all, so a broken AppOps round trip is reported before the
-# suite spends time resolving a toolchain.
-# Run inside the if condition: errexit is suspended there, so a failure reaches
-# the banner instead of terminating the script on the test line itself.
-echo "[0/4] Executing FSI AppOps backup/restore tests"
-if ! bash "$DIR/tests/fsi_appops_test.sh"; then
-    echo "================================================="
-    echo " FSI AppOps backup/restore tests FAILED ✗"
-    echo "================================================="
-    exit 1
+# 0. Shell-side unit & static tests (no JDK, no ROM fixtures, no device)
+if [ "$RUN_UNIT" -eq 1 ]; then
+    echo "[0/4] Executing FSI AppOps backup/restore tests"
+    if ! bash "$DIR/tests/fsi_appops_test.sh"; then
+        echo "================================================="
+        echo " FSI AppOps backup/restore tests FAILED ✗"
+        echo "================================================="
+        exit 1
+    fi
+    echo ""
+    echo "[0/4] Executing AOT cache survival tests"
+    if ! bash "$DIR/tests/aot_cache_survival_test.sh"; then
+        echo "================================================="
+        echo " AOT cache survival tests FAILED ✗"
+        echo "================================================="
+        exit 1
+    fi
+    echo ""
+    echo "[0/4] Executing module helpers, metamodule, CGI & static tests"
+    if ! bash "$DIR/tests/module_helpers_test.sh"; then
+        echo "================================================="
+        echo " Module helpers & static tests FAILED ✗"
+        echo "================================================="
+        exit 1
+    fi
+    echo ""
 fi
-echo ""
-echo "[0/4] Executing AOT cache survival tests"
-if ! bash "$DIR/tests/aot_cache_survival_test.sh"; then
-    echo "================================================="
-    echo " AOT cache survival tests FAILED ✗"
-    echo "================================================="
-    exit 1
-fi
-echo ""
 
 # 1. Resolve Java / JDK Environment
-if [ -z "$JAVA_HOME" ] || [ ! -x "$JAVA_HOME/bin/javac" ]; then
+if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/javac" ]; then
     if [ -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
         source "$HOME/.sdkman/bin/sdkman-init.sh" 2>/dev/null || true
     fi
@@ -63,7 +103,7 @@ if ! command -v javac &>/dev/null || ! command -v java &>/dev/null; then
     exit 1
 fi
 
-DEPS_DIR="$DIR/.deps"
+DEPS_DIR=".deps"
 mkdir -p "$DEPS_DIR"
 DEXLIB2_VER="3.0.9"
 GUAVA_VER="33.4.0-jre"
@@ -72,14 +112,17 @@ download_dep() {
     local url="$1"
     local dest="$2"
     if [ -f "$dest" ]; then
-        local sz=$(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest" 2>/dev/null || echo 0)
+        local sz
+        sz=$(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest" 2>/dev/null || echo 0)
         if [ "$sz" -lt 1000 ]; then
             rm -f "$dest"
         fi
     fi
     if [ ! -f "$dest" ]; then
         echo "[*] Downloading $(basename "$dest")..."
-        curl -sSL "$url" -o "$dest"
+        local tmp="${dest}.tmp.$$"
+        curl -fsSL "$url" -o "$tmp"
+        mv -f "$tmp" "$dest"
     fi
 }
 
@@ -87,29 +130,43 @@ download_dep "https://dl.google.com/dl/android/maven2/com/android/tools/smali/sm
 download_dep "https://dl.google.com/dl/android/maven2/com/android/tools/smali/smali-util/$DEXLIB2_VER/smali-util-$DEXLIB2_VER.jar" "$DEPS_DIR/smali-util-$DEXLIB2_VER.jar"
 download_dep "https://repo1.maven.org/maven2/com/google/guava/guava/$GUAVA_VER/guava-$GUAVA_VER.jar" "$DEPS_DIR/guava-$GUAVA_VER.jar"
 
-CP="$DEPS_DIR/smali-dexlib2-$DEXLIB2_VER.jar:$DEPS_DIR/smali-util-$DEXLIB2_VER.jar:$DEPS_DIR/guava-$GUAVA_VER.jar"
+CP_SEP=":"
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*)
+        CP_SEP=";"
+        export MSYS_NO_PATHCONV=1
+        export MSYS2_ARG_CONV_EXCL="*"
+        ;;
+esac
+
+CP="$DEPS_DIR/smali-dexlib2-$DEXLIB2_VER.jar${CP_SEP}$DEPS_DIR/smali-util-$DEXLIB2_VER.jar${CP_SEP}$DEPS_DIR/guava-$GUAVA_VER.jar"
 
 # 2. Resolve Android Platform Jar
 ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-ANDROID_JAR=$(find "$ANDROID_SDK/platforms" -name android.jar -type f 2>/dev/null | sort -V | tail -n 1)
+ANDROID_JAR=$( { find "$ANDROID_SDK/platforms" -name android.jar -type f 2>/dev/null || true; } | sort_versions | tail -n 1 || true)
 
 if [ -z "$ANDROID_JAR" ] || [ ! -f "$ANDROID_JAR" ]; then
     echo "[!] Warning: android.jar not found in SDK platforms. Using fallback stub compilation."
     download_dep "https://repo1.maven.org/maven2/com/google/android/android/4.1.1.4/android-4.1.1.4.jar" "$DEPS_DIR/android-stub.jar"
     if [ -f "$DEPS_DIR/android-stub.jar" ]; then
-        ANDROID_CP="$CP:$DEPS_DIR/android-stub.jar"
+        ANDROID_CP="$CP${CP_SEP}$DEPS_DIR/android-stub.jar"
     else
         ANDROID_CP="$CP"
     fi
 else
+    if [ "$CP_SEP" = ";" ] && command -v cygpath >/dev/null 2>&1; then
+        ANDROID_JAR="$(cygpath -m "$ANDROID_JAR")"
+    fi
     echo "[*] Using Android SDK Platform: $ANDROID_JAR"
-    ANDROID_CP="$CP:$ANDROID_JAR"
+    ANDROID_CP="$CP${CP_SEP}$ANDROID_JAR"
 fi
 
-# 3. Compile Java Sources
-BUILD_CLASSES="$DIR/out/classes"
-mkdir -p "$BUILD_CLASSES"
-find "$DIR/src" "$DIR/tests/src" -name "*.java" > "$DIR/out/sources.txt"
+# 3. Compile Java Sources & Test Runtime Stubs (relative paths for Linux + Git Bash portability)
+BUILD_CLASSES="out/classes"
+TEST_STUBS_CLASSES="out/test-stubs"
+rm -rf "$BUILD_CLASSES" "$TEST_STUBS_CLASSES"
+mkdir -p "$BUILD_CLASSES" "$TEST_STUBS_CLASSES"
+find src tests/src -name "*.java" > out/sources.txt
 
 echo "[1/4] Compiling Java bytecode patcher & test suite sources..."
 JAVAC_FLAGS=()
@@ -128,42 +185,75 @@ if [ ${#JAVAC_FLAGS[@]} -eq 0 ]; then
     fi
 fi
 
-javac "${JAVAC_FLAGS[@]}" -cp "$ANDROID_CP" @"$DIR/out/sources.txt" -d "$BUILD_CLASSES"
+javac "${JAVAC_FLAGS[@]}" -cp "$ANDROID_CP" @out/sources.txt -d "$BUILD_CLASSES"
 
-# 4. Ensure patcher.jar is built
+if [ -d "tests/stubs" ]; then
+    find tests/stubs -name "*.java" > out/stub_sources.txt
+    if [ -s "out/stub_sources.txt" ]; then
+        javac "${JAVAC_FLAGS[@]}" @out/stub_sources.txt -d "$TEST_STUBS_CLASSES"
+    fi
+fi
+
+# 4. Run Java Unit Tests (no ROM fixtures or d8 required)
+if [ "$RUN_UNIT" -eq 1 ]; then
+    echo "[2/4] Executing DexUtils register resolution unit tests"
+    if ! java -cp "$BUILD_CLASSES${CP_SEP}$ANDROID_CP" com.hyperos.fcm.patcher.test.DexUtilsRegisterTest; then
+        echo "================================================="
+        echo " DexUtils register resolution unit tests FAILED ✗"
+        echo "================================================="
+        exit 1
+    fi
+    echo ""
+    echo "[2/4] Executing Patcher & FcmWakeFilter unit tests"
+    if ! java -cp "$TEST_STUBS_CLASSES${CP_SEP}$BUILD_CLASSES${CP_SEP}$ANDROID_CP" com.hyperos.fcm.patcher.test.PatcherUnitTest; then
+        echo "================================================="
+        echo " Patcher & FcmWakeFilter unit tests FAILED ✗"
+        echo "================================================="
+        exit 1
+    fi
+    echo ""
+fi
+
+if [ "$RUN_INTEGRATION" -eq 0 ]; then
+    echo "================================================="
+    echo " ALL UNIT, SHELL & STATIC TESTS PASSED! ✓"
+    echo "================================================="
+    exit 0
+fi
+
+# 5. Ensure DEX patcher.jar is fresh and built with d8
 PATCHER_JAR="$DIR/module/tools/patcher.jar"
+NEEDS_BUILD=0
 if [ ! -f "$PATCHER_JAR" ]; then
-    if [ -n "$ANDROID_JAR" ] && command -v d8 &>/dev/null; then
-        echo "[2/4] Building module/tools/patcher.jar..."
+    NEEDS_BUILD=1
+elif [ -n "$(find "$DIR/src" -name "*.java" -newer "$PATCHER_JAR" 2>/dev/null | head -n 1)" ]; then
+    echo "[*] Patcher sources changed since $PATCHER_JAR was built; rebuilding..."
+    NEEDS_BUILD=1
+fi
+
+if [ "$NEEDS_BUILD" -eq 1 ]; then
+    D8_BIN=$( { find "$ANDROID_SDK/build-tools" \( -name d8 -o -name d8.bat \) -type f 2>/dev/null || true; } | sort_versions | tail -n 1 || true)
+    if [ -z "$D8_BIN" ]; then
+        D8_BIN="$(command -v d8 2>/dev/null || true)"
+    fi
+    if [ -n "$ANDROID_JAR" ] && [ -n "$D8_BIN" ]; then
+        echo "[3/4] Building module/tools/patcher.jar via build.sh..."
+        chmod +x "$DIR/build.sh" 2>/dev/null || true
         "$DIR/build.sh"
     else
-        echo "[2/4] Packaging fallback test patcher.jar..."
-        mkdir -p "$DIR/module/tools"
-        jar cf "$PATCHER_JAR" -C "$BUILD_CLASSES" .
+        echo "[!] ERROR: Android SDK platform and d8 are required to build DEX patcher.jar for integration tests."
+        echo "    ANDROID_SDK=$ANDROID_SDK"
+        exit 1
     fi
 else
-    echo "[2/4] Using pre-built $PATCHER_JAR"
+    echo "[3/4] Using up-to-date $PATCHER_JAR"
 fi
 
-# 5. Verify Fixtures directory exists
-FIXTURES_DIR="${1:-$DIR/tests/fixtures}"
+# 6. Execute Integration Test Suite across ROM Fixtures
+FIXTURES_DIR="${FIXTURES_ARG:-$DIR/tests/fixtures}"
 mkdir -p "$FIXTURES_DIR"
 
-# 6a. Unit tests. No fixtures, no device: these cover the parameter register arithmetic
-# that yields a jar every structural check accepts and ART rejects only at class load.
-echo "[3/4] Executing DexUtils register resolution unit tests"
-# Run inside the if condition: errexit is suspended there, so a failure reaches the
-# banner instead of terminating the script on the java line.
-if ! java -cp "$ANDROID_CP:$BUILD_CLASSES" com.hyperos.fcm.patcher.test.DexUtilsRegisterTest; then
-    echo "================================================="
-    echo " DexUtils register resolution unit tests FAILED ✗"
-    echo "================================================="
-    exit 1
-fi
-echo ""
-
-# 6b. Execute Test Suite
-echo "[3/4] Executing Patcher Integration Test Suite across: $FIXTURES_DIR"
+echo "[4/4] Executing Patcher Integration Test Suite across: $FIXTURES_DIR"
 STAGE_OUT="/tmp/fcm_test_runs_$$"
 mkdir -p "$STAGE_OUT"
 
@@ -172,15 +262,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-java -cp "$ANDROID_CP:$BUILD_CLASSES" com.hyperos.fcm.patcher.test.PatcherIntegrationTest \
+TEST_STATUS=0
+java -cp "$BUILD_CLASSES${CP_SEP}$ANDROID_CP" com.hyperos.fcm.patcher.test.PatcherIntegrationTest \
     "$FIXTURES_DIR" \
     "$PATCHER_JAR" \
-    "$STAGE_OUT"
-
-TEST_STATUS=$?
+    "$STAGE_OUT" || TEST_STATUS=$?
 
 echo "================================================="
-if [ $TEST_STATUS -eq 0 ]; then
+if [ "$TEST_STATUS" -eq 0 ]; then
     echo " ALL TARGET FIXTURES PASSED TEST VALIDATION! ✓"
 else
     echo " TEST SUITE FAILED! ✗"
@@ -188,17 +277,17 @@ fi
 echo "================================================="
 
 # 7. Generate GitHub Step Summary if running in GitHub Actions
-if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     TARGET_LABEL="$(basename "$FIXTURES_DIR")"
     if [ "$TARGET_LABEL" = "fixtures" ]; then
         TARGET_LABEL="All ROM Fixtures"
     fi
     cat <<EOF >> "$GITHUB_STEP_SUMMARY"
-### 🧪 HyperOS FCM Patcher Verification: \`$TARGET_LABEL\`
-- **Result**: $([ $TEST_STATUS -eq 0 ] && echo "PASS ✓" || echo "FAIL ✗")
+### 🧪 XNotifyFix Patcher Verification: \`$TARGET_LABEL\`
+- **Result**: $([ "$TEST_STATUS" -eq 0 ] && echo "PASS ✓" || echo "FAIL ✗")
 - **Target Path**: \`$FIXTURES_DIR\`
-- **Verified**: FCM Wake Filter (0x20), Screen-OFF Greeze Thaw, GMS Neutralizer, AutoStart Bypass, Anti-Mute, 4-byte DEX alignment, and Multi-DEX Linkage Referential Integrity.
+- **Verified**: V1 FCM Wake Filter (0x20), V2 Screen-OFF Greeze Thaw, V3 GMS Quick-Freeze, V4 AutoStart Bypass, V5 Group/Rate-Limit Mute Filter, V7 Anti-Mute Update, V8 Non-Regression, V9 Aurogon Shield, V14 PlaySound Bypass, V17-V19 RunningCompat/FSI/Alarm, V20 Keep Notifications On Clean, isGmsApp, 4-byte DEX alignment, and Stock-Aware Multi-DEX Linkage Integrity.
 EOF
 fi
 
-exit $TEST_STATUS
+exit "$TEST_STATUS"

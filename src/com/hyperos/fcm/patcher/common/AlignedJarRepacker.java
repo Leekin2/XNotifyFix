@@ -67,17 +67,25 @@ public class AlignedJarRepacker {
                     writeAlignedStoredEntry(zos, cos, entryName, dexBytes);
                     writtenReplacements.add(entryName);
                 } else if (entryName.endsWith(".dex")) {
-                    // 2. Unmodified secondary DEX - read original bytes and write as aligned STORED
-                    byte[] originalDexBytes;
-                    try (InputStream is = srcZip.getInputStream(srcEntry);
-                         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-                        int read;
-                        while ((read = is.read(buffer)) != -1) {
-                            baos.write(buffer, 0, read);
+                    // 2. Unmodified secondary DEX - write as 4-byte aligned STORED without unnecessary buffering
+                    if (srcEntry.getMethod() == ZipEntry.STORED && srcEntry.getSize() >= 0 && srcEntry.getCrc() >= 0) {
+                        try (InputStream is = srcZip.getInputStream(srcEntry)) {
+                            writeAlignedStoredStream(zos, cos, entryName, srcEntry.getSize(), srcEntry.getCrc(), is, buffer);
                         }
-                        originalDexBytes = baos.toByteArray();
+                    } else {
+                        int initialCap = (srcEntry.getSize() > 0 && srcEntry.getSize() <= Integer.MAX_VALUE)
+                            ? (int) srcEntry.getSize() : 65536;
+                        byte[] originalDexBytes;
+                        try (InputStream is = srcZip.getInputStream(srcEntry);
+                             ByteArrayOutputStream baos = new ByteArrayOutputStream(initialCap)) {
+                            int read;
+                            while ((read = is.read(buffer)) != -1) {
+                                baos.write(buffer, 0, read);
+                            }
+                            originalDexBytes = baos.toByteArray();
+                        }
+                        writeAlignedStoredEntry(zos, cos, entryName, originalDexBytes);
                     }
-                    writeAlignedStoredEntry(zos, cos, entryName, originalDexBytes);
                 } else {
                     // 3. Standard Non-DEX entry (e.g. META-INF)
                     ZipEntry copyEntry = new ZipEntry(entryName);
@@ -110,6 +118,25 @@ public class AlignedJarRepacker {
     }
 
     private static void writeAlignedStoredEntry(ZipOutputStream zos, CountingOutputStream cos, String entryName, byte[] data) throws IOException {
+        CRC32 crc = new CRC32();
+        crc.update(data);
+        putAlignedStoredHeader(zos, cos, entryName, data.length, crc.getValue());
+        zos.write(data);
+        zos.closeEntry();
+    }
+
+    private static void writeAlignedStoredStream(ZipOutputStream zos, CountingOutputStream cos,
+            String entryName, long size, long crcValue, InputStream is, byte[] buffer) throws IOException {
+        putAlignedStoredHeader(zos, cos, entryName, size, crcValue);
+        int read;
+        while ((read = is.read(buffer)) != -1) {
+            zos.write(buffer, 0, read);
+        }
+        zos.closeEntry();
+    }
+
+    private static void putAlignedStoredHeader(ZipOutputStream zos, CountingOutputStream cos,
+            String entryName, long size, long crcValue) throws IOException {
         long lfhOffset = cos.getCount();
         byte[] nameBytes = entryName.getBytes(StandardCharsets.UTF_8);
 
@@ -118,14 +145,11 @@ public class AlignedJarRepacker {
         long unpaddedDataOffset = lfhOffset + 30 + nameBytes.length;
         int padding = (int) ((4 - (unpaddedDataOffset % 4)) % 4);
 
-        CRC32 crc = new CRC32();
-        crc.update(data);
-
         ZipEntry entry = new ZipEntry(entryName);
         entry.setMethod(ZipEntry.STORED);
-        entry.setSize(data.length);
-        entry.setCompressedSize(data.length);
-        entry.setCrc(crc.getValue());
+        entry.setSize(size);
+        entry.setCompressedSize(size);
+        entry.setCrc(crcValue);
         entry.setTime(System.currentTimeMillis());
 
         if (padding > 0) {
@@ -133,12 +157,12 @@ public class AlignedJarRepacker {
         }
 
         zos.putNextEntry(entry);
-        zos.write(data);
-        zos.closeEntry();
 
-        long actualDataOffset = lfhOffset + 30 + nameBytes.length + padding;
+        // Verify the actual written data start offset, not just the formula.
+        long actualDataOffset = cos.getCount();
         if (actualDataOffset % 4 != 0) {
-            throw new IllegalStateException("CRITICAL: Failed to 4-byte align DEX entry " + entryName + " (offset: " + actualDataOffset + ")");
+            throw new IllegalStateException("CRITICAL: Failed to 4-byte align DEX entry " + entryName
+                + " (actual offset: " + actualDataOffset + ")");
         }
     }
 }

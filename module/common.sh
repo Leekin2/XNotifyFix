@@ -8,6 +8,49 @@
 # strategy than the install did.
 # ==============================================================================
 
+# Shared atomic directory-based mutex for config/backup/module.prop writes.
+# Fails fast if the parent directory does not exist; reclaims dead-PID locks.
+acquire_file_lock() {
+    _afl_dir="$1"
+    _afl_tries="${2:-30}"
+    [ -n "$_afl_dir" ] || return 1
+    case "$_afl_dir" in
+        */*) [ -d "${_afl_dir%/*}" ] || return 1 ;;
+    esac
+    while [ "$_afl_tries" -gt 0 ]; do
+        if mkdir "$_afl_dir" 2>/dev/null; then
+            echo "$$" > "$_afl_dir/pid" 2>/dev/null || true
+            return 0
+        fi
+        _afl_tries=$((_afl_tries - 1))
+        _afl_pid=$(cat "$_afl_dir/pid" 2>/dev/null | tr -cd '0-9')
+        if [ -n "$_afl_pid" ]; then
+            if ! kill -0 "$_afl_pid" 2>/dev/null; then
+                rm -rf "$_afl_dir" 2>/dev/null || return 1
+                continue
+            fi
+        else
+            _afl_now=$(date +%s 2>/dev/null || echo 0)
+            _afl_ts=$(stat -c %Y "$_afl_dir" 2>/dev/null || echo 0)
+            if [ "$_afl_now" -gt 0 ] && [ "$_afl_ts" -gt 0 ] && [ $((_afl_now - _afl_ts)) -gt 60 ]; then
+                rm -rf "$_afl_dir" 2>/dev/null || return 1
+                continue
+            fi
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    return 1
+}
+
+release_file_lock() {
+    _rfl_dir="$1"
+    [ -n "$_rfl_dir" ] && [ -d "$_rfl_dir" ] || return 0
+    _rfl_pid=$(cat "$_rfl_dir/pid" 2>/dev/null | tr -cd '0-9')
+    if [ -z "$_rfl_pid" ] || [ "$_rfl_pid" = "$$" ]; then
+        rm -rf "$_rfl_dir" 2>/dev/null || true
+    fi
+}
+
 # PowerKeeper state touched by the module is stored in stock_settings.conf.
 # Each userTable backup records both row existence and the bgControl value so
 # restoration can remove rows that the module had to create.
@@ -20,6 +63,7 @@ backup_powerkeeper_state() {
           --where "name='gms_control'" 2>/dev/null)
         _pk_query_status=$?
         [ "$_pk_query_status" -eq 0 ] || return 1
+        [ -n "$_pk_gms_ctrl" ] || return 1
         _pk_gms_ctrl=$(printf '%s\n' "$_pk_gms_ctrl" | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
         [ -z "$_pk_gms_ctrl" ] && _pk_gms_ctrl="true"
         echo "powerkeeper_gms_control=${_pk_gms_ctrl}" >> "$_pk_conf"
@@ -35,8 +79,9 @@ backup_powerkeeper_state() {
           --where "pkgName='${_pk_pkg}' AND userId=0" 2>/dev/null)
         _pk_query_status=$?
         [ "$_pk_query_status" -eq 0 ] || return 1
+        [ -n "$_pk_row" ] || return 1
 
-        if printf '%s\n' "$_pk_row" | grep -q "pkgName=${_pk_pkg}"; then
+        if printf '%s\n' "$_pk_row" | grep -Fq "pkgName=${_pk_pkg}"; then
             _pk_bg_control=$(printf '%s\n' "$_pk_row" | grep -o 'bgControl=[^,]*' | cut -d= -f2- | head -n1 | tr -d '\r')
             _pk_bg_control=$(printf '%s' "$_pk_bg_control" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             [ -z "$_pk_bg_control" ] && _pk_bg_control="NULL"
@@ -51,21 +96,91 @@ backup_powerkeeper_state() {
 ensure_powerkeeper_backup() {
     _pk_target_conf="$1"
     [ -n "$_pk_target_conf" ] || return 1
+    _pk_lock="${_pk_target_conf}.lock"
+    acquire_file_lock "$_pk_lock" 30 || return 1
+
     _pk_tmp="${_pk_target_conf}.tmp.$$"
     rm -f "$_pk_tmp" 2>/dev/null
     if [ -f "$_pk_target_conf" ]; then
-        cp -f "$_pk_target_conf" "$_pk_tmp" 2>/dev/null || return 1
+        if ! cp -f "$_pk_target_conf" "$_pk_tmp" 2>/dev/null; then
+            release_file_lock "$_pk_lock"
+            return 1
+        fi
     else
-        : > "$_pk_tmp" || return 1
+        if ! { : > "$_pk_tmp"; } 2>/dev/null; then
+            release_file_lock "$_pk_lock"
+            return 1
+        fi
     fi
 
     if ! backup_powerkeeper_state "$_pk_tmp"; then
         rm -f "$_pk_tmp" 2>/dev/null
+        release_file_lock "$_pk_lock"
         return 1
     fi
 
-    chmod 0600 "$_pk_tmp" 2>/dev/null
-    mv -f "$_pk_tmp" "$_pk_target_conf" 2>/dev/null
+    chmod 0600 "$_pk_tmp" 2>/dev/null || true
+    _pk_mv_rc=0
+    mv -f "$_pk_tmp" "$_pk_target_conf" 2>/dev/null || _pk_mv_rc=1
+    [ "$_pk_mv_rc" -ne 0 ] && rm -f "$_pk_tmp" 2>/dev/null
+    release_file_lock "$_pk_lock"
+    return "$_pk_mv_rc"
+}
+
+# Single source of truth for disarming PowerKeeper GMS firewall & DNS blocker.
+# Used by both service.sh (boot apply) and cgi-bin/exec (WebUI manual toggle):
+#   - guards on CN ROM or presence of PowerKeeper gms_control
+#   - backs up stock state under lock before mutating
+#   - sets gms_control=false
+#   - sets com.google.android.gms -> noRestrict and com.android.vending -> miuiAuto
+#   - flushes iptables/ip6tables gms_wall chain
+# Pass "require-backup" as $2 to abort without mutating if backup fails.
+disarm_powerkeeper_gms() {
+    _dpk_conf="${1:-}"
+    _dpk_mode="${2:-}"
+    command -v content >/dev/null 2>&1 || return 1
+
+    if [ -z "${ROM_REGION:-}" ] && command -v detect_rom_profile >/dev/null 2>&1; then
+        detect_rom_profile
+    fi
+
+    _dpk_has_gms=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+      --where "name='gms_control'" 2>/dev/null | grep -o 'value=' | head -n1)
+    if [ "${ROM_REGION:-}" != "cn" ] && [ -z "$_dpk_has_gms" ]; then
+        return 0
+    fi
+
+    if [ -n "$_dpk_conf" ]; then
+        if ! ensure_powerkeeper_backup "$_dpk_conf"; then
+            [ "$_dpk_mode" = "require-backup" ] && return 1
+        fi
+    elif [ "$_dpk_mode" = "require-backup" ]; then
+        return 1
+    fi
+
+    _dpk_status=0
+    content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+      --method PUT_misc --arg gms_control --extra value:s:false >/dev/null 2>&1 || _dpk_status=1
+
+    # GMS needs noRestrict for uninterrupted FCM socket; Play Store uses miuiAuto
+    # to avoid background connection loops on China networks.
+    for _dpk_pair in "com.google.android.gms:noRestrict" "com.android.vending:miuiAuto"; do
+        _dpk_pkg="${_dpk_pair%%:*}"
+        _dpk_bg="${_dpk_pair#*:}"
+        _dpk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
+          --where "pkgName='${_dpk_pkg}' AND userId=0" 2>/dev/null)
+        if printf '%s\n' "$_dpk_row" | grep -Fq "pkgName=${_dpk_pkg}"; then
+            content update --uri content://com.miui.powerkeeper.configure/userTable \
+              --bind "bgControl:s:${_dpk_bg}" --where "pkgName='${_dpk_pkg}' AND userId=0" >/dev/null 2>&1 || _dpk_status=1
+        else
+            content insert --uri content://com.miui.powerkeeper.configure/userTable \
+              --bind pkgName:s:"${_dpk_pkg}" --bind userId:i:0 --bind "bgControl:s:${_dpk_bg}" >/dev/null 2>&1 || _dpk_status=1
+        fi
+    done
+
+    iptables -F gms_wall >/dev/null 2>&1 || true
+    ip6tables -F gms_wall >/dev/null 2>&1 || true
+    return "$_dpk_status"
 }
 
 restore_powerkeeper_state() {
@@ -73,20 +188,22 @@ restore_powerkeeper_state() {
     [ -f "$_pk_conf" ] || return 1
     _pk_restore_status=0
 
-    _pk_gms_ctrl=$(awk -F= '$1 == "powerkeeper_gms_control" { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null)
-    [ -z "$_pk_gms_ctrl" ] && _pk_gms_ctrl="true"
-    content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-      --method PUT_misc --arg gms_control --extra value:s:"$_pk_gms_ctrl" 2>/dev/null || _pk_restore_status=1
+    if grep -q '^powerkeeper_gms_control=' "$_pk_conf" 2>/dev/null; then
+        _pk_gms_ctrl=$(awk -F= '$1 == "powerkeeper_gms_control" { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null | tr -d '\r')
+        [ -z "$_pk_gms_ctrl" ] && _pk_gms_ctrl="true"
+        content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+          --method PUT_misc --arg gms_control --extra value:s:"$_pk_gms_ctrl" >/dev/null 2>&1 || _pk_restore_status=1
+    fi
 
     for _pk_pkg in com.google.android.gms com.android.vending; do
         _pk_existed=$(awk -F= -v key="powerkeeper_user:${_pk_pkg}:exists" \
-          '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null)
+          '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null | tr -d '\r')
         if [ "$_pk_existed" = "0" ]; then
             content delete --uri content://com.miui.powerkeeper.configure/userTable \
-              --where "pkgName='${_pk_pkg}' AND userId=0" 2>/dev/null || _pk_restore_status=1
+              --where "pkgName='${_pk_pkg}' AND userId=0" >/dev/null 2>&1 || _pk_restore_status=1
         elif [ "$_pk_existed" = "1" ]; then
             _pk_bg_control=$(awk -F= -v key="powerkeeper_user:${_pk_pkg}:bg_control" \
-              '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null)
+              '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null | tr -d '\r')
             if [ -z "$_pk_bg_control" ]; then
                 _pk_restore_status=1
                 continue
@@ -95,7 +212,7 @@ restore_powerkeeper_state() {
             _pk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
               --where "pkgName='${_pk_pkg}' AND userId=0" 2>/dev/null)
             _pk_query_status=$?
-            if [ "$_pk_query_status" -ne 0 ]; then
+            if [ "$_pk_query_status" -ne 0 ] || [ -z "$_pk_row" ]; then
                 _pk_restore_status=1
                 continue
             fi
@@ -104,12 +221,12 @@ restore_powerkeeper_state() {
             else
                 _pk_binding="bgControl:s:${_pk_bg_control}"
             fi
-            if printf '%s\n' "$_pk_row" | grep -q "pkgName=${_pk_pkg}"; then
+            if printf '%s\n' "$_pk_row" | grep -Fq "pkgName=${_pk_pkg}"; then
                 content update --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind "$_pk_binding" --where "pkgName='${_pk_pkg}' AND userId=0" 2>/dev/null || _pk_restore_status=1
+                  --bind "$_pk_binding" --where "pkgName='${_pk_pkg}' AND userId=0" >/dev/null 2>&1 || _pk_restore_status=1
             else
                 content insert --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind pkgName:s:"$_pk_pkg" --bind userId:i:0 --bind "$_pk_binding" 2>/dev/null || _pk_restore_status=1
+                  --bind pkgName:s:"$_pk_pkg" --bind userId:i:0 --bind "$_pk_binding" >/dev/null 2>&1 || _pk_restore_status=1
             fi
         fi
     done
@@ -262,9 +379,16 @@ backup_fsi_appops() {
     if [ -z "$_bf_conf" ] || [ -z "$_bf_pkg" ]; then
         return 1
     fi
+    _bf_lock="${_bf_conf}.lock"
+    acquire_file_lock "$_bf_lock" 30 || return 1
     # Braces around the redirect: a failing `>` is reported by the shell before
     # a trailing 2>/dev/null on the command itself can suppress it.
-    [ -f "$_bf_conf" ] || { : > "$_bf_conf"; } 2>/dev/null || return 1
+    if [ ! -f "$_bf_conf" ]; then
+        if ! { : > "$_bf_conf"; } 2>/dev/null; then
+            release_file_lock "$_bf_lock"
+            return 1
+        fi
+    fi
 
     for _bf_op in $FSI_APPOPS; do
         # Exact key comparison, not a regex: a package name is full of dots.
@@ -272,9 +396,13 @@ backup_fsi_appops() {
             $1 == key { found = 1; exit } END { exit found ? 0 : 1 }
         ' "$_bf_conf" 2>/dev/null && continue
         _bf_mode=$(read_appop_mode "$_bf_pkg" "$_bf_op")
-        echo "fsi_appop:${_bf_pkg}:${_bf_op}=${_bf_mode}" >> "$_bf_conf" 2>/dev/null || return 1
+        if ! echo "fsi_appop:${_bf_pkg}:${_bf_op}=${_bf_mode}" >> "$_bf_conf" 2>/dev/null; then
+            release_file_lock "$_bf_lock"
+            return 1
+        fi
     done
     chmod 0600 "$_bf_conf" 2>/dev/null || true
+    release_file_lock "$_bf_lock"
     return 0
 }
 
@@ -287,6 +415,8 @@ forget_fsi_appops() {
         return 1
     fi
     [ -f "$_ff_conf" ] || return 0
+    _ff_lock="${_ff_conf}.lock"
+    acquire_file_lock "$_ff_lock" 30 || return 1
 
     _ff_tmp="${_ff_conf}.tmp.$$"
     # Drop this package's records by exact key prefix. grep would treat the dots
@@ -299,6 +429,7 @@ forget_fsi_appops() {
     else
         rm -f "$_ff_tmp" 2>/dev/null
     fi
+    release_file_lock "$_ff_lock"
     return 0
 }
 
@@ -485,9 +616,13 @@ live_miui_services() {
 # metamodule=1/true (the link can be missing on older managers / APatch).
 active_metamodule_dir() {
     _amd=""
-    [ -L /data/adb/metamodule ] && _amd="$(readlink -f /data/adb/metamodule 2>/dev/null)"
-    if [ -z "$_amd" ] || [ ! -d "$_amd" ]; then
-        _amd=""
+    if [ -L /data/adb/metamodule ]; then
+        _amd="$(readlink -f /data/adb/metamodule 2>/dev/null)"
+        if [ -n "$_amd" ] && { [ ! -d "$_amd" ] || [ -f "$_amd/disable" ] || [ -f "$_amd/remove" ]; }; then
+            _amd=""
+        fi
+    fi
+    if [ -z "$_amd" ]; then
         for _amp in /data/adb/modules/*/module.prop; do
             [ -f "$_amp" ] || continue
             grep -Eqi '^metamodule=(1|true)[[:space:]]*$' "$_amp" 2>/dev/null || continue
@@ -529,26 +664,38 @@ metamodule_will_mount() {
     [ -z "$_mmp" ] && [ -f /data/adb/modules/mountify/metamount.sh ] && _mmp="/data/adb/modules/mountify"
     [ -z "$_mmp" ] && [ -f /data/adb/modules/nomount/metamount.sh ] && _mmp="/data/adb/modules/nomount"
     [ -n "$_mmp" ] || return 1
-    METAMODULE_ID="$(basename "$_mmp")"
     [ -f "$_mmp/metamount.sh" ] || return 1
     [ -f "$_mmp/disable" ] && return 1
     [ -f "$_mmp/remove" ] && return 1
+    METAMODULE_ID="$(basename "$_mmp")"
 
-    # Hybrid Mount (hybrid_mount): mounts at KernelSU metamount / APatch
-    # post-mount, after every post-fs-data.sh, honours skip_mount and maps
-    # system/system_ext and system/product like mountify. It overlays whole
-    # framework directories for other modules, which buries a single-file bind
-    # mount made earlier in post-fs-data, so delegating is the only way in. A
-    # rule that sets this module to "ignore" in its config.toml opts us out.
+    # Hybrid Mount (hybrid_mount / hybrid-mount): mounts at KernelSU metamount /
+    # APatch post-mount, after every post-fs-data.sh, honours skip_mount and maps
+    # system/system_ext and system/product like mountify. Check both config dirs.
     case "$METAMODULE_ID" in
         *hybrid*)
-            if awk '
-                /^[[:space:]]*\[/ { insec = ($0 ~ /^[[:space:]]*\[rules\.(")?fcm_notification_fix(")?\][[:space:]]*$/) ; next }
-                insec && /^[[:space:]]*default_mode[[:space:]]*=[[:space:]]*"ignore"/ { found = 1 }
-                END { exit found ? 0 : 1 }
-            ' /data/adb/hybrid-mount/config.toml 2>/dev/null; then
-                return 1
-            fi
+            for _hm_cfg in /data/adb/hybrid_mount/config.toml /data/adb/hybrid-mount/config.toml; do
+                [ -f "$_hm_cfg" ] || continue
+                if awk '
+                    {
+                        line = $0
+                        sub(/#.*/, "", line)
+                    }
+                    line ~ /^[[:space:]]*\[/ {
+                        insec = (line ~ /^[[:space:]]*\[rules\.["'\'']?fcm_notification_fix["'\'']?\][[:space:]]*$/)
+                        next
+                    }
+                    insec && line ~ /^[[:space:]]*(default_)?mode[[:space:]]*=[[:space:]]*["'\'']ignore["'\''][[:space:]]*$/ { found = 1 }
+                    END { exit found ? 0 : 1 }
+                ' "$_hm_cfg" 2>/dev/null; then
+                    return 1
+                fi
+            done
+            return 0
+            ;;
+        meta-overlayfs|meta_overlayfs)
+            # KernelSU v2 official default metamodule: honours skip_mount and
+            # overlays module/system/ over /system and top-level partitions.
             return 0
             ;;
     esac
@@ -559,11 +706,11 @@ metamodule_will_mount() {
     # system/product the same way mountify does. It runs after every module's
     # post-fs-data.sh, so the firmware guard above still decides first. It has no
     # per-module config; only its own safe mode (/data/adb/nomount/disable) stops it.
-    if [ "$(basename "$_mmp")" = "nomount" ]; then
+    if [ "$METAMODULE_ID" = "nomount" ]; then
         [ -f /data/adb/nomount/disable ] && return 1
         return 0
     fi
-    [ "$(basename "$_mmp")" = "mountify" ] || return 1
+    [ "$METAMODULE_ID" = "mountify" ] || return 1
 
     # mountify modes: 2 auto (mounts every module with system/), 1 manual (needs
     # us in modules.txt), 0/other disabled. Only delegate when it will mount us.
@@ -677,24 +824,52 @@ verify_patched_jars() {
         VERIFY_FAILED_REASON="cannot create the verifier workspace, so the jars were left unverified"
         return 1
     fi
-    _vp_status=0
 
-    for _vp_pair in "$1|$2" "$3|$4"; do
+    _vp_boot_image=""
+    for _vp_base in \
+        "/data/misc/apexdata/com.android.art/dalvik-cache" \
+        "/system/framework" \
+        "/apex/com.android.art/javalib"; do
+        if [ -f "$_vp_base/$_vp_isa/boot.art" ]; then
+            _vp_boot_image="$_vp_base/boot.art"
+            break
+        fi
+    done
+
+    _vp_zyg_pid="$(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)"
+    _vp_zyg_pid="${_vp_zyg_pid%% *}"
+    _vp_bcp="$(cat "/proc/$_vp_zyg_pid/environ" 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
+    [ -z "$_vp_bcp" ] && _vp_bcp="${BOOTCLASSPATH:-}"
+
+    _vp_status=0
+    _vp_idx=0
+
+    for _vp_pair in "${1:-}|${2:-}" "${3:-}|${4:-}"; do
+        _vp_idx=$((_vp_idx + 1))
         _vp_jar="${_vp_pair%%|*}"
         _vp_dst="${_vp_pair#*|}"
-        [ -f "$_vp_jar" ] || continue
+        if [ -z "$_vp_jar" ] || [ ! -f "$_vp_jar" ]; then
+            VERIFY_FAILED_JAR="${_vp_dst:-$_vp_jar}"
+            VERIFY_FAILED_REASON="expected patched jar is missing: ${_vp_jar:-<empty>}"
+            _vp_status=1
+            break
+        fi
 
-        if ! "$_vp_dex2oat" \
+        set -- "$_vp_dex2oat" \
             --instruction-set="$_vp_isa" \
             --dex-file="$_vp_jar" \
             --dex-location="$_vp_dst" \
-            --oat-file="$_vp_tmp/verify.oat" \
+            --oat-file="$_vp_tmp/verify_${_vp_idx}.oat" \
             --compiler-filter=verify \
             --abort-on-hard-verifier-error \
-            >"$_vp_tmp/log" 2>&1; then
+            --runtime-arg -Xmx512m
+        [ -n "$_vp_boot_image" ] && set -- "$@" --boot-image="$_vp_boot_image"
+        [ -n "$_vp_bcp" ] && set -- "$@" --runtime-arg "-Xbootclasspath:$_vp_bcp"
+
+        if ! "$@" >"$_vp_tmp/log_${_vp_idx}" 2>&1; then
             VERIFY_FAILED_JAR="$_vp_dst"
-            VERIFY_FAILED_REASON="$(grep -m1 -iE 'verif|reject|cannot|failure' "$_vp_tmp/log" 2>/dev/null)"
-            [ -z "$VERIFY_FAILED_REASON" ] && VERIFY_FAILED_REASON="$(tail -n 1 "$_vp_tmp/log" 2>/dev/null)"
+            VERIFY_FAILED_REASON="$(grep -m1 -iE 'hard|verif|reject|failure|cannot' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null)"
+            [ -z "$VERIFY_FAILED_REASON" ] && VERIFY_FAILED_REASON="$(tail -n 1 "$_vp_tmp/log_${_vp_idx}" 2>/dev/null)"
             _vp_status=1
             break
         fi
@@ -754,16 +929,18 @@ _aot_sync() {
 }
 
 archive_aot_cache() {
-    _ac_dir="$1/$2"
-    _ac_tmp="$1/$2.tmp.$$"
-    _ac_old="$1/$2.old"
+    _ac_root="$1"
+    _ac_isa="$2"
+    _ac_dir="$_ac_root/$_ac_isa"
+    _ac_tmp="$_ac_root/$_ac_isa.tmp.$$"
+    _ac_old="$_ac_root/$_ac_isa.old"
     shift 2
     AOT_ARCHIVED=0
     AOT_ARCHIVE_EXPECTED=0
     # Every recorded path counts, present or not: a publish that lost its vdex
     # must show up as a shortfall, not vanish from both sides of the tally.
     AOT_ARCHIVE_EXPECTED=$#
-    rm -rf "$1/$2".tmp.* 2>/dev/null
+    rm -rf "$_ac_root/$_ac_isa".tmp.* 2>/dev/null
     mkdir -p "$_ac_tmp" 2>/dev/null || return 1
     : > "$_ac_tmp/$AOT_CACHE_MANIFEST.part" 2>/dev/null || { rm -rf "$_ac_tmp"; return 1; }
     for _ac_f in "$@"; do
@@ -783,18 +960,18 @@ archive_aot_cache() {
     rm -rf "$_ac_old" 2>/dev/null
     if [ -d "$_ac_dir" ]; then
         mv "$_ac_dir" "$_ac_old" 2>/dev/null || { rm -rf "$_ac_tmp"; return 1; }
-        _aot_sync "$1"
+        _aot_sync "$_ac_root"
     fi
     if ! mv "$_ac_tmp" "$_ac_dir" 2>/dev/null; then
         # Put the previous archive back rather than leave nothing in place.
         [ -d "$_ac_old" ] && mv "$_ac_old" "$_ac_dir" 2>/dev/null
-        _aot_sync "$1"
+        _aot_sync "$_ac_root"
         rm -rf "$_ac_tmp" 2>/dev/null
         return 1
     fi
-    _aot_sync "$1"
+    _aot_sync "$_ac_root"
     rm -rf "$_ac_old" 2>/dev/null
-    _aot_sync "$1"
+    _aot_sync "$_ac_root"
     [ "$AOT_ARCHIVED" -eq "$AOT_ARCHIVE_EXPECTED" ]
 }
 
@@ -831,7 +1008,17 @@ restore_aot_cache() {
         _rc_src="$_rc_dir/$_rc_name"
         _rc_tgt="$_rc_dst/$_rc_name"
         [ -s "$_rc_src" ] || continue
-        [ -e "$_rc_tgt" ] && continue
+        if [ -e "$_rc_tgt" ]; then
+            # Always re-enforce dalvikcache_data_file SELinux context and 0644/root:root
+            # even when the file is already present: hardlinked archive entries under
+            # /data/adb/modules share an inode whose xattr can be relabeled to
+            # adb_data_file by root-manager install/restorecon, causing ART to reject
+            # the entire AOT cache and drop system_server to JIT.
+            chmod 0644 "$_rc_tgt" 2>/dev/null || true
+            chown root:root "$_rc_tgt" 2>/dev/null || true
+            chcon u:object_r:dalvikcache_data_file:s0 "$_rc_tgt" 2>/dev/null || true
+            continue
+        fi
         if ! ln "$_rc_src" "$_rc_tgt" 2>/dev/null; then
             if cp -f "$_rc_src" "$_rc_tgt.tmp.$$" 2>/dev/null && mv -f "$_rc_tgt.tmp.$$" "$_rc_tgt" 2>/dev/null; then
                 :
@@ -861,7 +1048,8 @@ forget_aot_cache() {
             rm -f "$DALVIK_CACHE_ROOT/$2/$_fc_name" 2>/dev/null
         done < "$_fc_dir/$AOT_CACHE_MANIFEST"
     fi
-    rm -rf "$1" 2>/dev/null
+    rm -rf "$_fc_dir" 2>/dev/null
+    rmdir "$1" 2>/dev/null || true
     return 0
 }
 
@@ -877,6 +1065,8 @@ compile_aot_cache() {
     _target_miui="$4"
     _cache_dir="${5:-}"
     _AOT_PUBLISHED=""
+    COMPILED_DOWNSTREAM_COUNT=0
+    AOT_ARCHIVE_WARNING=""
 
     _dex2oat="$(resolve_dex2oat)"
     [ -z "$_dex2oat" ] && return 1
@@ -897,10 +1087,11 @@ ${1%.dex}.vdex"
     _services_tmp="$DALVIK_CACHE_ROOT/$_arch/$(echo "$_target_services" | sed 's|^/||; s|/|@|g')@classes.tmp.$$.dex"
     _miui_tmp="$DALVIK_CACHE_ROOT/$_arch/$(echo "$_target_miui" | sed 's|^/||; s|/|@|g')@classes.tmp.$$.dex"
 
-    _sscp="$SYSTEMSERVERCLASSPATH"
+    _sscp="${SYSTEMSERVERCLASSPATH:-}"
     if [ -z "$_sscp" ]; then
-        _sspid="$(pidof system_server)"
-        [ -n "$_sspid" ] && _sscp="$(cat /proc/$_sspid/environ 2>/dev/null | tr '\0' '\n' | grep '^SYSTEMSERVERCLASSPATH=' | cut -d= -f2-)"
+        _sspid="$(pidof system_server 2>/dev/null)"
+        _sspid="${_sspid%% *}"
+        [ -n "$_sspid" ] && _sscp="$(cat "/proc/$_sspid/environ" 2>/dev/null | tr '\0' '\n' | grep '^SYSTEMSERVERCLASSPATH=' | cut -d= -f2-)"
         [ -z "$_sscp" ] && _sscp="$(cat /proc/1/environ 2>/dev/null | tr '\0' '\n' | grep '^SYSTEMSERVERCLASSPATH=' | cut -d= -f2-)"
         if [ -z "$_sscp" ] && [ -f "/data/system/environ/classpath" ]; then
             _sscp="$(grep -m1 '^export SYSTEMSERVERCLASSPATH ' /data/system/environ/classpath 2>/dev/null | awk '{print $3}')"
@@ -913,9 +1104,10 @@ ${1%.dex}.vdex"
         _sub_tgt="${2:-}"
         _sub_rep="${3:-}"
         _res=""
-        _old_ifs="$IFS"
+        _clc_old_ifs="$IFS"
         IFS=:
         for _j in $_sscp; do
+            IFS="$_clc_old_ifs"
             if [ "$_j" = "$_tgt" ] || [ "$(basename "$_j")" = "$(basename "$_tgt")" ]; then
                 break
             fi
@@ -931,7 +1123,7 @@ ${1%.dex}.vdex"
                 _res="$_val"
             fi
         done
-        IFS="$_old_ifs"
+        IFS="$_clc_old_ifs"
         echo "PCL[$_res]"
     }
 
@@ -953,8 +1145,76 @@ ${1%.dex}.vdex"
     done
 
     _zyg_pid="$(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)"
-    _bcp="$(cat /proc/$_zyg_pid/environ 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
-    [ -z "$_bcp" ] && _bcp="$BOOTCLASSPATH"
+    _zyg_pid="${_zyg_pid%% *}"
+    _bcp="$(cat "/proc/$_zyg_pid/environ" 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
+    [ -z "$_bcp" ] && _bcp="${BOOTCLASSPATH:-}"
+
+    # Runs dex2oat with safely-built argv (never breaks under custom IFS).
+    # Usage: _run_dex2oat <dex_file> <dex_location> <oat_file> <clc> [stored_clc]
+    _run_dex2oat() {
+        _rd_file="$1"
+        _rd_loc="$2"
+        _rd_oat="$3"
+        _rd_clc="$4"
+        _rd_sclc="${5:-}"
+        set -- "$_dex2oat" \
+            --instruction-set="$_arch" \
+            --dex-file="$_rd_file" \
+            --dex-location="$_rd_loc" \
+            --oat-file="$_rd_oat" \
+            --compiler-filter=speed \
+            --class-loader-context="$_rd_clc" \
+            -j"$_threads" \
+            --runtime-arg -Xmx512m \
+            --generate-mini-debug-info
+        [ -n "$_rd_sclc" ] && set -- "$@" --stored-class-loader-context="$_rd_sclc"
+        [ -n "$_boot_image" ] && set -- "$@" --boot-image="$_boot_image"
+        [ -n "$_bcp" ] && set -- "$@" --runtime-arg "-Xbootclasspath:$_bcp"
+        "$@" >/dev/null 2>&1
+    }
+
+    # Isolated mount-namespace fallback for legacy ART without --stored-class-loader-context.
+    # Aborts if mount propagation cannot be made rprivate, preventing namespace leaks.
+    # Usage: _run_dex2oat_unshare <bind_miui:0|1> <dex_file> <dex_location> <oat_file> <clc>
+    _run_dex2oat_unshare() {
+        command -v unshare >/dev/null 2>&1 || return 1
+        _rdu_bind_miui="$1"
+        _rdu_file="$2"
+        _rdu_loc="$3"
+        _rdu_oat="$4"
+        _rdu_clc="$5"
+        unshare -m sh -c '
+            _mk_rprivate() {
+                mount --make-rprivate / 2>/dev/null && return 0
+                for _bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+                    [ -x "$_bb" ] && "$_bb" mount --make-rprivate / 2>/dev/null && return 0
+                done
+                command -v busybox >/dev/null 2>&1 && busybox mount --make-rprivate / 2>/dev/null && return 0
+                return 1
+            }
+            _mk_rprivate || exit 1
+            mount -o bind "$1" "$2" 2>/dev/null || exit 1
+            if [ "$3" = "1" ]; then
+                mount -o bind "$4" "$5" 2>/dev/null || exit 1
+            fi
+            _d2o="$6"; _a="$7"; _df="$8"; _dl="$9"; _of="${10}"; _cl="${11}"; _th="${12}"; _bi="${13}"; _bc="${14}"
+            set -- "$_d2o" \
+                --instruction-set="$_a" \
+                --dex-file="$_df" \
+                --dex-location="$_dl" \
+                --oat-file="$_of" \
+                --compiler-filter=speed \
+                --class-loader-context="$_cl" \
+                -j"$_th" \
+                --runtime-arg -Xmx512m \
+                --generate-mini-debug-info
+            [ -n "$_bi" ] && set -- "$@" --boot-image="$_bi"
+            [ -n "$_bc" ] && set -- "$@" --runtime-arg "-Xbootclasspath:$_bc"
+            exec "$@" >/dev/null 2>&1
+        ' _ \
+            "$_staged_services" "$_target_services" "$_rdu_bind_miui" "$_staged_miui" "$_target_miui" \
+            "$_dex2oat" "$_arch" "$_rdu_file" "$_rdu_loc" "$_rdu_oat" "$_rdu_clc" "$_threads" "$_boot_image" "$_bcp"
+    }
 
     _services_clc="$(_get_clc "$_target_services")"
     _miui_compile_clc="$(_get_clc "$_target_miui" "$_target_services" "$_staged_services")"
@@ -966,51 +1226,11 @@ ${1%.dex}.vdex"
     }
 
     _services_status=0
-    "$_dex2oat" \
-        --instruction-set="$_arch" \
-        --dex-file="$_staged_services" \
-        --dex-location="$_target_services" \
-        --oat-file="$_services_tmp" \
-        --compiler-filter=speed \
-        --class-loader-context="$_services_clc" \
-        ${_boot_image:+--boot-image="$_boot_image"} \
-        ${_bcp:+--runtime-arg -Xbootclasspath:"$_bcp"} \
-        -j"$_threads" \
-        --runtime-arg -Xmx512m \
-        --generate-mini-debug-info >/dev/null 2>&1 || _services_status=$?
+    _run_dex2oat "$_staged_services" "$_target_services" "$_services_tmp" "$_services_clc" || _services_status=$?
 
     _miui_status=0
-    if ! "$_dex2oat" \
-        --instruction-set="$_arch" \
-        --dex-file="$_staged_miui" \
-        --dex-location="$_target_miui" \
-        --oat-file="$_miui_tmp" \
-        --compiler-filter=speed \
-        --class-loader-context="$_miui_compile_clc" \
-        --stored-class-loader-context="$_miui_stored_clc" \
-        ${_boot_image:+--boot-image="$_boot_image"} \
-        ${_bcp:+--runtime-arg -Xbootclasspath:"$_bcp"} \
-        -j"$_threads" \
-        --runtime-arg -Xmx512m \
-        --generate-mini-debug-info >/dev/null 2>&1; then
-        # Fallback: if --stored-class-loader-context fails on legacy ART, execute inside isolated mount namespace
-        if command -v unshare >/dev/null 2>&1; then
-            unshare -m sh -c "(command -v busybox >/dev/null 2>&1 && busybox mount --make-rprivate / 2>/dev/null) && \
-                              mount -o bind '$_staged_services' '$_target_services' 2>/dev/null && '$_dex2oat' \
-                --instruction-set='$_arch' \
-                --dex-file='$_staged_miui' \
-                --dex-location='$_target_miui' \
-                --oat-file='$_miui_tmp' \
-                --compiler-filter=speed \
-                --class-loader-context='$_miui_stored_clc' \
-                ${_boot_image:+--boot-image=\"$_boot_image\"} \
-                ${_bcp:+--runtime-arg -Xbootclasspath:\"$_bcp\"} \
-                -j'$_threads' \
-                --runtime-arg -Xmx512m \
-                --generate-mini-debug-info >/dev/null 2>&1" || _miui_status=$?
-        else
-            _miui_status=1
-        fi
+    if ! _run_dex2oat "$_staged_miui" "$_target_miui" "$_miui_tmp" "$_miui_compile_clc" "$_miui_stored_clc"; then
+        _run_dex2oat_unshare 0 "$_staged_miui" "$_target_miui" "$_miui_tmp" "$_miui_stored_clc" || _miui_status=$?
     fi
 
     if [ "$_services_status" -ne 0 ] || [ "$_miui_status" -ne 0 ]; then
@@ -1025,41 +1245,34 @@ ${1%.dex}.vdex"
         return 1
     fi
 
-    # Atomically commit: purge stale companion and destination files in the
-    # dalvik-cache tree we own. Only /data/dalvik-cache is ours - every artifact
-    # written above lands there. The ART-managed tree under
-    # /data/misc/apexdata/com.android.art/dalvik-cache belongs to odrefresh and is
-    # deliberately left alone: clearing its system-server artifacts without
-    # replacing them forces odrefresh to rebuild the boot classpath and the whole
-    # system-server classpath on the next boot, stalling it for minutes.
-    _clean_dir="$DALVIK_CACHE_ROOT/$_arch"
-    if [ -d "$_clean_dir" ]; then
-        for _f in "$_clean_dir"/*services*; do
-            [ -e "$_f" ] || continue
-            case "$_f" in
-                *.tmp.*) ;;
-                *) rm -f "$_f" 2>/dev/null ;;
-            esac
-        done
-    fi
+    # Atomically commit: purge only our exact destination artifacts in the
+    # dalvik-cache tree we own (never a broad *services* glob that could touch
+    # unrelated artifacts such as GoogleServicesFramework).
+    rm -f "$_services_oat" "${_services_oat%.dex}.vdex" "${_services_oat%.dex}.art" \
+          "$_miui_oat" "${_miui_oat%.dex}.vdex" "${_miui_oat%.dex}.art" 2>/dev/null
 
     # Move staged artifacts to definitive names
-    mv -f "$_services_tmp" "$_services_oat" 2>/dev/null
-    mv -f "${_services_tmp%.dex}.vdex" "${_services_oat%.dex}.vdex" 2>/dev/null
-    mv -f "$_miui_tmp" "$_miui_oat" 2>/dev/null
-    mv -f "${_miui_tmp%.dex}.vdex" "${_miui_oat%.dex}.vdex" 2>/dev/null
+    if ! mv -f "$_services_tmp" "$_services_oat" 2>/dev/null || \
+       ! mv -f "${_services_tmp%.dex}.vdex" "${_services_oat%.dex}.vdex" 2>/dev/null || \
+       ! mv -f "$_miui_tmp" "$_miui_oat" 2>/dev/null || \
+       ! mv -f "${_miui_tmp%.dex}.vdex" "${_miui_oat%.dex}.vdex" 2>/dev/null; then
+        _cleanup_tmp
+        rm -f "$_services_oat" "${_services_oat%.dex}.vdex" \
+              "$_miui_oat" "${_miui_oat%.dex}.vdex" 2>/dev/null
+        return 1
+    fi
 
-    chmod 0644 "$DALVIK_CACHE_ROOT/$_arch"/*services* 2>/dev/null || true
-    chown root:root "$DALVIK_CACHE_ROOT/$_arch"/*services* 2>/dev/null || true
-    chcon u:object_r:dalvikcache_data_file:s0 "$DALVIK_CACHE_ROOT/$_arch"/*services* 2>/dev/null || true
-    restorecon -F "$DALVIK_CACHE_ROOT/$_arch"/*services* 2>/dev/null || true
+    chmod 0644 "$_services_oat" "${_services_oat%.dex}.vdex" "$_miui_oat" "${_miui_oat%.dex}.vdex" 2>/dev/null || true
+    chown root:root "$_services_oat" "${_services_oat%.dex}.vdex" "$_miui_oat" "${_miui_oat%.dex}.vdex" 2>/dev/null || true
+    chcon u:object_r:dalvikcache_data_file:s0 "$_services_oat" "${_services_oat%.dex}.vdex" "$_miui_oat" "${_miui_oat%.dex}.vdex" 2>/dev/null || true
+    restorecon -F "$_services_oat" "${_services_oat%.dex}.vdex" "$_miui_oat" "${_miui_oat%.dex}.vdex" 2>/dev/null || true
     _aot_record "$_services_oat"
     _aot_record "$_miui_oat"
 
     # ── Downstream SYSTEMSERVERCLASSPATH AOT Compilation ──
-    # All jars subsequent to miui-services.jar suffer from rejected factory .odex
-    # due to ClassLoaderContext dependency checksum mismatches. We sequentially
-    # pre-compile them so 100% of system_server runs in native speed AOT mode.
+    # All jars subsequent to services.jar (including any between services.jar
+    # and miui-services.jar, skipping miui-services.jar itself) suffer from
+    # rejected factory .odex due to ClassLoaderContext checksum mismatches.
     if [ -n "$_sscp" ]; then
         _clc_compile=""
         _clc_stored=""
@@ -1068,48 +1281,31 @@ ${1%.dex}.vdex"
         _old_ifs="$IFS"
         IFS=:
         for _j in $_sscp; do
-            if [ "$_downstream_active" -eq 1 ]; then
+            IFS="$_old_ifs"
+            _is_srv=0
+            _is_miui=0
+            if [ "$_j" = "$_target_services" ] || [ "$(basename "$_j")" = "$(basename "$_target_services")" ]; then
+                _is_srv=1
+            elif [ "$_j" = "$_target_miui" ] || [ "$(basename "$_j")" = "$(basename "$_target_miui")" ]; then
+                _is_miui=1
+            fi
+
+            if [ "$_downstream_active" -eq 1 ] && [ "$_is_miui" -eq 0 ]; then
                 if [ -f "$_j" ]; then
                     _oat_name="$(echo "$_j" | sed 's|^/||; s|/|@|g')@classes.dex"
                     _oat_target="$DALVIK_CACHE_ROOT/$_arch/$_oat_name"
-                    _oat_tmp="$DALVIK_CACHE_ROOT/$_arch/$_oat_name.tmp.$$.dex"
+                    _oat_tmp="$DALVIK_CACHE_ROOT/$_arch/${_oat_name%.dex}.tmp.$$.dex"
 
                     _down_status=0
-                    "$_dex2oat" \
-                        --instruction-set="$_arch" \
-                        --dex-file="$_j" \
-                        --dex-location="$_j" \
-                        --oat-file="$_oat_tmp" \
-                        --compiler-filter=speed \
-                        --class-loader-context="PCL[$_clc_compile]" \
-                        --stored-class-loader-context="PCL[$_clc_stored]" \
-                        ${_boot_image:+--boot-image="$_boot_image"} \
-                        ${_bcp:+--runtime-arg -Xbootclasspath:"$_bcp"} \
-                        -j"$_threads" \
-                        --runtime-arg -Xmx512m \
-                        --generate-mini-debug-info >/dev/null 2>&1 || _down_status=$?
+                    _run_dex2oat "$_j" "$_j" "$_oat_tmp" "PCL[$_clc_compile]" "PCL[$_clc_stored]" || _down_status=$?
 
-                    if [ "$_down_status" -ne 0 ] && command -v unshare >/dev/null 2>&1; then
-                        unshare -m sh -c "(command -v busybox >/dev/null 2>&1 && busybox mount --make-rprivate / 2>/dev/null) && \
-                                          mount -o bind '$_staged_services' '$_target_services' 2>/dev/null && \
-                                          mount -o bind '$_staged_miui' '$_target_miui' 2>/dev/null && \
-                                          '$_dex2oat' \
-                                              --instruction-set='$_arch' \
-                                              --dex-file='$_j' \
-                                              --dex-location='$_j' \
-                                              --oat-file='$_oat_tmp' \
-                                              --compiler-filter=speed \
-                                              --class-loader-context='PCL[$_clc_stored]' \
-                                              ${_boot_image:+--boot-image=\"$_boot_image\"} \
-                                              ${_bcp:+--runtime-arg -Xbootclasspath:\"$_bcp\"} \
-                                              -j'$_threads' \
-                                              --runtime-arg -Xmx512m \
-                                              --generate-mini-debug-info >/dev/null 2>&1" || true
+                    if [ "$_down_status" -ne 0 ]; then
+                        _run_dex2oat_unshare 1 "$_j" "$_j" "$_oat_tmp" "PCL[$_clc_stored]" || true
                     fi
 
-                    if [ -s "$_oat_tmp" ] && [ -s "${_oat_tmp%.dex}.vdex" ]; then
-                        mv -f "$_oat_tmp" "$_oat_target" 2>/dev/null
-                        mv -f "${_oat_tmp%.dex}.vdex" "${_oat_target%.dex}.vdex" 2>/dev/null
+                    if [ -s "$_oat_tmp" ] && [ -s "${_oat_tmp%.dex}.vdex" ] && \
+                       mv -f "$_oat_tmp" "$_oat_target" 2>/dev/null && \
+                       mv -f "${_oat_tmp%.dex}.vdex" "${_oat_target%.dex}.vdex" 2>/dev/null; then
                         chmod 0644 "$_oat_target" "${_oat_target%.dex}.vdex" 2>/dev/null || true
                         chown root:root "$_oat_target" "${_oat_target%.dex}.vdex" 2>/dev/null || true
                         chcon u:object_r:dalvikcache_data_file:s0 "$_oat_target" "${_oat_target%.dex}.vdex" 2>/dev/null || true
@@ -1124,10 +1320,12 @@ ${1%.dex}.vdex"
 
             # Accumulate CLC chains
             _compile_val="$_j"
-            if [ "$_j" = "$_target_services" ] || [ "$(basename "$_j")" = "$(basename "$_target_services")" ]; then
+            if [ "$_is_srv" -eq 1 ]; then
                 _compile_val="$_staged_services"
-            elif [ "$_j" = "$_target_miui" ] || [ "$(basename "$_j")" = "$(basename "$_target_miui")" ]; then
+                _downstream_active=1
+            elif [ "$_is_miui" -eq 1 ]; then
                 _compile_val="$_staged_miui"
+                _downstream_active=1
             fi
 
             if [ -z "$_clc_compile" ]; then
@@ -1137,19 +1335,17 @@ ${1%.dex}.vdex"
                 _clc_compile="${_clc_compile}:${_compile_val}"
                 _clc_stored="${_clc_stored}:${_j}"
             fi
-
-            if [ "$_j" = "$_target_miui" ] || [ "$(basename "$_j")" = "$(basename "$_target_miui")" ]; then
-                _downstream_active=1
-            fi
         done
         IFS="$_old_ifs"
+
         # ── Standalone System Server Jars AOT Compilation ──
         # Services loaded dynamically as children of system_server (e.g. wifi, connectivity, bluetooth)
         # require ClassLoaderContext format PCL[];PCL[SYSTEMSERVERCLASSPATH].
-        _standalone="$STANDALONE_SYSTEMSERVER_JARS"
+        _standalone="${STANDALONE_SYSTEMSERVER_JARS:-}"
         if [ -z "$_standalone" ]; then
-            _sspid="$(pidof system_server)"
-            [ -n "$_sspid" ] && _standalone="$(cat /proc/$_sspid/environ 2>/dev/null | tr '\0' '\n' | grep '^STANDALONE_SYSTEMSERVER_JARS=' | cut -d= -f2-)"
+            _sspid="$(pidof system_server 2>/dev/null)"
+            _sspid="${_sspid%% *}"
+            [ -n "$_sspid" ] && _standalone="$(cat "/proc/$_sspid/environ" 2>/dev/null | tr '\0' '\n' | grep '^STANDALONE_SYSTEMSERVER_JARS=' | cut -d= -f2-)"
             [ -z "$_standalone" ] && _standalone="$(cat /proc/1/environ 2>/dev/null | tr '\0' '\n' | grep '^STANDALONE_SYSTEMSERVER_JARS=' | cut -d= -f2-)"
             if [ -z "$_standalone" ] && [ -f "/data/system/environ/classpath" ]; then
                 _standalone="$(grep -m1 '^export STANDALONE_SYSTEMSERVER_JARS ' /data/system/environ/classpath 2>/dev/null | awk '{print $3}')"
@@ -1159,47 +1355,22 @@ ${1%.dex}.vdex"
         if [ -n "$_standalone" ]; then
             IFS=:
             for _sjar in $_standalone; do
+                IFS="$_old_ifs"
                 if [ -f "$_sjar" ]; then
                     _soat_name="$(echo "$_sjar" | sed 's|^/||; s|/|@|g')@classes.dex"
                     _soat_target="$DALVIK_CACHE_ROOT/$_arch/$_soat_name"
-                    _soat_tmp="$DALVIK_CACHE_ROOT/$_arch/$_soat_name.tmp.$$.dex"
+                    _soat_tmp="$DALVIK_CACHE_ROOT/$_arch/${_soat_name%.dex}.tmp.$$.dex"
 
                     _s_status=0
-                    "$_dex2oat" \
-                        --instruction-set="$_arch" \
-                        --dex-file="$_sjar" \
-                        --dex-location="$_sjar" \
-                        --oat-file="$_soat_tmp" \
-                        --compiler-filter=speed \
-                        --class-loader-context="PCL[];PCL[$_clc_compile]" \
-                        --stored-class-loader-context="PCL[];PCL[$_clc_stored]" \
-                        ${_boot_image:+--boot-image="$_boot_image"} \
-                        ${_bcp:+--runtime-arg -Xbootclasspath:"$_bcp"} \
-                        -j"$_threads" \
-                        --runtime-arg -Xmx512m \
-                        --generate-mini-debug-info >/dev/null 2>&1 || _s_status=$?
+                    _run_dex2oat "$_sjar" "$_sjar" "$_soat_tmp" "PCL[];PCL[$_clc_compile]" "PCL[];PCL[$_clc_stored]" || _s_status=$?
 
-                    if [ "$_s_status" -ne 0 ] && command -v unshare >/dev/null 2>&1; then
-                        unshare -m sh -c "(command -v busybox >/dev/null 2>&1 && busybox mount --make-rprivate / 2>/dev/null) && \
-                                          mount -o bind '$_staged_services' '$_target_services' 2>/dev/null && \
-                                          mount -o bind '$_staged_miui' '$_target_miui' 2>/dev/null && \
-                                          '$_dex2oat' \
-                                              --instruction-set='$_arch' \
-                                              --dex-file='$_sjar' \
-                                              --dex-location='$_sjar' \
-                                              --oat-file='$_soat_tmp' \
-                                              --compiler-filter=speed \
-                                              --class-loader-context='PCL[];PCL[$_clc_stored]' \
-                                              ${_boot_image:+--boot-image=\"$_boot_image\"} \
-                                              ${_bcp:+--runtime-arg -Xbootclasspath:\"$_bcp\"} \
-                                              -j'$_threads' \
-                                              --runtime-arg -Xmx512m \
-                                              --generate-mini-debug-info >/dev/null 2>&1" || true
+                    if [ "$_s_status" -ne 0 ]; then
+                        _run_dex2oat_unshare 1 "$_sjar" "$_sjar" "$_soat_tmp" "PCL[];PCL[$_clc_stored]" || true
                     fi
 
-                    if [ -s "$_soat_tmp" ] && [ -s "${_soat_tmp%.dex}.vdex" ]; then
-                        mv -f "$_soat_tmp" "$_soat_target" 2>/dev/null
-                        mv -f "${_soat_tmp%.dex}.vdex" "${_soat_target%.dex}.vdex" 2>/dev/null
+                    if [ -s "$_soat_tmp" ] && [ -s "${_soat_tmp%.dex}.vdex" ] && \
+                       mv -f "$_soat_tmp" "$_soat_target" 2>/dev/null && \
+                       mv -f "${_soat_tmp%.dex}.vdex" "${_soat_target%.dex}.vdex" 2>/dev/null; then
                         chmod 0644 "$_soat_target" "${_soat_target%.dex}.vdex" 2>/dev/null || true
                         chown root:root "$_soat_target" "${_soat_target%.dex}.vdex" 2>/dev/null || true
                         chcon u:object_r:dalvikcache_data_file:s0 "$_soat_target" "${_soat_target%.dex}.vdex" 2>/dev/null || true
@@ -1215,7 +1386,7 @@ ${1%.dex}.vdex"
         fi
         IFS="$_old_ifs"
 
-        [ "$_downstream_compiled" -gt 0 ] && export COMPILED_DOWNSTREAM_COUNT="$_downstream_compiled"
+        export COMPILED_DOWNSTREAM_COUNT="$_downstream_compiled"
     fi
 
     # Archive what was published so post-fs-data can put it back after ART's
@@ -1223,7 +1394,6 @@ ${1%.dex}.vdex"
     # failed compile: failing here would make the callers wipe a cache that
     # works until the first cleanup, which is strictly worse than keeping it
     # and saying that it will not survive the night.
-    AOT_ARCHIVE_WARNING=""
     if [ -n "$_cache_dir" ]; then
         _old_ifs="$IFS"
         IFS='
@@ -1240,6 +1410,7 @@ ${1%.dex}.vdex"
 }
 
 # Executes the patcher engine using dalvikvm or app_process fallback with safe CLASSPATH.
+# Env vars are scoped to the child command so the caller's ANDROID_DATA/CLASSPATH stay clean.
 # Usage: execute_patcher_engine <patcher_jar> <stage_dir> [patcher_args...]
 execute_patcher_engine() {
     _patcher_jar="$1"
@@ -1247,25 +1418,26 @@ execute_patcher_engine() {
     shift 2
 
     [ -f "$_patcher_jar" ] || return 1
-    export ANDROID_DATA="$_stage_dir"
 
     # 1. Prefer dalvikvm
-    if [ -x "/apex/com.android.art/bin/dalvikvm" ]; then
-        /apex/com.android.art/bin/dalvikvm -Xmx512m -cp "$_patcher_jar" com.hyperos.fcm.patcher.Main "$@"
+    if [ -x "/apex/com.android.art/bin/dalvikvm64" ]; then
+        ANDROID_DATA="$_stage_dir" /apex/com.android.art/bin/dalvikvm64 -Xmx512m -cp "$_patcher_jar" com.hyperos.fcm.patcher.Main "$@"
+        return $?
+    elif [ -x "/apex/com.android.art/bin/dalvikvm" ]; then
+        ANDROID_DATA="$_stage_dir" /apex/com.android.art/bin/dalvikvm -Xmx512m -cp "$_patcher_jar" com.hyperos.fcm.patcher.Main "$@"
         return $?
     elif [ -x "/system/bin/dalvikvm" ]; then
-        /system/bin/dalvikvm -Xmx512m -cp "$_patcher_jar" com.hyperos.fcm.patcher.Main "$@"
+        ANDROID_DATA="$_stage_dir" /system/bin/dalvikvm -Xmx512m -cp "$_patcher_jar" com.hyperos.fcm.patcher.Main "$@"
         return $?
     fi
 
-    # 2. Fallback to app_process with guaranteed CLASSPATH export
+    # 2. Fallback to app_process with guaranteed CLASSPATH export (scoped to child)
     # Note: app_process MUST have CLASSPATH exported in environment to prevent ClassNotFoundException -> SIGABRT
-    export CLASSPATH="$_patcher_jar"
     if [ -x "/system/bin/app_process64" ]; then
-        /system/bin/app_process64 /system/bin com.hyperos.fcm.patcher.Main "$@"
+        ANDROID_DATA="$_stage_dir" CLASSPATH="$_patcher_jar" /system/bin/app_process64 /system/bin com.hyperos.fcm.patcher.Main "$@"
         return $?
     elif [ -x "/system/bin/app_process" ]; then
-        /system/bin/app_process /system/bin com.hyperos.fcm.patcher.Main "$@"
+        ANDROID_DATA="$_stage_dir" CLASSPATH="$_patcher_jar" /system/bin/app_process /system/bin com.hyperos.fcm.patcher.Main "$@"
         return $?
     fi
 
@@ -1285,39 +1457,338 @@ execute_patcher_engine() {
 
 NOTIF_PERM="android.permission.POST_NOTIFICATIONS"
 
-# Prints "<package> on|off" for every third-party app of user 0 that can post
-# notifications. Apps that never asked for the permission are left out.
-# notif_scan <package> checks only that app, which is much faster.
+# Lists active Android user IDs (one per line), always with user 0 first,
+# deduplicated and sorted (e.g. 0, then 999 for HyperOS Dual Apps).
+# Falls back to 0 when pm list users is unavailable.
+list_active_users() {
+    pm list users 2>/dev/null | awk '
+        BEGIN { seen["0"] = 1; print "0" }
+        /UserInfo\{[0-9]+:/ {
+            s = $0
+            sub(/.*UserInfo\{/, "", s)
+            sub(/:.*/, "", s)
+            if (s ~ /^[0-9]+$/ && !(s in seen)) {
+                seen[s] = 1
+                extra[++n] = s + 0
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                for (j = i + 1; j <= n; j++) {
+                    if (extra[j] < extra[i]) {
+                        t = extra[i]; extra[i] = extra[j]; extra[j] = t
+                    }
+                }
+            }
+            for (i = 1; i <= n; i++) print extra[i]
+        }
+    '
+}
+
+# Prints "<package> on|off" for third-party apps of user 0 (or "<uid>:<package> on|off"
+# when scanning a non-zero user such as Dual Apps 999) that can post notifications.
+# Apps that never asked for the permission are left out.
+# Usage: notif_scan [pkg | uid:pkg] [user]
 notif_scan() {
+    _ns_only="${1:-}"
+    _ns_user="${2:-0}"
+    case "$_ns_only" in
+        *:*)
+            _ns_user="${_ns_only%%:*}"
+            _ns_only="${_ns_only#*:}"
+            ;;
+    esac
+    case "$_ns_user" in
+        ""|*[!0-9]*) _ns_user="0" ;;
+    esac
+
     _ns_list="${TMPDIR:-/data/local/tmp}/xnf_pkgs.$$"
-    pm list packages -3 --user 0 2>/dev/null | sed 's/^package://' | tr -d '\r' > "$_ns_list"
+    pm list packages -3 --user "$_ns_user" 2>/dev/null | sed 's/^package://' | tr -d '\r' > "$_ns_list"
+    if [ ! -s "$_ns_list" ]; then
+        rm -f "$_ns_list"
+        return 0
+    fi
     # Only the "packages" section: the full dumpsys package is several MB and
     # takes seconds to read.
-    dumpsys package ${1:-packages} 2>/dev/null | awk -v perm="$NOTIF_PERM: granted=" -v only="$1" '
+    dumpsys package "${_ns_only:-packages}" 2>/dev/null | awk -v perm="$NOTIF_PERM: granted=" -v only="$_ns_only" -v uid="$_ns_user" '
         FNR == NR { user[$1] = 1; next }
         /^[^ ]/ || /^  [^ ]/ { p = ""; u = "" }
         /^  Package \[/ { p = $0; sub(/.*Package \[/, "", p); sub(/\].*/, "", p) }
         /^    User [0-9]+:/ { u = $2; sub(/:.*/, "", u) }
-        p != "" && u == "0" && (p in user) && index($0, perm) {
+        p != "" && u == uid && (p in user) && index($0, perm) {
             state[p] = (index($0, "granted=true") ? "on" : "off")
         }
-        END { for (k in state) if (only == "" || k == only) print k, state[k] }
+        END {
+            for (k in state) {
+                if (only == "" || k == only) {
+                    if (uid == "0") print k, state[k]
+                    else print uid ":" k, state[k]
+                }
+            }
+        }
     ' "$_ns_list" - | sort
     rm -f "$_ns_list"
 }
 
-# notif_set <package> on|off: the same change the app's settings switch makes.
-notif_set() {
-    if [ "$2" = "on" ]; then
-        pm grant --user 0 "$1" "$NOTIF_PERM" >/dev/null 2>&1 || return 1
-    else
-        pm revoke --user 0 "$1" "$NOTIF_PERM" >/dev/null 2>&1 || return 1
+# Scans user 0 ("<pkg> on|off") plus any extra active users such as HyperOS Dual
+# Apps user 999 ("<uid>:<pkg> on|off") in a single `dumpsys package packages` pass.
+notif_scan_all() {
+    _nsa_list="${TMPDIR:-/data/local/tmp}/xnf_pkgs_all.$$"
+    : > "$_nsa_list" 2>/dev/null || return 1
+    for _nsa_u in $(list_active_users); do
+        case "$_nsa_u" in ""|*[!0-9]*) continue ;; esac
+        pm list packages -3 --user "$_nsa_u" 2>/dev/null | sed 's/^package://' | tr -d '\r' | \
+            awk -v u="$_nsa_u" 'NF { print u, $1 }' >> "$_nsa_list"
+    done
+    if [ ! -s "$_nsa_list" ]; then
+        rm -f "$_nsa_list"
+        return 0
     fi
+    dumpsys package packages 2>/dev/null | awk -v perm="$NOTIF_PERM: granted=" '
+        FNR == NR { user[$1 SUBSEP $2] = 1; next }
+        /^[^ ]/ || /^  [^ ]/ { p = ""; u = "" }
+        /^  Package \[/ { p = $0; sub(/.*Package \[/, "", p); sub(/\].*/, "", p) }
+        /^    User [0-9]+:/ { u = $2; sub(/:.*/, "", u) }
+        p != "" && u != "" && ((u SUBSEP p) in user) && index($0, perm) {
+            key = (u == "0" ? p : u ":" p)
+            state[key] = (index($0, "granted=true") ? "on" : "off")
+        }
+        END { for (k in state) print k, state[k] }
+    ' "$_nsa_list" - | sort
+    rm -f "$_nsa_list"
+}
+
+# notif_set <package | uid:package> on|off [user]: the same change the app's
+# settings switch makes. Accepts optional numeric user ID (default 0) or
+# "<uid>:<package>" as the first argument for Dual Apps / multi-user support.
+notif_set() {
+    _nset_pkg="${1:-}"
+    _nset_state="${2:-}"
+    _nset_user="${3:-0}"
+    case "$_nset_pkg" in
+        *:*)
+            _nset_user="${_nset_pkg%%:*}"
+            _nset_pkg="${_nset_pkg#*:}"
+            ;;
+    esac
+    [ -n "$_nset_pkg" ] || return 1
+    case "$_nset_user" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    case "$_nset_state" in
+        on)  pm grant --user "$_nset_user" "$_nset_pkg" "$NOTIF_PERM" >/dev/null 2>&1 || return 1 ;;
+        off) pm revoke --user "$_nset_user" "$_nset_pkg" "$NOTIF_PERM" >/dev/null 2>&1 || return 1 ;;
+        *)   return 1 ;;
+    esac
     # Mark it as the user's own choice, as Settings does, so the system does not
     # ask again or reset it.
-    pm set-permission-flags --user 0 "$1" "$NOTIF_PERM" user-set >/dev/null 2>&1
-    pm clear-permission-flags --user 0 "$1" "$NOTIF_PERM" review-required >/dev/null 2>&1
+    pm set-permission-flags --user "$_nset_user" "$_nset_pkg" "$NOTIF_PERM" user-set >/dev/null 2>&1
+    pm clear-permission-flags --user "$_nset_user" "$_nset_pkg" "$NOTIF_PERM" review-required >/dev/null 2>&1
     return 0
+}
+
+# ==============================================================================
+# On-Demand System Diagnostics (Strictly Read-Only, Zero Background Overhead)
+# ==============================================================================
+# Prints key=value pairs describing live framework patch state, mount mode,
+# metamodule/conflicts, ART AOT vs JIT status, GMS MCS/Doze/Greezer health,
+# PowerKeeper firewall state, Dual Apps users, and boot-loop counter.
+collect_diagnostics() {
+    _cd_moddir="${1:-/data/adb/modules/fcm_notification_fix}"
+
+    # 1. Live framework patch state
+    _cd_live_srv="stock"
+    if [ -f /system/framework/services.jar ] && ! is_stock_jar /system/framework/services.jar; then
+        _cd_live_srv="patched"
+    fi
+    _cd_miui_path="$(live_miui_services 2>/dev/null || true)"
+    if [ -z "$_cd_miui_path" ]; then
+        _cd_live_miui="missing"
+    elif ! is_stock_jar "$_cd_miui_path"; then
+        _cd_live_miui="patched"
+    else
+        _cd_live_miui="stock"
+    fi
+
+    # 2. Metamodule, mount mode, and framework JAR conflicts
+    _cd_mm_dir="$(active_metamodule_dir 2>/dev/null || true)"
+    if [ -n "$_cd_mm_dir" ]; then
+        _cd_mm="$(basename "$_cd_mm_dir")"
+    else
+        _cd_mm="none"
+    fi
+
+    _cd_mount_mode="stock"
+    if [ "$_cd_live_srv" = "patched" ] || [ "$_cd_live_miui" = "patched" ]; then
+        _cd_stealth=0
+        if [ -r /proc/self/mountinfo ]; then
+            if awk -v s="/system/framework/services.jar" -v m="$_cd_miui_path" '
+                ($5 == s || (m != "" && $5 == m)) {
+                    for (i = 6; i <= NF; i++) {
+                        if ($i == "-") {
+                            if ($(i+2) == "fcm_stage") found = 1
+                            break
+                        }
+                    }
+                }
+                END { exit found ? 0 : 1 }
+            ' /proc/self/mountinfo 2>/dev/null; then
+                _cd_stealth=1
+            fi
+        fi
+        if [ "$_cd_stealth" -eq 1 ]; then
+            _cd_mount_mode="stealth"
+        elif [ "$_cd_mm" != "none" ]; then
+            _cd_mount_mode="metamodule"
+        else
+            _cd_mount_mode="stealth"
+        fi
+    fi
+
+    _cd_conflicts="$(framework_jar_conflicts 2>/dev/null | tr -d '\r\n' || true)"
+
+    # 3. ART AOT speed vs JIT status from system_server /proc/<pid>/maps
+    _cd_aot_status="unknown"
+    _cd_aot_count=0
+    _cd_maps="${DIAG_SS_MAPS:-}"
+    if [ -z "$_cd_maps" ]; then
+        _cd_sspid="$(pidof system_server 2>/dev/null || true)"
+        _cd_sspid="${_cd_sspid%% *}"
+        [ -n "$_cd_sspid" ] && _cd_maps="/proc/$_cd_sspid/maps"
+    fi
+    if [ -n "$_cd_maps" ] && [ -r "$_cd_maps" ]; then
+        _cd_aot_count=$(awk '
+            /services\.jar@classes\.(dex|odex|oat)|miui-services\.jar@classes\.(dex|odex|oat)|\/(miui-)?services\.(odex|oat)/ {
+                path = $NF
+                if (path ~ /\.vdex$/ || path ~ /\.jar$/) next
+                if ($2 ~ /x/ || path ~ /\.(odex|oat)$/ || path ~ /@classes\.dex$/) {
+                    seen[path] = 1
+                }
+            }
+            END {
+                c = 0
+                for (k in seen) c++
+                print c
+            }
+        ' "$_cd_maps" 2>/dev/null | tr -cd '0-9' || true)
+        _cd_aot_count="${_cd_aot_count:-0}"
+        if [ "$_cd_aot_count" -gt 0 ]; then
+            _cd_aot_status="aot"
+        else
+            _cd_aot_status="jit"
+        fi
+    fi
+
+    # 4. GMS MCS push socket connection state
+    # Match explicit current-state fields first and stop immediately so
+    # historical "Disconnected" entries in GcmService event logs never
+    # overwrite an active connected state.
+    _cd_mcs="unknown"
+    _cd_gcm_dump="$(dumpsys activity service com.google.android.gms/.gcm.GcmService 2>/dev/null || true)"
+    [ -z "$_cd_gcm_dump" ] && _cd_gcm_dump="$(dumpsys gcm 2>/dev/null || true)"
+    if [ -n "$_cd_gcm_dump" ]; then
+        _cd_mcs=$(printf '%s\n' "$_cd_gcm_dump" | awk '
+            BEGIN { st = "unknown"; fallback = "unknown" }
+            {
+                l = tolower($0)
+                if (l ~ /mcs connection:[[:space:]]*connected|connection state:[[:space:]]*connected|connstate=connected|mconnected=true|connected:[[:space:]]*true/) {
+                    st = "connected"; exit
+                }
+                if (l ~ /mcs connection:[[:space:]]*(disconnected|not connected)|connection state:[[:space:]]*(disconnected|not_connected|not connected)|connstate=disconnected|mconnected=false|connected:[[:space:]]*false/) {
+                    st = "disconnected"; exit
+                }
+                if (fallback == "unknown") {
+                    if (l ~ /not connected|not_connected|disconnected/) fallback = "disconnected"
+                    else if (l ~ /(^|[^a-z])connected([^a-z]|$)/) fallback = "connected"
+                }
+            }
+            END { print (st != "unknown" ? st : fallback) }
+        ')
+    fi
+
+    # 5. GMS Doze whitelist status
+    _cd_doze="unknown"
+    _cd_wl="$(cmd deviceidle whitelist 2>/dev/null || true)"
+    if [ -n "$_cd_wl" ]; then
+        if printf '%s\n' "$_cd_wl" | grep -Eq '^(system|system-exemption|user),com\.google\.android\.gms(,|$)'; then
+            _cd_doze="whitelisted"
+        else
+            _cd_doze="restricted"
+        fi
+    fi
+
+    # 6. GMS Greezer freezer status
+    _cd_greezer="unknown"
+    _cd_gms_uid=$(pm list packages -U com.google.android.gms 2>/dev/null | grep -E '^package:com\.google\.android\.gms ' | grep -o 'uid:[0-9]*' | cut -d: -f2 | head -n1 || true)
+    [ -z "$_cd_gms_uid" ] && _cd_gms_uid=$(stat -c %u /data/data/com.google.android.gms 2>/dev/null || true)
+    _cd_gz_dump="$(dumpsys greezer 2>/dev/null || true)"
+    [ -z "$_cd_gz_dump" ] && _cd_gz_dump="$(cmd greezer list 2>/dev/null || true)"
+    if [ -n "$_cd_gz_dump" ]; then
+        _cd_greezer=$(printf '%s\n' "$_cd_gz_dump" | awk -v uid="$_cd_gms_uid" '
+            BEGIN { st = "unknown"; sec = "" }
+            {
+                l = tolower($0)
+                if (l ~ /unmonitor|exempt|whitelist|allowlist/) sec = "exempt"
+                else if (l ~ /monitor|frozen|freezer|tracked/) sec = "monitored"
+                matched = (index(l, "com.google.android.gms") > 0)
+                if (!matched && uid != "" && match(l, "(^|[^0-9])" uid "([^0-9]|$)")) matched = 1
+                if (matched) {
+                    if (l ~ /unmonitor|exempt|thaw|not frozen/ || sec == "exempt") st = "exempt"
+                    else if (l ~ /frozen|monitor/ || sec == "monitored") st = "monitored"
+                }
+            }
+            END { print st }
+        ')
+    fi
+
+    # 7. PowerKeeper gms_control & iptables gms_wall rule count
+    _cd_pk_ctrl=""
+    if command -v content >/dev/null 2>&1; then
+        _cd_pk_ctrl=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+          --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1 || true)
+    fi
+    if [ -z "$_cd_pk_ctrl" ]; then
+        _cd_glob="$(getprop ro.product.mod_device 2>/dev/null | grep -i 'global' || \
+                    getprop ro.miui.customized.region 2>/dev/null | grep -i 'global' || \
+                    getprop ro.build.characteristics 2>/dev/null | grep -i 'global' || true)"
+        if [ -n "$_cd_glob" ]; then
+            _cd_pk_ctrl="global_na"
+        else
+            _cd_pk_ctrl="unknown"
+        fi
+    fi
+
+    _cd_wall="unknown"
+    if command -v iptables >/dev/null 2>&1; then
+        _cd_wall_rc=0
+        _cd_wall_out="$(iptables -S gms_wall 2>/dev/null)" || _cd_wall_rc=$?
+        if [ "$_cd_wall_rc" -eq 0 ] && [ -n "$_cd_wall_out" ]; then
+            _cd_wall=$(printf '%s\n' "$_cd_wall_out" | grep -c '^-A ' || true)
+            _cd_wall="${_cd_wall:-0}"
+        elif iptables -S INPUT >/dev/null 2>&1; then
+            _cd_wall=0
+        fi
+    fi
+
+    # 8. Dual Apps / extra active users & boot-loop attempt counter
+    _cd_dual=$(list_active_users | awk '$1 != "0" && $1 ~ /^[0-9]+$/ { out = out (out ? "," : "") $1 } END { print out }' || true)
+    _cd_boot_att=$(cat "$_cd_moddir/boot_attempts" 2>/dev/null | tr -cd '0-9' || true)
+    _cd_boot_att="${_cd_boot_att:-0}"
+
+    printf 'live_services=%s\n' "$_cd_live_srv"
+    printf 'live_miui=%s\n' "$_cd_live_miui"
+    printf 'metamodule=%s\n' "$_cd_mm"
+    printf 'mount_mode=%s\n' "$_cd_mount_mode"
+    printf 'conflicts=%s\n' "$_cd_conflicts"
+    printf 'aot_status=%s\n' "$_cd_aot_status"
+    printf 'aot_odex_count=%s\n' "$_cd_aot_count"
+    printf 'gms_mcs=%s\n' "$_cd_mcs"
+    printf 'gms_doze=%s\n' "$_cd_doze"
+    printf 'gms_greezer=%s\n' "$_cd_greezer"
+    printf 'pk_gms_control=%s\n' "$_cd_pk_ctrl"
+    printf 'gms_wall_rules=%s\n' "$_cd_wall"
+    printf 'dual_users=%s\n' "$_cd_dual"
+    printf 'boot_attempts=%s\n' "$_cd_boot_att"
 }
 
 notif_is_turkish() {
@@ -1338,7 +1809,13 @@ notif_update_description() {
         [ "$_nd_state" = "on" ] && _nd_on=$((_nd_on + 1))
         [ "$_nd_state" = "off" ] && _nd_off=$((_nd_off + 1))
     done
-    _nd_base=$(grep '^description=' "$_nd_prop" | head -n1 | cut -d= -f2-)
+    # Empty/failed scan: keep existing description instead of overwriting with 0/0.
+    [ $((_nd_on + _nd_off)) -eq 0 ] && return 0
+
+    _nd_lock="${_nd_prop}.lock"
+    acquire_file_lock "$_nd_lock" 30 || return 1
+
+    _nd_base=$(grep '^description=' "$_nd_prop" | head -n1 | cut -d= -f2- | tr -d '\r')
     case "$_nd_base" in
         "🔔"*) _nd_base="${_nd_base#*— }" ;;
     esac
@@ -1347,8 +1824,14 @@ notif_update_description() {
     else
         _nd_count="🔔 ${_nd_on} on · 🔕 ${_nd_off} off"
     fi
+    _nd_tmp="${_nd_prop}.tmp.$$"
     # Passed through the environment: awk -v would turn backslashes into escapes.
-    XNF_DESC="${_nd_count} — ${_nd_base}" awk '/^description=/ && !done { print "description=" ENVIRON["XNF_DESC"]; done = 1; next } { print }' \
-        "$_nd_prop" > "$_nd_prop.tmp" && cat "$_nd_prop.tmp" > "$_nd_prop"
-    rm -f "$_nd_prop.tmp"
+    if XNF_DESC="${_nd_count} — ${_nd_base}" awk '/^description=/ && !done { print "description=" ENVIRON["XNF_DESC"]; done = 1; next } { print }' \
+        "$_nd_prop" > "$_nd_tmp" && [ -s "$_nd_tmp" ]; then
+        chmod 0644 "$_nd_tmp" 2>/dev/null || true
+        mv -f "$_nd_tmp" "$_nd_prop" 2>/dev/null || rm -f "$_nd_tmp" 2>/dev/null
+    else
+        rm -f "$_nd_tmp" 2>/dev/null
+    fi
+    release_file_lock "$_nd_lock"
 }

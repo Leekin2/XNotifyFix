@@ -29,11 +29,14 @@ SEVEN_ZIP_URL = "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-lin
 EROFS_TOOLS_URL_X86 = "https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip"
 EROFS_TOOLS_URL_AARCH64 = "https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_aarch64.zip"
 
-MIRROR_HOSTS = [
-    "cdnorg.d.miui.com",
-    "bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com",
-    "bigota.d.miui.com",
-]
+ANDROID_TO_SDK = {
+    "13": 33,
+    "14": 34,
+    "15": 35,
+    "16": 36,
+    "17": 37,
+    "18": 38,
+}
 
 JAR_PARTITIONS = ["system", "system_ext", "mi_ext"]
 USER_AGENT = "Mozilla/5.0"
@@ -85,6 +88,17 @@ def _best_effort_install(package):
             pass
     return False
 
+def _safe_extract_tar(tar, dest_dir):
+    dest_real = os.path.realpath(dest_dir)
+    for member in tar.getmembers():
+        member_path = os.path.realpath(os.path.join(dest_real, member.name))
+        if not (member_path == dest_real or member_path.startswith(dest_real + os.sep)):
+            raise RuntimeError(f"Unsafe tar member path: {member.name}")
+    if sys.version_info >= (3, 12):
+        tar.extractall(dest_dir, filter="data")
+    else:
+        tar.extractall(dest_dir)
+
 def ensure_tools():
 
     os.makedirs(DEPS_BIN_DIR, exist_ok=True)
@@ -101,7 +115,7 @@ def ensure_tools():
             try:
                 urllib.request.urlretrieve(PAYLOAD_DUMPER_URL, tar_path)
                 with tarfile.open(tar_path, "r:gz") as tar:
-                    tar.extractall(DEPS_BIN_DIR)
+                    _safe_extract_tar(tar, DEPS_BIN_DIR)
                 os.chmod(payload_dest, 0o755)
                 print("[✓] Installed payload-dumper-go to .deps/bin/")
             except Exception as e:
@@ -118,7 +132,7 @@ def ensure_tools():
                 with urllib.request.urlopen(req) as resp, open(xz_path, "wb") as f:
                     f.write(resp.read())
                 with tarfile.open(xz_path, "r:xz") as tar:
-                    tar.extractall(DEPS_BIN_DIR)
+                    _safe_extract_tar(tar, DEPS_BIN_DIR)
                 os.chmod(seven_zip_dest, 0o755)
                 print("[✓] Installed 7zz to .deps/bin/")
             except Exception as e:
@@ -206,13 +220,31 @@ def fetch_latest_ota_records():
         records.append(current)
     return records
 
+def _record_matches_region(rom, region):
+    rom_ver = rom.get("version", "")
+    branch = rom.get("branch", "")
+    if not rom_ver or "Stable Beta" in branch:
+        return False
+    if region == "global":
+        return "MIXM" in rom_ver
+    if region == "cn":
+        return "CNXM" in rom_ver
+    return True
+
+def _android_to_sdk(android_ver):
+    if not android_ver:
+        return None
+    major = str(android_ver).strip().split(".", 1)[0]
+    return ANDROID_TO_SDK.get(major)
+
 def check_and_update_matrix(matrix, auto_update=False):
     records = fetch_latest_ota_records()
     if not records:
-        return
+        print("[!] ERROR: Could not fetch any OTA records from Xiaomi tracker.")
+        sys.exit(1)
 
     tracked = {a.get("codename"): a for a in get_archetypes(matrix) if a.get("codename")}
-    updates_found = []
+    updates_found = {}
     summary_markdown = []
 
     print("\n========================================================================================================")
@@ -234,20 +266,17 @@ def check_and_update_matrix(matrix, auto_update=False):
             arch = matched_arch
             region = arch.get("region", "cn")
 
-            rom_ver = rom.get("version", "")
-            if region == "global" and ("MIXM" not in rom_ver or "Stable Beta" in branch):
-                continue
-            if region == "cn" and ("CNXM" not in rom_ver or "Stable Beta" in branch):
+            if not _record_matches_region(rom, region):
                 continue
 
             device_name = arch.get("device")
-            matrix_ver = arch.get("version")
-            live_ver = rom.get("version")
+            matrix_ver = arch.get("version", "")
+            live_ver = rom.get("version", "")
             android_ver = rom.get("android")
             link = rom.get("link")
             should_track = arch.get("track_latest", False) and not arch.get("url") and not arch.get("ota_url")
 
-            is_match = live_ver in matrix_ver or matrix_ver in live_ver
+            is_match = bool(live_ver and matrix_ver and (live_ver in matrix_ver or matrix_ver in live_ver))
             match_sym = "✓ Up-to-date" if is_match else f"⚡ New update available: {live_ver}"
 
             codename = arch.get("codename")
@@ -256,15 +285,19 @@ def check_and_update_matrix(matrix, auto_update=False):
             print(f"  - Live BigOTA:     {live_ver} (Android {android_ver}) [{match_sym}]")
             print(f"  - Download URL:    {link}\n")
 
-            if not is_match and should_track:
-                updates_found.append((arch, live_ver, link))
+            if not is_match and should_track and codename not in updates_found:
+                updates_found[codename] = (arch, live_ver, android_ver, link)
                 summary_markdown.append(f"| {device_name} (`{codename}`) | `{matrix_ver}` | **`{live_ver}`** | Android {android_ver} | [BigOTA Download]({link}) |")
 
     if auto_update and updates_found:
         print(f"[*] Applying {len(updates_found)} version update(s) to rom_matrix.json...")
-        for arch, new_ver, link in updates_found:
+        for arch, new_ver, android_ver, link in updates_found.values():
             old_ver = arch.get("version")
             arch["version"] = new_ver
+            new_sdk = _android_to_sdk(android_ver)
+            if new_sdk is not None and new_sdk != arch.get("sdk"):
+                print(f"  -> Updated SDK for {arch.get('codename')}: {arch.get('sdk')} -> {new_sdk}")
+                arch["sdk"] = new_sdk
             print(f"  -> Updated {arch.get('device')} ({arch.get('codename')}): {old_ver} -> {new_ver}")
         save_matrix(matrix)
         print("[✓] Saved updated tests/rom_matrix.json")
@@ -1151,18 +1184,21 @@ def fetch_rom_jars(target_identifier, matrix, preferred_mirror=None, workers=Non
         records = fetch_latest_ota_records()
 
         base_code = target_arch.get("codename", "").split("_")[0]
+        region = target_arch.get("region", "cn")
         exact_matches = []
         fallback_matches = []
         for r in records:
             rom_code = r.get("codename", "")
             if rom_code.split("_")[0] != base_code or r.get("method") != "Recovery":
                 continue
+            if not _record_matches_region(r, region):
+                continue
             link = r.get("link")
             if not link:
                 continue
             live_ver = r.get("version", "")
             matrix_ver = target_arch.get("version", "")
-            if matrix_ver in live_ver or live_ver in matrix_ver:
+            if live_ver and matrix_ver and (matrix_ver in live_ver or live_ver in matrix_ver):
                 exact_matches.append(link)
             else:
                 fallback_matches.append(link)
@@ -1200,7 +1236,7 @@ def main():
     parser.add_argument("--codename", type=str, help="Device codename (e.g. zorn, goku)")
     parser.add_argument("--version", type=str, help="Specific version string (e.g. OS3.0.307.0.WOKCNXM.C09)")
     parser.add_argument("--mirror", type=str, help="Force mirror (e.g. 'aliyun', 'cdnorg', 'bn', 'bigota', or full hostname)")
-    parser.add_argument("-w", "--workers", type=int, default=None, help="Number of parallel range download workers (default: 24)")
+    parser.add_argument("-w", "--workers", type=int, default=None, help="Number of parallel range download workers (default: 12)")
     parser.add_argument("--test-mirrors", nargs="?", const="default", help="Benchmark and speed-test all known Xiaomi mirror servers")
     parser.add_argument("--keep-payload", "--keep-temp", dest="keep_payload", action="store_true", default=bool(os.environ.get("FCM_KEEP_PAYLOAD")), help="Do not delete downloaded payload.bin or dumped partition images (for debugging/testing extraction)")
     parser.add_argument("--test", action="store_true", help="Run integration tests after fetching")

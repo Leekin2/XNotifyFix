@@ -2,10 +2,13 @@
 MODDIR=${0%/*}
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 
-# Wait for Android boot completion
-until [ "$(getprop sys.boot_completed)" = "1" ]; do
+# Wait for Android boot completion (bounded at 300s so the script never hangs forever)
+_boot_wait=0
+until [ "$(getprop sys.boot_completed)" = "1" ] || [ "$_boot_wait" -ge 150 ]; do
   sleep 2
+  _boot_wait=$((_boot_wait + 1))
 done
+[ "$(getprop sys.boot_completed)" = "1" ] || exit 0
 # Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
 rm -f "$MODDIR/boot_attempts" 2>/dev/null
 
@@ -32,7 +35,7 @@ fi
 # against the new stock jars in the background and notify the user to reboot. On
 # failure the device simply stays stock and the state remains visible in the WebUI.
 if [ -f "$MODDIR/repatch_pending" ] && [ -f "$MODDIR/repatch.sh" ]; then
-    ( sleep 20; sh "$MODDIR/repatch.sh" run ) >/dev/null 2>&1 &
+    ( sleep 20; sh "$MODDIR/repatch.sh" run ) </dev/null >/dev/null 2>&1 &
 fi
 
 # ==============================================================================
@@ -63,51 +66,58 @@ WAKE_LOCK
 # key check also lets service.sh complete a PowerKeeper-only backup created by
 # an early WebUI request without overwriting it.
 if [ ! -f "$STOCK_CONF" ] || ! grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
-    STOCK_TMP="$MODDIR/stock_settings.conf.tmp.$$"
-    rm -f "$STOCK_TMP" 2>/dev/null
-    if [ -f "$STOCK_CONF" ]; then
-        cp -f "$STOCK_CONF" "$STOCK_TMP" 2>/dev/null || : > "$STOCK_TMP"
-    else
-        : > "$STOCK_TMP"
+    _stock_locked=0
+    if command -v acquire_file_lock >/dev/null 2>&1 && acquire_file_lock "${STOCK_CONF}.lock" 30; then
+        _stock_locked=1
     fi
+    if [ ! -f "$STOCK_CONF" ] || ! grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
+        STOCK_TMP="$MODDIR/stock_settings.conf.tmp.$$"
+        rm -f "$STOCK_TMP" 2>/dev/null
+        if [ -f "$STOCK_CONF" ]; then
+            cp -f "$STOCK_CONF" "$STOCK_TMP" 2>/dev/null || : > "$STOCK_TMP"
+        else
+            : > "$STOCK_TMP"
+        fi
 
-    for entry in $SETTINGS_LIST; do
-        [ -z "$entry" ] && continue
-        ns="${entry%%:*}"
-        k="${entry#*:}"
-        val=$(settings get "$ns" "$k" 2>/dev/null | tr -d '\r')
-        [ -z "$val" ] && val="null"
-        echo "${ns}:${k}=${val}" >> "$STOCK_TMP"
-    done
+        for entry in $SETTINGS_LIST; do
+            [ -z "$entry" ] && continue
+            ns="${entry%%:*}"
+            k="${entry#*:}"
+            val=$(settings get "$ns" "$k" 2>/dev/null | tr -d '\r')
+            [ -z "$val" ] && val="null"
+            echo "${ns}:${k}=${val}" >> "$STOCK_TMP"
+        done
 
-    # Backup initial GMS Doze user-whitelist state
-    if cmd deviceidle whitelist 2>/dev/null | grep -q "com.google.android.gms"; then
-        echo "gms_user_whitelisted=1" >> "$STOCK_TMP"
-    else
-        echo "gms_user_whitelisted=0" >> "$STOCK_TMP"
+        # Backup initial GMS Doze user-whitelist state (anchor on ^user, so system/system-exemption lines do not match)
+        if cmd deviceidle whitelist 2>/dev/null | grep -Eq '^user,com\.google\.android\.gms(,|$)'; then
+            echo "gms_user_whitelisted=1" >> "$STOCK_TMP"
+        else
+            echo "gms_user_whitelisted=0" >> "$STOCK_TMP"
+        fi
+
+        # Backup initial GMS AppOps state for surgical restoration on uninstall.
+        # read_appop_mode is the same reader the per-app FSI backup uses, so both
+        # sides record modes by identical rules.
+        for op in $GMS_APPOPS; do
+            [ -z "$op" ] && continue
+            op_mode=$(read_appop_mode com.google.android.gms "$op")
+            echo "gms_appop:${op}=${op_mode}" >> "$STOCK_TMP"
+        done
+
+        chmod 0600 "$STOCK_TMP" 2>/dev/null
+        mv -f "$STOCK_TMP" "$STOCK_CONF" 2>/dev/null
     fi
-
-    # Backup initial GMS AppOps state for surgical restoration on uninstall.
-    # read_appop_mode is the same reader the per-app FSI backup uses, so both
-    # sides record modes by identical rules.
-    for op in $GMS_APPOPS; do
-        [ -z "$op" ] && continue
-        op_mode=$(read_appop_mode com.google.android.gms "$op")
-        echo "gms_appop:${op}=${op_mode}" >> "$STOCK_TMP"
-    done
-
-    chmod 0600 "$STOCK_TMP" 2>/dev/null
-    mv -f "$STOCK_TMP" "$STOCK_CONF" 2>/dev/null
+    [ "$_stock_locked" -eq 1 ] && release_file_lock "${STOCK_CONF}.lock"
 fi
 
 # Capture both PowerKeeper userTable rows before any service or WebUI path can
-# change them. If the provider is unavailable, leave PowerKeeper untouched.
-POWERKEEPER_BACKUP_OK=0
+# change them. If the provider is unavailable, disarm_powerkeeper_gms (called
+# with require-backup below) will retry and leave PowerKeeper untouched if
+# backup still cannot succeed.
 if command -v ensure_powerkeeper_backup >/dev/null 2>&1; then
     _pk_retries=0
     while [ "$_pk_retries" -lt 5 ]; do
         if ensure_powerkeeper_backup "$STOCK_CONF"; then
-            POWERKEEPER_BACKUP_OK=1
             break
         fi
         sleep 2
@@ -185,28 +195,15 @@ apply_pk_boot_disarm() {
         [ "$_v" = "false" ] || [ "$_v" = "0" ] && _pk_boot="false"
     fi
     [ "$_pk_boot" = "true" ] || return 0
+    command -v disarm_powerkeeper_gms >/dev/null 2>&1 || return 0
 
-    if [ -z "$ROM_REGION" ] && command -v detect_rom_profile >/dev/null 2>&1; then
-        detect_rom_profile
-    fi
-
-    # Retries at boot completion, +5s, and +15s to prevent PowerKeeper's delayed
-    # startup on China ROM from silently overriding the disarmed state.
-    for _delay in 0 5 15; do
+    # Retries at boot completion (+0s), +5s, and +15s (+10s after the +5s pass)
+    # to prevent PowerKeeper's delayed startup on China ROM from overriding the
+    # disarmed state. Uses the single shared implementation in common.sh and
+    # requires a valid backup before mutating PowerKeeper.
+    for _delay in 0 5 10; do
         [ "$_delay" -gt 0 ] && sleep "$_delay"
-        if command -v content >/dev/null 2>&1; then
-            _has_pk_gms=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=' | head -n1)
-            if [ "$ROM_REGION" = "cn" ] || [ -n "$_has_pk_gms" ]; then
-                command -v ensure_powerkeeper_backup >/dev/null 2>&1 && ensure_powerkeeper_backup "$STOCK_CONF"
-                content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-                  --method PUT_misc --arg gms_control --extra value:s:false 2>/dev/null || true
-                # Ensure Play Store uses standard miuiAuto to prevent background connection loops on CN network
-                content update --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind bgControl:s:miuiAuto --where "pkgName='com.android.vending' AND userId=0" 2>/dev/null || true
-                iptables -F gms_wall 2>/dev/null || true
-                ip6tables -F gms_wall 2>/dev/null || true
-            fi
-        fi
+        disarm_powerkeeper_gms "$STOCK_CONF" require-backup || true
     done
 }
 
@@ -264,9 +261,11 @@ chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null
 # change rather than a heuristic over the mode.
 
 # Run PowerKeeper boot disarm and channel sync asynchronously on boot completion
-apply_pk_boot_disarm &
-sync_notification_channels &
+apply_pk_boot_disarm </dev/null >/dev/null 2>&1 &
+sync_notification_channels </dev/null >/dev/null 2>&1 &
 
 # Show how many apps may post notifications on the module card. Read only.
-( sleep 30; notif_scan | notif_update_description "$MODDIR" ) &
+if command -v notif_scan >/dev/null 2>&1 && command -v notif_update_description >/dev/null 2>&1; then
+    ( sleep 30; notif_scan | notif_update_description "$MODDIR" ) </dev/null >/dev/null 2>&1 &
+fi
 

@@ -138,7 +138,7 @@ rm -rf "$MODDIR/cache" 2>/dev/null
 # ==============================================================================
 FSI_UNINSTALL_PKGS=""
 if [ -f "/data/system/fcm_wake.conf" ]; then
-    FSI_UNINSTALL_PKGS=$(grep "^FSI_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
+    FSI_UNINSTALL_PKGS=$(grep -i "^FSI_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
 fi
 
 # Give the FSI AppOps back to the modes recorded before the module granted them,
@@ -153,19 +153,47 @@ if [ -n "$FSI_UNINSTALL_PKGS" ] && command -v restore_fsi_appops >/dev/null 2>&1
     done
 fi
 
+# Preserve Sound Anti-Mute backup for restore-on-boot before cleaning /data/system
+RESTORE_SOUND_BACKUP="/data/adb/fcm_notification_fix_sound_backup.json"
+if [ -f "/data/system/fcm_sound_backup.json" ]; then
+    cp -f "/data/system/fcm_sound_backup.json" "$RESTORE_SOUND_BACKUP" 2>/dev/null || true
+    chmod 0600 "$RESTORE_SOUND_BACKUP" 2>/dev/null || true
+else
+    rm -f "$RESTORE_SOUND_BACKUP" 2>/dev/null || true
+fi
+
 rm -f /data/system/fcm_wake.conf 2>/dev/null
 rm -f /data/system/fcm_wake.conf.tmp.* 2>/dev/null
 rm -f /data/system/fcm_pk_boot.conf 2>/dev/null
 rm -f /data/system/fcm_pk_boot.conf.tmp.* 2>/dev/null
+rm -f /data/system/fcm_stats.json 2>/dev/null
+rm -f /data/system/fcm_stats.json.tmp 2>/dev/null
+rm -f /data/system/fcm_stats.json.tmp.* 2>/dev/null
+rm -f /data/system/fcm_sound_backup.json 2>/dev/null
+rm -f /data/system/fcm_sound_backup.json.tmp.* 2>/dev/null
+rm -f /data/system/fcm_sound_state.json 2>/dev/null
+rm -f /data/system/fcm_sound_state.json.tmp.* 2>/dev/null
+rm -rf /data/system/fcm_sound.lock /data/system/fcm_sound.lock.d 2>/dev/null
+rm -f /data/system/fcm_channel_sync.json 2>/dev/null
+rm -f /data/system/fcm_channel_sync.json.tmp.* 2>/dev/null
+rm -f /data/system/fcm_synced_channels.txt 2>/dev/null
+rm -f /data/system/fcm_sync_stats.tmp.* 2>/dev/null
 rm -rf /data/local/tmp/fcm_* 2>/dev/null
 rm -rf /data/local/tmp/fcm_patch_stage_* 2>/dev/null
 rm -rf /data/local/tmp/fcm_repatch_* 2>/dev/null
+rm -f /data/local/tmp/xnf_pkgs.* 2>/dev/null
 
 # ── Restore PowerKeeper GmsObserver and userTable rows to stock behavior ──
-if ! command -v restore_powerkeeper_state >/dev/null 2>&1 || \
-   ! restore_powerkeeper_state "$MODDIR/stock_settings.conf"; then
-    content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-      --method PUT_misc --arg gms_control --extra value:s:true 2>/dev/null || true
+# Only touch PowerKeeper if we actually recorded PowerKeeper state in stock_settings.conf
+# (avoids writing CN gms_control keys onto Global ROMs where PowerKeeper was never modified).
+if [ -f "$MODDIR/stock_settings.conf" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$MODDIR/stock_settings.conf" 2>/dev/null; then
+    if ! command -v restore_powerkeeper_state >/dev/null 2>&1 || \
+       ! restore_powerkeeper_state "$MODDIR/stock_settings.conf"; then
+        if grep -q '^powerkeeper_gms_control=' "$MODDIR/stock_settings.conf" 2>/dev/null; then
+            content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+              --method PUT_misc --arg gms_control --extra value:s:true >/dev/null 2>&1 || true
+        fi
+    fi
 fi
 
 # ==============================================================================
@@ -198,6 +226,10 @@ fi
 # ==============================================================================
 # 5. Clean Up Module Runtime Flags and Transient Files
 # ==============================================================================
-rm -f "$MODDIR/repatch_pending" "$MODDIR/repatch_running" "$MODDIR/repatch_failed" "$MODDIR/repatch_reboot" "$MODDIR/wipe_cache_once" "$MODDIR/.defaults_applied" "$MODDIR/.gms_aot_compiled" "$MODDIR/skip_mount" "$MODDIR/stock_settings.conf" "$MODDIR"/stock_settings.conf.tmp.* 2>/dev/null || true
+rm -rf "$MODDIR/repatch_pending" "$MODDIR/repatch_running" "$MODDIR/repatch_failed" "$MODDIR/repatch_reboot" \
+    "$MODDIR/wipe_cache_once" "$MODDIR/.defaults_applied" "$MODDIR/.gms_aot_compiled" "$MODDIR/skip_mount" \
+    "$MODDIR/boot_attempts" "$MODDIR/.repatch.lock" "$MODDIR/repatch.log" \
+    "$MODDIR/patch_report.json" "$MODDIR"/patch_report.json.tmp.* \
+    "$MODDIR/stock_settings.conf" "$MODDIR"/stock_settings.conf.tmp.* "$MODDIR"/*.lock 2>/dev/null || true
 
 exit 0

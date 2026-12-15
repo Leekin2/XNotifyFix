@@ -11,7 +11,44 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: test-patcher-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  unit-tests:
+    name: Unit, Shell & i18n Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Restore Test Dependencies Cache
+        uses: actions/cache@v4
+        with:
+          path: .deps/*.jar
+          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
+
+      - name: Run Fast Unit & Shell Tests
+        run: |
+          chmod +x tests/run_ci_tests.sh
+          ./tests/run_ci_tests.sh --unit-only
+
   generate-matrix:
     name: Load ROM Matrix
     runs-on: ubuntu-latest
@@ -30,8 +67,10 @@ jobs:
 
   test-matrix:
     name: "Test Fixture: ${{ matrix.device }} (${{ matrix.codename }})"
-    needs: generate-matrix
+    needs: [unit-tests, generate-matrix]
     runs-on: ubuntu-latest
+    env:
+      FCM_WORK_DIR: /tmp/fcm_work
     strategy:
       fail-fast: false
       matrix:
@@ -64,8 +103,8 @@ jobs:
       - name: Restore Test Dependencies Cache
         uses: actions/cache@v4
         with:
-          path: .deps
-          key: patcher-deps-${{ hashFiles('build.sh') }}
+          path: .deps/*.jar
+          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -110,7 +149,4 @@ jobs:
       - name: Run Integration Test for Fixture
         run: |
           chmod +x tests/run_ci_tests.sh
-          ./tests/run_ci_tests.sh tests/fixtures/${{ matrix.codename }}
-
-
-
+          ./tests/run_ci_tests.sh --integration-only tests/fixtures/${{ matrix.codename }}

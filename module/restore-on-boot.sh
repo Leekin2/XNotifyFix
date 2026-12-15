@@ -2,19 +2,25 @@
 # One-shot stock-state restoration staged by uninstall.sh.
 
 RESTORE_CONF="/data/adb/fcm_notification_fix_restore.conf"
+RESTORE_SOUND_BACKUP="/data/adb/fcm_notification_fix_sound_backup.json"
+RESTORE_ATTEMPTS="/data/adb/fcm_notification_fix_restore.attempts"
 RESTORE_SCRIPT="/data/adb/service.d/fcm_notification_fix_restore.sh"
 MODULE_DIR="/data/adb/modules/fcm_notification_fix"
+MODULE_UPDATE_DIR="/data/adb/modules_update/fcm_notification_fix"
 
 cleanup_restore() {
-    rm -f "$RESTORE_CONF" "$RESTORE_SCRIPT" 2>/dev/null || true
+    rm -f "$RESTORE_CONF" "$RESTORE_SOUND_BACKUP" "$RESTORE_ATTEMPTS" "$RESTORE_SCRIPT" 2>/dev/null || true
 }
 
-until [ "$(getprop sys.boot_completed)" = "1" ]; do
+_boot_wait=0
+until [ "$(getprop sys.boot_completed)" = "1" ] || [ "$_boot_wait" -ge 150 ]; do
     sleep 2
+    _boot_wait=$((_boot_wait + 1))
 done
+[ "$(getprop sys.boot_completed)" = "1" ] || exit 0
 
 # A reinstall before reboot supersedes the pending uninstall restoration.
-if [ -d "$MODULE_DIR" ] && [ ! -f "$MODULE_DIR/remove" ]; then
+if { [ -d "$MODULE_DIR" ] && [ ! -f "$MODULE_DIR/remove" ]; } || [ -d "$MODULE_UPDATE_DIR" ]; then
     cleanup_restore
     exit 0
 fi
@@ -100,56 +106,92 @@ if [ -f "$RESTORE_CONF" ]; then
     done
 fi
 
-# Restore PowerKeeper gms_control and both userTable rows to stock
+# Restore PowerKeeper gms_control and both userTable rows to stock ONLY when
+# PowerKeeper keys were recorded in the backup. Retry up to 5x2s for slow
+# PowerKeeper provider startup; cap boot-level retries at 3 so missing/debloated
+# PowerKeeper never traps this script in an infinite boot loop.
 RESTORE_FAILED=0
-pk_ctrl="true"
-if [ -f "$RESTORE_CONF" ]; then
-    saved_pk=$(awk -F= '$1 == "powerkeeper_gms_control" { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null)
-    [ -n "$saved_pk" ] && pk_ctrl="$saved_pk"
-fi
-content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-  --method PUT_misc --arg gms_control --extra value:s:"$pk_ctrl" 2>/dev/null || RESTORE_FAILED=1
-
-if [ -f "$RESTORE_CONF" ]; then
-    for pk_pkg in com.google.android.gms com.android.vending; do
-        pk_existed=$(awk -F= -v key="powerkeeper_user:${pk_pkg}:exists" \
-          '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null)
-        if [ "$pk_existed" = "0" ]; then
-            content delete --uri content://com.miui.powerkeeper.configure/userTable \
-              --where "pkgName='${pk_pkg}' AND userId=0" 2>/dev/null || RESTORE_FAILED=1
-        elif [ "$pk_existed" = "1" ]; then
-            pk_bg_control=$(awk -F= -v key="powerkeeper_user:${pk_pkg}:bg_control" \
-              '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null)
-            if [ -z "$pk_bg_control" ]; then
-                RESTORE_FAILED=1
-                continue
-            fi
-            pk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
-              --where "pkgName='${pk_pkg}' AND userId=0" 2>/dev/null)
-            pk_query_status=$?
-            if [ "$pk_query_status" -ne 0 ]; then
-                RESTORE_FAILED=1
-                continue
-            fi
-            if [ "$pk_bg_control" = "NULL" ] || [ "$pk_bg_control" = "null" ]; then
-                pk_binding="bgControl:n:"
-            else
-                pk_binding="bgControl:s:${pk_bg_control}"
-            fi
-            if printf '%s\n' "$pk_row" | grep -q "pkgName=${pk_pkg}"; then
-                content update --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind "$pk_binding" --where "pkgName='${pk_pkg}' AND userId=0" 2>/dev/null || RESTORE_FAILED=1
-            else
-                content insert --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind pkgName:s:"$pk_pkg" --bind userId:i:0 --bind "$pk_binding" 2>/dev/null || RESTORE_FAILED=1
-            fi
+if [ -f "$RESTORE_CONF" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$RESTORE_CONF" 2>/dev/null; then
+    _pk_try=0
+    while [ "$_pk_try" -lt 5 ]; do
+        RESTORE_FAILED=0
+        if grep -q '^powerkeeper_gms_control=' "$RESTORE_CONF" 2>/dev/null; then
+            pk_ctrl=$(awk -F= '$1 == "powerkeeper_gms_control" { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
+            [ -z "$pk_ctrl" ] && pk_ctrl="true"
+            content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+              --method PUT_misc --arg gms_control --extra value:s:"$pk_ctrl" >/dev/null 2>&1 || RESTORE_FAILED=1
         fi
+
+        for pk_pkg in com.google.android.gms com.android.vending; do
+            pk_existed=$(awk -F= -v key="powerkeeper_user:${pk_pkg}:exists" \
+              '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
+            if [ "$pk_existed" = "0" ]; then
+                content delete --uri content://com.miui.powerkeeper.configure/userTable \
+                  --where "pkgName='${pk_pkg}' AND userId=0" >/dev/null 2>&1 || RESTORE_FAILED=1
+            elif [ "$pk_existed" = "1" ]; then
+                pk_bg_control=$(awk -F= -v key="powerkeeper_user:${pk_pkg}:bg_control" \
+                  '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
+                if [ -z "$pk_bg_control" ]; then
+                    RESTORE_FAILED=1
+                    continue
+                fi
+                pk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
+                  --where "pkgName='${pk_pkg}' AND userId=0" 2>/dev/null)
+                pk_query_status=$?
+                if [ "$pk_query_status" -ne 0 ] || [ -z "$pk_row" ]; then
+                    RESTORE_FAILED=1
+                    continue
+                fi
+                if [ "$pk_bg_control" = "NULL" ] || [ "$pk_bg_control" = "null" ]; then
+                    pk_binding="bgControl:n:"
+                else
+                    pk_binding="bgControl:s:${pk_bg_control}"
+                fi
+                if printf '%s\n' "$pk_row" | grep -Fq "pkgName=${pk_pkg}"; then
+                    content update --uri content://com.miui.powerkeeper.configure/userTable \
+                      --bind "$pk_binding" --where "pkgName='${pk_pkg}' AND userId=0" >/dev/null 2>&1 || RESTORE_FAILED=1
+                else
+                    content insert --uri content://com.miui.powerkeeper.configure/userTable \
+                      --bind pkgName:s:"$pk_pkg" --bind userId:i:0 --bind "$pk_binding" >/dev/null 2>&1 || RESTORE_FAILED=1
+                fi
+            fi
+        done
+
+        [ "$RESTORE_FAILED" -eq 0 ] && break
+        sleep 2
+        _pk_try=$((_pk_try + 1))
     done
+fi
+
+# Restore Sound Anti-Mute settings if WebUI created a stock backup.
+_restore_sound_key() {
+    _rs_ns="$1"; _rs_key="$2"; _rs_val="$3"
+    if [ -z "$_rs_val" ] || [ "$_rs_val" = "null" ]; then
+        settings delete "$_rs_ns" "$_rs_key" 2>/dev/null || true
+    else
+        settings put "$_rs_ns" "$_rs_key" "$_rs_val" 2>/dev/null || true
+    fi
+}
+_sound_b_val() {
+    sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$RESTORE_SOUND_BACKUP" 2>/dev/null | tr -d '\r'
+}
+if [ -f "$RESTORE_SOUND_BACKUP" ]; then
+    _restore_sound_key system random_note_mode_mute_time_interval_ms "$(_sound_b_val rnm_mute)"
+    _restore_sound_key system random_note_mode_sequence_time_interval_ms "$(_sound_b_val rnm_seq_time)"
+    _restore_sound_key system random_note_mode_sequence_sound_number "$(_sound_b_val rnm_seq_num)"
+    _restore_sound_key system notification_cooldown_enabled "$(_sound_b_val cooldown_en)"
+    _restore_sound_key global notification_cooldown_enabled "$(_sound_b_val cooldown_en)"
+    _restore_sound_key system notification_cooldown_all "$(_sound_b_val cooldown_all)"
+    _restore_sound_key global notification_cooldown_all "$(_sound_b_val cooldown_all)"
+    _restore_sound_key system notification_cooldown_vibrate_unlocked "$(_sound_b_val cooldown_vib)"
+    _restore_sound_key global notification_cooldown_vibrate_unlocked "$(_sound_b_val cooldown_vib)"
+    _restore_sound_key global obtain_mute_when_off_body "$(_sound_b_val mute_off_body)"
+    _restore_sound_key system obtain_mute_when_off_body "$(_sound_b_val mute_off_body)"
 fi
 
 if [ -f "$RESTORE_CONF" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
+        line=$(printf '%s' "$line" | tr -d '\r')
         case "$line" in
             secure:*|system:*|global:*)
                 ns_k="${line%%=*}"
@@ -178,9 +220,15 @@ fi
 
 cmd notification cancel fcm_repatch 2>/dev/null || true
 cmd notification cancel fcm_repatch 0 2>/dev/null || true
+rm -f /data/system/fcm_stats.json /data/system/fcm_stats.json.tmp /data/system/fcm_stats.json.tmp.* 2>/dev/null || true
 
 if [ "$RESTORE_FAILED" -ne 0 ]; then
-    exit 1
+    _r_att=$(cat "$RESTORE_ATTEMPTS" 2>/dev/null | tr -cd '0-9')
+    _r_att=$(( ${_r_att:-0} + 1 ))
+    if [ "$_r_att" -lt 3 ]; then
+        echo "$_r_att" > "$RESTORE_ATTEMPTS" 2>/dev/null || true
+        exit 1
+    fi
 fi
 
 cleanup_restore

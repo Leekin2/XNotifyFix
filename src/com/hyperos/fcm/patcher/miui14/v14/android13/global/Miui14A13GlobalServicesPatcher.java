@@ -9,13 +9,11 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22x
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
-import com.android.tools.smali.dexlib2.iface.DexFile;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
-import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.hyperos.fcm.patcher.common.AlignedJarRepacker;
 import com.hyperos.fcm.patcher.common.DexUtils;
@@ -38,7 +36,7 @@ public class Miui14A13GlobalServicesPatcher {
 
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(sourceJar, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(sourceJar, null);
 
             List<String> entryNames = container.getDexEntryNames();
             System.out.println("[MIUI 14 / A13 Global services.jar] Scanning Multi-DEX container (" + entryNames.size() + " DEX entries)...");
@@ -54,19 +52,35 @@ public class Miui14A13GlobalServicesPatcher {
             System.out.println("  -> [DEX-GUARD] Designated carrier entry for FcmWakeFilter: " + carrierEntryName);
 
             Map<String, byte[]> replacementDexMap = new HashMap<>();
+            List<ClassDef> spilledClasses = new ArrayList<>();
+            Opcodes detectedOpcodes = null;
             boolean targetFound = false;
             int hookedMethodsCount = 0;
 
-            for (String entryName : entryNames) {
+            List<String> orderedEntryNames = new ArrayList<>(entryNames);
+            if (orderedEntryNames.remove(carrierEntryName)) {
+                orderedEntryNames.add(carrierEntryName);
+            }
+
+            for (String entryName : orderedEntryNames) {
                 MultiDexContainer.DexEntry<? extends DexBackedDexFile> dexEntry = container.getEntry(entryName);
                 if (dexEntry == null) continue;
                 DexBackedDexFile dexFile = dexEntry.getDexFile();
+                Opcodes entryOpcodes = DexUtils.resolveOpcodes(dexFile, detectedOpcodes);
+                if (detectedOpcodes == null) {
+                    detectedOpcodes = entryOpcodes;
+                }
 
                 boolean dexModified = false;
                 List<ClassDef> classesList = new ArrayList<>();
 
                 for (ClassDef cd : dexFile.getClasses()) {
                     String type = cd.getType();
+                    if (DexUtils.isFcmWakeFilterType(type)) {
+                        // Strip any pre-existing FcmWakeFilter classes so re-patching is idempotent.
+                        dexModified = true;
+                        continue;
+                    }
 
                     if (type.equals(TARGET_CLASS)) {
                         targetFound = true;
@@ -85,28 +99,19 @@ public class Miui14A13GlobalServicesPatcher {
                                     pIdx++;
                                 }
 
-                                if (intentParamIdx == -1 || m.getImplementation() == null) {
+                                int ownLocals = m.getImplementation() == null ? 0
+                                    : m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m);
+                                if (intentParamIdx == -1 || m.getImplementation() == null || ownLocals < 1) {
                                     methods.add(m);
                                     continue;
                                 }
 
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 int totalRegs = mut.getRegisterCount();
-                                int paramRegCount = 1; // p0 is this
-                                for (CharSequence pt : m.getParameterTypes()) {
-                                    String pType = pt.toString();
-                                    paramRegCount += (pType.equals("J") || pType.equals("D")) ? 2 : 1;
-                                }
-                                int p0 = totalRegs - paramRegCount;
-
-                                // Calculate exact parameter register for Intent
-                                int intentReg = p0 + 1; // Start with first param
-                                int curP = 0;
-                                for (CharSequence pt : m.getParameterTypes()) {
-                                    if (curP == intentParamIdx) break;
-                                    String pType = pt.toString();
-                                    intentReg += (pType.equals("J") || pType.equals("D")) ? 2 : 1;
-                                    curP++;
+                                int intentReg = DexUtils.paramRegister(m, totalRegs, intentParamIdx);
+                                if (intentReg < 0) {
+                                    methods.add(m);
+                                    continue;
                                 }
 
                                 System.out.println("  -> Injecting FcmWakeFilter hook into ActivityManagerService." + m.getName() + 
@@ -145,45 +150,50 @@ public class Miui14A13GlobalServicesPatcher {
                     }
                 }
 
-                // Inject FcmWakeFilter into carrier entry to prevent method ref table overflow
-                if (entryName.equals(carrierEntryName) && !fcmFilterClassDefs.isEmpty()) {
-                    classesList.addAll(fcmFilterClassDefs);
-                    dexModified = true;
-                    System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into carrier entry " + entryName);
+                // Inject FcmWakeFilter and any spilled classes into carrier entry
+                if (entryName.equals(carrierEntryName)) {
+                    if (!fcmFilterClassDefs.isEmpty()) {
+                        classesList.addAll(fcmFilterClassDefs);
+                        dexModified = true;
+                        System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into carrier entry " + entryName);
+                    }
+                    if (!spilledClasses.isEmpty()) {
+                        classesList.addAll(spilledClasses);
+                        dexModified = true;
+                        System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into carrier entry " + entryName);
+                        spilledClasses.clear();
+                    }
                 }
 
                 if (dexModified) {
-                    final Set<ClassDef> classesSet = new LinkedHashSet<>(classesList);
-                    DexFile outDexFile = new DexFile() {
-                        @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                        @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                    };
-
-                    File tempDex = new File(workDir, "patched_miui14_a13_global_services_" + entryName);
-                    DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                    byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                    tempDex.delete();
-
+                    byte[] patchedBytes = DexUtils.writeDexWithSpill(
+                        workDir, "patched_miui14_a13_global_services_", entryName, carrierEntryName,
+                        classesList, spilledClasses, entryOpcodes, Miui14A13GlobalServicesPatcher::isProtectedClass);
                     replacementDexMap.put(entryName, patchedBytes);
                     System.out.println("  -> [PASS] Patched and buffered " + entryName + " (" + patchedBytes.length + " bytes)");
                 }
             }
 
             // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it
-            if (!fcmFilterClassDefs.isEmpty() && !replacementDexMap.containsKey(carrierEntryName)) {
-                final Set<ClassDef> classesSet = new LinkedHashSet<>(fcmFilterClassDefs);
-                DexFile outDexFile = new DexFile() {
-                    @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                    @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                };
-
-                File tempDex = new File(workDir, "patched_miui14_a13_global_services_" + carrierEntryName);
-                DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                tempDex.delete();
-
+            if (!replacementDexMap.containsKey(carrierEntryName) && (!fcmFilterClassDefs.isEmpty() || !spilledClasses.isEmpty())) {
+                List<ClassDef> carrierClasses = new ArrayList<>();
+                carrierClasses.addAll(fcmFilterClassDefs);
+                carrierClasses.addAll(spilledClasses);
+                int spillCount = spilledClasses.size();
+                spilledClasses.clear();
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_miui14_a13_global_services_" + carrierEntryName, carrierClasses, detectedOpcodes);
                 replacementDexMap.put(carrierEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef into newly allocated carrier entry " + carrierEntryName);
+                System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef (" + spillCount + " spilled classes) into newly allocated carrier entry " + carrierEntryName);
+            }
+
+            if (!spilledClasses.isEmpty()) {
+                String overflowEntryName = DexUtils.nextOverflowDexName(entryNames, replacementDexMap.keySet());
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_miui14_a13_global_services_" + overflowEntryName, spilledClasses, detectedOpcodes);
+                replacementDexMap.put(overflowEntryName, patchedBytes);
+                System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into overflow entry " + overflowEntryName);
+                spilledClasses.clear();
             }
 
             if (!targetFound || hookedMethodsCount == 0 || replacementDexMap.isEmpty()) {
@@ -206,5 +216,9 @@ public class Miui14A13GlobalServicesPatcher {
             e.printStackTrace();
             return result;
         }
+    }
+
+    private static boolean isProtectedClass(String type) {
+        return TARGET_CLASS.equals(type) || DexUtils.isFcmWakeFilterType(type);
     }
 }

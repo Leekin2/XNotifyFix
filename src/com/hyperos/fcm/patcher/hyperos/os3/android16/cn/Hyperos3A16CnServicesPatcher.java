@@ -3,6 +3,9 @@ package com.hyperos.fcm.patcher.hyperos.os3.android16.cn;
 import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.builder.BuilderInstruction;
+import com.android.tools.smali.dexlib2.builder.BuilderOffsetInstruction;
+import com.android.tools.smali.dexlib2.builder.BuilderSwitchPayload;
+import com.android.tools.smali.dexlib2.builder.BuilderTryBlock;
 import com.android.tools.smali.dexlib2.builder.Label;
 import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11n;
@@ -10,26 +13,25 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction11x
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction20t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21s;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21t;
-import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction3rc;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderSwitchElement;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
-import com.android.tools.smali.dexlib2.iface.DexFile;
-import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
-import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
-import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
-import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.hyperos.fcm.patcher.common.AlignedJarRepacker;
 import com.hyperos.fcm.patcher.common.DexUtils;
@@ -49,7 +51,7 @@ public class Hyperos3A16CnServicesPatcher {
 
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(sourceJar, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(sourceJar, null);
 
             List<String> entryNames = container.getDexEntryNames();
             System.out.println("[HyperOS 3.0 / A16 CN services.jar] Scanning Multi-DEX container (" + entryNames.size() + " DEX entries)...");
@@ -65,19 +67,36 @@ public class Hyperos3A16CnServicesPatcher {
             System.out.println("  -> [DEX-GUARD] Designated carrier entry for FcmWakeFilter: " + carrierEntryName);
 
             Map<String, byte[]> replacementDexMap = new HashMap<>();
+            List<ClassDef> spilledClasses = new ArrayList<>();
+            Opcodes detectedOpcodes = null;
             boolean targetFound = false;
             boolean wakeHookInjected = false;
 
-            for (String entryName : entryNames) {
+            // Process carrier entry last among existing entries so spilled classes land cleanly in it.
+            List<String> orderedEntryNames = new ArrayList<>(entryNames);
+            if (orderedEntryNames.remove(carrierEntryName)) {
+                orderedEntryNames.add(carrierEntryName);
+            }
+
+            for (String entryName : orderedEntryNames) {
                 MultiDexContainer.DexEntry<? extends DexBackedDexFile> dexEntry = container.getEntry(entryName);
                 if (dexEntry == null) continue;
                 DexBackedDexFile dexFile = dexEntry.getDexFile();
+                Opcodes entryOpcodes = DexUtils.resolveOpcodes(dexFile, detectedOpcodes);
+                if (detectedOpcodes == null) {
+                    detectedOpcodes = entryOpcodes;
+                }
 
                 boolean dexModified = false;
                 List<ClassDef> classesList = new ArrayList<>();
 
                 for (ClassDef cd : dexFile.getClasses()) {
                     String type = cd.getType();
+                    if (DexUtils.isFcmWakeFilterType(type)) {
+                        // Strip any pre-existing FcmWakeFilter classes so re-patching is idempotent.
+                        dexModified = true;
+                        continue;
+                    }
 
                     if (type.equals("Lcom/android/server/am/BroadcastController;")) {
                         targetFound = true;
@@ -105,21 +124,10 @@ public class Hyperos3A16CnServicesPatcher {
 
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 int totalRegs = mut.getRegisterCount();
-                                int paramRegCount = 1; // p0 is this
-                                for (CharSequence pt : m.getParameterTypes()) {
-                                    String pType = pt.toString();
-                                    paramRegCount += (pType.equals("J") || pType.equals("D")) ? 2 : 1;
-                                }
-                                int p0 = totalRegs - paramRegCount;
-
-                                // Calculate exact parameter register for Intent
-                                int intentReg = p0 + 1; // Start with first param
-                                int curP = 0;
-                                for (CharSequence pt : m.getParameterTypes()) {
-                                    if (curP == intentParamIdx) break;
-                                    String pType = pt.toString();
-                                    intentReg += (pType.equals("J") || pType.equals("D")) ? 2 : 1;
-                                    curP++;
+                                int intentReg = DexUtils.paramRegister(m, totalRegs, intentParamIdx);
+                                if (intentReg < 0) {
+                                    methods.add(m);
+                                    continue;
                                 }
 
                                 System.out.println("  -> Injecting FcmWakeFilter hook into " + m.getName() + " (Intent reg: v" + intentReg + ")");
@@ -160,11 +168,12 @@ public class Hyperos3A16CnServicesPatcher {
                                 // Wrap only the two mute reasons this module is meant to lift (group
                                 // suppression, recently-noisy rate limit). Every other reason - Do Not
                                 // Disturb, only-alert-once updates, silent posts, listener hints - stays stock.
-                                Method patched = wrapMuteReasons(m);
+                                String[] noteHolder = new String[1];
+                                Method patched = wrapMuteReasons(m, noteHolder);
                                 if (patched != null) {
                                     methods.add(patched);
                                     result.v5_group_alert_fix = true;
-                                    result.v5_note = "NotificationAttentionHelper.shouldMuteNotificationLocked (Group Alert & Rate-Limit Filters)";
+                                    result.v5_note = "NotificationAttentionHelper.shouldMuteNotificationLocked (" + noteHolder[0] + ")";
                                     dexModified = true;
                                 } else {
                                     System.err.println("    -> [WARNING] group/rate-limit sites not found in shouldMuteNotificationLocked");
@@ -178,17 +187,25 @@ public class Hyperos3A16CnServicesPatcher {
                                 int vibMoveIdx = -1;
                                 boolean afterSoundKey = false;
                                 boolean afterVibKey = false;
+                                boolean hasClearSound = false;
+                                boolean hasClearVib = false;
 
                                 for (int i = 0; i < insns.size(); i++) {
                                     BuilderInstruction ins = insns.get(i);
                                     String str = "";
-                                    if (ins instanceof com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) {
-                                        str = ((com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) ins).getReference().toString();
+                                    if (ins instanceof ReferenceInstruction) {
+                                        str = ((ReferenceInstruction) ins).getReference().toString();
                                     }
                                     if (str.contains("mSoundNotificationKey")) {
                                         afterSoundKey = true;
                                     } else if (str.contains("mVibrateNotificationKey")) {
                                         afterVibKey = true;
+                                    }
+                                    if (str.contains("clearSoundLocked")) {
+                                        hasClearSound = true;
+                                    }
+                                    if (str.contains("clearVibrateLocked")) {
+                                        hasClearVib = true;
                                     }
 
                                     if (afterSoundKey && !afterVibKey && soundMoveIdx == -1) {
@@ -206,125 +223,57 @@ public class Hyperos3A16CnServicesPatcher {
                                     }
                                 }
 
-                                if (soundMoveIdx != -1 && vibMoveIdx != -1) {
-                                    System.out.println("    -> Injecting FcmWakeFilter.shouldCancelEffectsOnUpdate into buzzBeepBlinkLocked (soundIdx=" + soundMoveIdx + ", vibIdx=" + vibMoveIdx + ")");
-                                    ImmutableMethodReference wrapRef = new ImmutableMethodReference(
-                                        "Lcom/android/server/am/FcmWakeFilter;", "shouldCancelEffectsOnUpdate",
-                                        Collections.singletonList("Z"), "Z");
-
-                                    // Inject for vib first (higher index so sound index remains unchanged)
+                                if (hasClearSound && hasClearVib && soundMoveIdx != -1 && vibMoveIdx != -1 && soundMoveIdx < vibMoveIdx) {
                                     TwoRegisterInstruction vibMove = (TwoRegisterInstruction) insns.get(vibMoveIdx);
-                                    int srcRegVib = vibMove.getRegisterB();
-                                    mut.addInstruction(vibMoveIdx, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, srcRegVib, 0, 0, 0, 0, wrapRef));
-                                    mut.addInstruction(vibMoveIdx + 1, new BuilderInstruction11x(Opcode.MOVE_RESULT, srcRegVib));
-
-                                    // Inject for sound
                                     TwoRegisterInstruction soundMove = (TwoRegisterInstruction) insns.get(soundMoveIdx);
-                                    int srcRegSound = soundMove.getRegisterB();
-                                    mut.addInstruction(soundMoveIdx, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, srcRegSound, 0, 0, 0, 0, wrapRef));
-                                    mut.addInstruction(soundMoveIdx + 1, new BuilderInstruction11x(Opcode.MOVE_RESULT, srcRegSound));
+                                    int dstRegVib = vibMove.getRegisterA();
+                                    int dstRegSound = soundMove.getRegisterA();
 
-                                    methods.add(new ImmutableMethod(
-                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
-                                    result.v7_anti_mute_update = true;
-                                    result.v7_note = "NotificationAttentionHelper.buzzBeepBlinkLocked (Anti-Mute On Update)";
-                                    dexModified = true;
-                                    System.out.println("    -> [PASS] Hooked buzzBeepBlinkLocked sound & vibration abort race with FcmWakeFilter");
+                                    if (dstRegVib >= 0 && dstRegVib < 256 && dstRegSound >= 0 && dstRegSound < 256
+                                            && isUsedAsBooleanBranch(insns, soundMoveIdx, dstRegSound)
+                                            && isUsedAsBooleanBranch(insns, vibMoveIdx, dstRegVib)) {
+                                        System.out.println("    -> Injecting FcmWakeFilter.shouldCancelEffectsOnUpdate into buzzBeepBlinkLocked (soundIdx="
+                                            + soundMoveIdx + " dst=v" + dstRegSound + ", vibIdx=" + vibMoveIdx + " dst=v" + dstRegVib + ")");
+                                        ImmutableMethodReference wrapRef = new ImmutableMethodReference(
+                                            "Lcom/android/server/am/FcmWakeFilter;", "shouldCancelEffectsOnUpdate",
+                                            Collections.singletonList("Z"), "Z");
+
+                                        // Hook AFTER each move on dstReg (registerA) using INVOKE_STATIC_RANGE (3rc)
+                                        // so: (1) registers >= 16 never crash, (2) srcReg is never clobbered,
+                                        // and (3) any branch label targeting the move still executes our hook.
+                                        // Insert higher index (vib) first so soundMoveIdx stays valid.
+                                        mut.addInstruction(vibMoveIdx + 1, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, dstRegVib, 1, wrapRef));
+                                        mut.addInstruction(vibMoveIdx + 2, new BuilderInstruction11x(Opcode.MOVE_RESULT, dstRegVib));
+
+                                        mut.addInstruction(soundMoveIdx + 1, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, dstRegSound, 1, wrapRef));
+                                        mut.addInstruction(soundMoveIdx + 2, new BuilderInstruction11x(Opcode.MOVE_RESULT, dstRegSound));
+
+                                        methods.add(new ImmutableMethod(
+                                            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+                                            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
+                                        result.v7_anti_mute_update = true;
+                                        result.v7_note = "NotificationAttentionHelper.buzzBeepBlinkLocked (Anti-Mute On Update)";
+                                        dexModified = true;
+                                        System.out.println("    -> [PASS] Hooked buzzBeepBlinkLocked sound & vibration abort race with FcmWakeFilter");
+                                    } else {
+                                        System.err.println("    -> [SKIP] buzzBeepBlinkLocked destination register out of range or not a boolean branch (sound=v"
+                                            + dstRegSound + ", vib=v" + dstRegVib + ")");
+                                        methods.add(m);
+                                    }
                                 } else {
-                                    System.err.println("    -> [WARNING] sound/vib move instructions not found in buzzBeepBlinkLocked");
+                                    System.err.println("    -> [WARNING] sound/vib move instructions or clearSound/clearVibrate context not found in buzzBeepBlinkLocked");
                                     methods.add(m);
                                 }
                             } else if (m.getName().equals("playSound") && m.getImplementation() != null) {
-                                MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
-                                List<BuilderInstruction> insns = mut.getInstructions();
-
-                                int checkPlayIdx = -1;
-                                int deniedIdx = -1;
-                                for (int i = 0; i < insns.size(); i++) {
-                                    BuilderInstruction ins = insns.get(i);
-                                    if (ins instanceof ReferenceInstruction) {
-                                        String ref = ((ReferenceInstruction) ins).getReference().toString();
-                                        if (ref.contains("NotifAttentionHelper") && checkPlayIdx == -1) {
-                                            checkPlayIdx = i + 1; // if-nez v3
-                                        } else if (ref.contains("isDeniedPlaySound")) {
-                                            deniedIdx = i + 2; // if-eqz v0
-                                        }
-                                    }
-                                }
-
-                                int playLocals = mut.getRegisterCount() - DexUtils.paramRegCount(m);
-                                if (checkPlayIdx != -1 && deniedIdx != -1 && playLocals >= 1 &&
-                                    DexUtils.paramTypeIs(m, 0, "Lcom/android/server/notification/NotificationRecord;") &&
-                                    DexUtils.paramRegister(m, mut.getRegisterCount(), 0) >= 0 &&
-                                    DexUtils.paramRegister(m, mut.getRegisterCount(), 0) < 16 &&
-                                    insns.get(checkPlayIdx) instanceof BuilderInstruction21t &&
-                                    insns.get(deniedIdx) instanceof BuilderInstruction21t) {
-
-                                    int recordReg = DexUtils.paramTypeIs(m, 0, "Lcom/android/server/notification/NotificationRecord;")
-                                        ? DexUtils.paramRegister(m, mut.getRegisterCount(), 0) : -1;
-                                    Label playLabel = ((BuilderInstruction21t) insns.get(deniedIdx)).getTarget();
-                                    Label focusPassLabel = ((BuilderInstruction21t) insns.get(checkPlayIdx)).getTarget();
-
-                                    int shouldPlayReg = ((BuilderInstruction21t) insns.get(checkPlayIdx)).getRegisterA();
-                                    int deniedReg = ((BuilderInstruction21t) insns.get(deniedIdx)).getRegisterA();
-
-                                    ImmutableMethodReference getSbnRef = new ImmutableMethodReference(
-                                        "Lcom/android/server/notification/NotificationRecord;", "getSbn",
-                                        Collections.emptyList(), "Landroid/service/notification/StatusBarNotification;");
-                                    ImmutableMethodReference getPkgRef = new ImmutableMethodReference(
-                                        "Landroid/service/notification/StatusBarNotification;", "getPackageName",
-                                        Collections.emptyList(), "Ljava/lang/String;");
-                                    ImmutableMethodReference bypassRef = new ImmutableMethodReference(
-                                        "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit",
-                                        Collections.singletonList("Ljava/lang/String;"), "Z");
-
-                                    // 1. Hook deniedIdx return gate first (higher index, so checkPlayIdx remains constant)
-                                    Label condDeniedReturn = mut.newLabelForIndex(deniedIdx + 1);
-                                    int cur = deniedIdx + 1;
-                                    mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, recordReg, 0, 0, 0, 0, getSbnRef));
-                                    mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
-                                    mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, getPkgRef));
-                                    mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
-                                    mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, bypassRef));
-                                    mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
-                                    mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, condDeniedReturn));
-                                    mut.addInstruction(cur++, shouldPlayReg < 16
-                                        ? new BuilderInstruction11n(Opcode.CONST_4, shouldPlayReg, 1)
-                                        : new BuilderInstruction21s(Opcode.CONST_16, shouldPlayReg, 1));
-                                    mut.addInstruction(cur++, deniedReg < 16
-                                        ? new BuilderInstruction11n(Opcode.CONST_4, deniedReg, 0)
-                                        : new BuilderInstruction21s(Opcode.CONST_16, deniedReg, 0));
-                                    mut.addInstruction(cur++, new BuilderInstruction20t(Opcode.GOTO_16, playLabel));
-
-                                    // 2. Hook checkPlayIdx gate second (lower index)
-                                    // If focus check failed (v3 == 0), check FCM whitelist before logging/aborting
-                                    Label condFocusFailed = mut.newLabelForIndex(checkPlayIdx + 1);
-                                    int curFocus = checkPlayIdx + 1;
-                                    mut.addInstruction(curFocus++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, recordReg, 0, 0, 0, 0, getSbnRef));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, getPkgRef));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, bypassRef));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, condFocusFailed));
-                                    mut.addInstruction(curFocus++, shouldPlayReg < 16
-                                        ? new BuilderInstruction11n(Opcode.CONST_4, shouldPlayReg, 1)
-                                        : new BuilderInstruction21s(Opcode.CONST_16, shouldPlayReg, 1));
-                                    mut.addInstruction(curFocus++, deniedReg < 16
-                                        ? new BuilderInstruction11n(Opcode.CONST_4, deniedReg, 0)
-                                        : new BuilderInstruction21s(Opcode.CONST_16, deniedReg, 0));
-                                    mut.addInstruction(curFocus++, new BuilderInstruction20t(Opcode.GOTO_16, focusPassLabel));
-
-                                    methods.add(new ImmutableMethod(
-                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
+                                Method patchedPlay = hookPlaySound(m);
+                                if (patchedPlay != null) {
+                                    methods.add(patchedPlay);
                                     result.v14_playsound_unthrottle = true;
                                     result.v14_note = "NotificationAttentionHelper.playSound (Focus & isDenied Gate Bypass)";
                                     dexModified = true;
                                     System.out.println("    -> [PASS] Hooked NotificationAttentionHelper.playSound with unthrottled focus and denied bypass");
                                 } else {
-                                    System.err.println("    -> [WARNING] target instructions not found in playSound");
+                                    System.err.println("    -> [WARNING] safe playSound hook sites/dead scratch register not found");
                                     methods.add(m);
                                 }
                             } else {
@@ -340,45 +289,51 @@ public class Hyperos3A16CnServicesPatcher {
                     }
                 }
 
-                // Inject FcmWakeFilter into designated carrier entry to prevent 64K method table overflow
-                if (entryName.equals(carrierEntryName) && !fcmFilterClassDefs.isEmpty()) {
-                    classesList.addAll(fcmFilterClassDefs);
-                    dexModified = true;
-                    System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into carrier entry " + entryName);
+                // Inject FcmWakeFilter and any spilled classes into designated carrier entry
+                if (entryName.equals(carrierEntryName)) {
+                    if (!fcmFilterClassDefs.isEmpty()) {
+                        classesList.addAll(fcmFilterClassDefs);
+                        dexModified = true;
+                        System.out.println("  -> [PASS] Injected " + fcmFilterClassDefs.size() + " FcmWakeFilter ClassDef(s) into carrier entry " + entryName);
+                    }
+                    if (!spilledClasses.isEmpty()) {
+                        classesList.addAll(spilledClasses);
+                        dexModified = true;
+                        System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into carrier entry " + entryName);
+                        spilledClasses.clear();
+                    }
                 }
 
                 if (dexModified) {
-                    final Set<ClassDef> classesSet = new LinkedHashSet<>(classesList);
-                    DexFile outDexFile = new DexFile() {
-                        @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                        @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                    };
-
-                    File tempDex = new File(workDir, "patched_hyperos3_a16_cn_" + entryName);
-                    DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                    byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                    tempDex.delete();
-
+                    byte[] patchedBytes = DexUtils.writeDexWithSpill(
+                        workDir, "patched_hyperos3_a16_cn_", entryName, carrierEntryName,
+                        classesList, spilledClasses, entryOpcodes, Hyperos3A16CnServicesPatcher::isProtectedClass);
                     replacementDexMap.put(entryName, patchedBytes);
                     System.out.println("  -> [PASS] Patched and buffered " + entryName + " (" + patchedBytes.length + " bytes)");
                 }
             }
 
             // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it
-            if (!fcmFilterClassDefs.isEmpty() && !replacementDexMap.containsKey(carrierEntryName)) {
-                final Set<ClassDef> classesSet = new LinkedHashSet<>(fcmFilterClassDefs);
-                DexFile outDexFile = new DexFile() {
-                    @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                    @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                };
-
-                File tempDex = new File(workDir, "patched_hyperos3_a16_cn_" + carrierEntryName);
-                DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                tempDex.delete();
-
+            if (!replacementDexMap.containsKey(carrierEntryName) && (!fcmFilterClassDefs.isEmpty() || !spilledClasses.isEmpty())) {
+                List<ClassDef> carrierClasses = new ArrayList<>();
+                carrierClasses.addAll(fcmFilterClassDefs);
+                carrierClasses.addAll(spilledClasses);
+                int spillCount = spilledClasses.size();
+                spilledClasses.clear();
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_hyperos3_a16_cn_" + carrierEntryName, carrierClasses, detectedOpcodes);
                 replacementDexMap.put(carrierEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef into newly allocated carrier entry " + carrierEntryName);
+                System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef (" + spillCount + " spilled classes) into newly allocated carrier entry " + carrierEntryName);
+            }
+
+            // If carrier entry itself spilled classes, allocate classes(N+1).dex
+            if (!spilledClasses.isEmpty()) {
+                String overflowEntryName = DexUtils.nextOverflowDexName(entryNames, replacementDexMap.keySet());
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_hyperos3_a16_cn_" + overflowEntryName, spilledClasses, detectedOpcodes);
+                replacementDexMap.put(overflowEntryName, patchedBytes);
+                System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into overflow entry " + overflowEntryName);
+                spilledClasses.clear();
             }
 
             if (!targetFound || replacementDexMap.isEmpty()) {
@@ -393,10 +348,16 @@ public class Hyperos3A16CnServicesPatcher {
             System.out.println("[HyperOS 3.0 / A16 CN services.jar] Repacking with 4-byte DEX alignment...");
             AlignedJarRepacker.repackJar(sourceJar, replacementDexMap, destJar);
 
+            List<String> applied = new ArrayList<>();
+            applied.add("1");
+            if (result.v5_group_alert_fix) applied.add("5");
+            if (result.v7_anti_mute_update) applied.add("7");
+            if (result.v14_playsound_unthrottle) applied.add("14");
+
             result.success = true;
             result.v1_wake_flag = true;
             result.v1_note = "BroadcastController.broadcastIntentLockedTraced";
-            result.details = "Vector 1 (Dynamic FCM Wake Filter Hook) successfully applied to HyperOS 3.0 A16 CN services.jar";
+            result.details = "Vectors " + String.join(", ", applied) + " successfully applied to HyperOS CN services.jar";
             return result;
 
         } catch (Exception e) {
@@ -406,6 +367,288 @@ public class Hyperos3A16CnServicesPatcher {
             return result;
         }
     }
+
+    private static boolean isProtectedClass(String type) {
+        return "Lcom/android/server/am/BroadcastController;".equals(type)
+            || "Lcom/android/server/notification/NotificationAttentionHelper;".equals(type)
+            || DexUtils.isFcmWakeFilterType(type);
+    }
+
+    /**
+     * Safely hooks the two alert-sound rejection gates inside NotificationAttentionHelper.playSound:
+     *   1) Focus / NotifAttentionHelper check (IF_NEZ -> focusPassLabel)
+     *   2) isDeniedPlaySound check (IF_EQZ -> playLabel)
+     * Enforces bounds, exact branch opcode polarity, descending insertion order, getSbn() null-check,
+     * and conservative CFG liveness proof that the scratch register is dead before clobbering it.
+     */
+    private static Method hookPlaySound(Method m) {
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        List<BuilderInstruction> insns = mut.getInstructions();
+
+        int checkPlayIdx = -1;
+        int deniedIdx = -1;
+        for (int i = 0; i < insns.size(); i++) {
+            BuilderInstruction ins = insns.get(i);
+            if (ins instanceof ReferenceInstruction) {
+                String ref = ((ReferenceInstruction) ins).getReference().toString();
+                if (ref.contains("NotifAttentionHelper") && checkPlayIdx == -1) {
+                    checkPlayIdx = i + 1; // if-nez vShouldPlay, :focusPassLabel
+                } else if (ref.contains("isDeniedPlaySound") && deniedIdx == -1) {
+                    deniedIdx = i + 2; // if-eqz vDenied, :playLabel
+                }
+            }
+        }
+
+        int totalRegs = mut.getRegisterCount();
+        int playLocals = totalRegs - DexUtils.paramRegCount(m);
+        int recordReg = DexUtils.paramTypeIs(m, 0, "Lcom/android/server/notification/NotificationRecord;")
+            ? DexUtils.paramRegister(m, totalRegs, 0) : -1;
+
+        if (checkPlayIdx < 0 || deniedIdx < 0 || checkPlayIdx == deniedIdx
+                || checkPlayIdx + 1 >= insns.size() || deniedIdx + 1 >= insns.size()
+                || playLocals < 1 || recordReg < 0 || recordReg >= 16) {
+            return null;
+        }
+
+        BuilderInstruction checkIns = insns.get(checkPlayIdx);
+        BuilderInstruction deniedIns = insns.get(deniedIdx);
+        if (!(checkIns instanceof BuilderInstruction21t) || checkIns.getOpcode() != Opcode.IF_NEZ
+                || !(deniedIns instanceof BuilderInstruction21t) || deniedIns.getOpcode() != Opcode.IF_EQZ) {
+            return null;
+        }
+
+        BuilderInstruction21t checkBranch = (BuilderInstruction21t) checkIns;
+        BuilderInstruction21t deniedBranch = (BuilderInstruction21t) deniedIns;
+        int shouldPlayReg = checkBranch.getRegisterA();
+        int deniedReg = deniedBranch.getRegisterA();
+        Label focusPassLabel = checkBranch.getTarget();
+        Label playLabel = deniedBranch.getTarget();
+        int focusPassIdx = focusPassLabel.getLocation().getIndex();
+        int playIdx = playLabel.getLocation().getIndex();
+
+        int focusScratch = findDeadScratchReg(mut, playLocals, recordReg, checkPlayIdx + 1, focusPassIdx, shouldPlayReg);
+        int deniedScratch = findDeadScratchReg(mut, playLocals, recordReg, deniedIdx + 1, playIdx, deniedReg);
+        if (focusScratch < 0 || deniedScratch < 0) {
+            System.err.println("    -> [SKIP] playSound has no provably dead local scratch register (<16) at gate(s) (focus="
+                + focusScratch + ", denied=" + deniedScratch + ")");
+            return null;
+        }
+
+        ImmutableMethodReference getSbnRef = new ImmutableMethodReference(
+            "Lcom/android/server/notification/NotificationRecord;", "getSbn",
+            Collections.emptyList(), "Landroid/service/notification/StatusBarNotification;");
+        ImmutableMethodReference getPkgRef = new ImmutableMethodReference(
+            "Landroid/service/notification/StatusBarNotification;", "getPackageName",
+            Collections.emptyList(), "Ljava/lang/String;");
+        ImmutableMethodReference bypassRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+
+        // Sort sites in descending index order so the higher insertion never shifts the lower index.
+        int[][] sites = deniedIdx > checkPlayIdx
+            ? new int[][] { {deniedIdx, deniedScratch, deniedReg, 0}, {checkPlayIdx, focusScratch, shouldPlayReg, 1} }
+            : new int[][] { {checkPlayIdx, focusScratch, shouldPlayReg, 1}, {deniedIdx, deniedScratch, deniedReg, 0} };
+        Label[] targets = deniedIdx > checkPlayIdx
+            ? new Label[] { playLabel, focusPassLabel }
+            : new Label[] { focusPassLabel, playLabel };
+
+        for (int s = 0; s < sites.length; s++) {
+            int gateIdx = sites[s][0];
+            int scratch = sites[s][1];
+            int gateReg = sites[s][2];
+            int passVal = sites[s][3];
+            Label passTarget = targets[s];
+
+            Label condFail = mut.newLabelForIndex(gateIdx + 1);
+            int cur = gateIdx + 1;
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, recordReg, condFail));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, recordReg, 0, 0, 0, 0, getSbnRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, scratch));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, scratch, condFail));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, scratch, 0, 0, 0, 0, getPkgRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, scratch));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, scratch, 0, 0, 0, 0, bypassRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, scratch));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, scratch, condFail));
+            mut.addInstruction(cur++, gateReg < 16
+                ? new BuilderInstruction11n(Opcode.CONST_4, gateReg, passVal)
+                : new BuilderInstruction21s(Opcode.CONST_16, gateReg, passVal));
+            mut.addInstruction(cur++, new BuilderInstruction20t(Opcode.GOTO_16, passTarget));
+        }
+
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    private static int findDeadScratchReg(MutableMethodImplementation mut, int playLocals, int recordReg,
+            int fallIdx, int passIdx, int gateReg) {
+        int limit = Math.min(16, playLocals);
+        // Prefer gateReg itself if it is a local < 16 (it is overwritten with passVal on the pass path).
+        if (gateReg >= 0 && gateReg < limit && gateReg != recordReg && isRegisterDeadAt(mut, fallIdx, gateReg)) {
+            return gateReg;
+        }
+        for (int r = 0; r < limit; r++) {
+            if (r == recordReg) continue;
+            if (!isRegisterDeadAt(mut, fallIdx, r)) continue;
+            if (r == gateReg || isRegisterDeadAt(mut, passIdx, r)) {
+                return r;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Conservative forward CFG liveness check: returns true only when every reachable path
+     * (including enclosing try/catch handlers) from startIdx overwrites or exits without reading reg.
+     */
+    private static boolean isRegisterDeadAt(MutableMethodImplementation mut, int startIdx, int reg) {
+        List<BuilderInstruction> insns = mut.getInstructions();
+        List<BuilderTryBlock> tryBlocks = mut.getTryBlocks();
+        int n = insns.size();
+        if (startIdx < 0 || startIdx >= n) return false;
+
+        BitSet visited = new BitSet(n);
+        Deque<Integer> work = new ArrayDeque<>();
+        work.add(startIdx);
+        // Our injected INVOKE_* instructions sit right before startIdx and can throw;
+        // unconditionally seed any catch handler covering startIdx even if startIdx itself cannot throw.
+        if (tryBlocks != null) {
+            for (BuilderTryBlock tb : tryBlocks) {
+                int sIdx = tb.start.getLocation().getIndex();
+                int eIdx = tb.end.getLocation().getIndex();
+                if (startIdx >= sIdx && startIdx < eIdx) {
+                    work.add(tb.exceptionHandler.getHandler().getLocation().getIndex());
+                }
+            }
+        }
+
+        while (!work.isEmpty()) {
+            int pc = work.poll();
+            if (pc < 0 || pc >= n || visited.get(pc)) continue;
+            visited.set(pc);
+
+            BuilderInstruction ins = insns.get(pc);
+            Opcode op = ins.getOpcode();
+
+            // Check read operands first
+            if (ins instanceof FiveRegisterInstruction) {
+                FiveRegisterInstruction fri = (FiveRegisterInstruction) ins;
+                int rc = fri.getRegisterCount();
+                if ((rc > 0 && fri.getRegisterC() == reg)
+                        || (rc > 1 && fri.getRegisterD() == reg)
+                        || (rc > 2 && fri.getRegisterE() == reg)
+                        || (rc > 3 && fri.getRegisterF() == reg)
+                        || (rc > 4 && fri.getRegisterG() == reg)) {
+                    return false;
+                }
+            }
+            if (ins instanceof RegisterRangeInstruction) {
+                RegisterRangeInstruction rri = (RegisterRangeInstruction) ins;
+                int start = rri.getStartRegister();
+                if (rri.getRegisterCount() > 0 && reg >= start && reg < start + rri.getRegisterCount()) {
+                    return false;
+                }
+            }
+            if (ins instanceof ThreeRegisterInstruction) {
+                int rC = ((ThreeRegisterInstruction) ins).getRegisterC();
+                if (rC == reg || (isWideOpReg(op, 2) && rC + 1 == reg)) return false;
+            }
+            if (ins instanceof TwoRegisterInstruction) {
+                int rB = ((TwoRegisterInstruction) ins).getRegisterB();
+                if (rB == reg || (isWideOpReg(op, 1) && rB + 1 == reg)) return false;
+            }
+            if (ins instanceof OneRegisterInstruction) {
+                int rA = ((OneRegisterInstruction) ins).getRegisterA();
+                boolean readsA = !op.setsRegister() || op.name().endsWith("_2ADDR");
+                if (readsA && (rA == reg || (op.setsWideRegister() && rA + 1 == reg) || (isWideOpReg(op, 0) && rA + 1 == reg))) {
+                    return false;
+                }
+            }
+
+            // Enqueue catch handlers before checking kill, because a throwing instruction leaves rA unwritten.
+            if (op.canThrow() && tryBlocks != null) {
+                for (BuilderTryBlock tb : tryBlocks) {
+                    int sIdx = tb.start.getLocation().getIndex();
+                    int eIdx = tb.end.getLocation().getIndex();
+                    if (pc >= sIdx && pc < eIdx) {
+                        work.add(tb.exceptionHandler.getHandler().getLocation().getIndex());
+                    }
+                }
+            }
+
+            // Pure write to reg kills it along normal fall-through/successor paths.
+            if (ins instanceof OneRegisterInstruction && op.setsRegister() && !op.name().endsWith("_2ADDR")) {
+                int rA = ((OneRegisterInstruction) ins).getRegisterA();
+                if (rA == reg || (op.setsWideRegister() && rA + 1 == reg)) {
+                    continue;
+                }
+            }
+
+            if (ins instanceof BuilderOffsetInstruction) {
+                int targetIdx = ((BuilderOffsetInstruction) ins).getTarget().getLocation().getIndex();
+                if (op == Opcode.PACKED_SWITCH || op == Opcode.SPARSE_SWITCH) {
+                    if (targetIdx < 0 || targetIdx >= n || !(insns.get(targetIdx) instanceof BuilderSwitchPayload)) {
+                        return false;
+                    }
+                    BuilderSwitchPayload payload = (BuilderSwitchPayload) insns.get(targetIdx);
+                    for (BuilderSwitchElement el : payload.getSwitchElements()) {
+                        work.add(el.getTarget().getLocation().getIndex());
+                    }
+                    if (op.canContinue()) work.add(pc + 1);
+                } else {
+                    work.add(targetIdx);
+                    if (op.canContinue()) work.add(pc + 1);
+                }
+            } else if (op.canContinue()) {
+                work.add(pc + 1);
+            }
+        }
+        return true;
+    }
+
+    private static boolean isUsedAsBooleanBranch(List<BuilderInstruction> insns, int moveIdx, int dstReg) {
+        int end = Math.min(insns.size(), moveIdx + 25);
+        for (int i = moveIdx + 1; i < end; i++) {
+            BuilderInstruction ins = insns.get(i);
+            Opcode op = ins.getOpcode();
+            if (ins instanceof BuilderInstruction21t
+                    && (op == Opcode.IF_EQZ || op == Opcode.IF_NEZ)
+                    && ((BuilderInstruction21t) ins).getRegisterA() == dstReg) {
+                return true;
+            }
+            if (ins instanceof OneRegisterInstruction && op.setsRegister()
+                    && !op.name().endsWith("_2ADDR")
+                    && ((OneRegisterInstruction) ins).getRegisterA() == dstReg) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isWideOpReg(Opcode op, int operandPos) {
+        String name = op.name();
+        if (operandPos == 0) {
+            return name.contains("_WIDE") || name.endsWith("_LONG") || name.endsWith("_DOUBLE")
+                || name.endsWith("_LONG_2ADDR") || name.endsWith("_DOUBLE_2ADDR");
+        }
+        if (operandPos == 1) {
+            if (name.startsWith("SHL_LONG_2ADDR") || name.startsWith("SHR_LONG_2ADDR") || name.startsWith("USHR_LONG_2ADDR")) {
+                return false;
+            }
+            return name.startsWith("MOVE_WIDE") || name.startsWith("LONG_TO_") || name.startsWith("DOUBLE_TO_")
+                || name.equals("CMP_LONG") || name.equals("CMPL_DOUBLE") || name.equals("CMPG_DOUBLE")
+                || name.endsWith("_LONG") || name.endsWith("_DOUBLE")
+                || name.endsWith("_LONG_2ADDR") || name.endsWith("_DOUBLE_2ADDR");
+        }
+        // operandPos == 2 (rC)
+        if (name.startsWith("SHL_LONG") || name.startsWith("SHR_LONG") || name.startsWith("USHR_LONG")) {
+            return false;
+        }
+        return name.equals("CMP_LONG") || name.equals("CMPL_DOUBLE") || name.equals("CMPG_DOUBLE")
+            || name.endsWith("_LONG") || name.endsWith("_DOUBLE");
+    }
+
     /**
      * In shouldMuteNotificationLocked, routes two stock decisions through FcmWakeFilter:
      *   suppressAlertingDueToGrouping() -> FcmWakeFilter.shouldSuppressGrouping(Z)Z   (GROUP_ALERT_BYPASS)
@@ -414,7 +657,7 @@ public class Hyperos3A16CnServicesPatcher {
      * move-result, so no other mute reason (DND, only-alert-once, silent) is touched.
      * Returns null when neither site can be wrapped safely.
      */
-    private static Method wrapMuteReasons(Method m) {
+    private static Method wrapMuteReasons(Method m, String[] noteOut) {
         MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
         List<BuilderInstruction> insns = mut.getInstructions();
         int groupIdx = -1, groupReg = -1, rateIdx = -1, rateReg = -1, ratePkgReg = -1;
@@ -436,10 +679,15 @@ public class Hyperos3A16CnServicesPatcher {
                     && mr.getParameterTypes().size() == 1
                     && mr.getParameterTypes().get(0).toString().equals("Ljava/lang/String;")) {
                 int pkgReg = ((BuilderInstruction35c) ins).getRegisterD(); // {stats, pkg}
-                if (((BuilderInstruction35c) ins).getRegisterCount() == 2 && pkgReg < 16) {
+                // Guard resReg != pkgReg: if move-result overwrote the dead String pkg register with a boolean,
+                // passing {resReg, pkgReg} to filterAlertRateLimited(Z, String) would trigger ART VerifyError.
+                if (((BuilderInstruction35c) ins).getRegisterCount() == 2 && pkgReg < 16 && resReg != pkgReg) {
                     rateIdx = i + 1;
                     rateReg = resReg;
                     ratePkgReg = pkgReg;
+                } else if (resReg == pkgReg) {
+                    System.err.println("    -> [SKIP] isAlertRateLimited reuses pkg register v" + pkgReg
+                        + " for move-result; skipping wrapper to avoid ART VerifyError");
                 }
             }
         }
@@ -454,6 +702,8 @@ public class Hyperos3A16CnServicesPatcher {
         int[][] sites = groupIdx > rateIdx
             ? new int[][] { {groupIdx, groupReg, -1}, {rateIdx, rateReg, ratePkgReg} }
             : new int[][] { {rateIdx, rateReg, ratePkgReg}, {groupIdx, groupReg, -1} };
+        boolean wrappedGroup = false;
+        boolean wrappedRate = false;
         for (int[] site : sites) {
             if (site[0] == -1) continue;
             boolean isRate = site[2] >= 0;
@@ -462,8 +712,19 @@ public class Hyperos3A16CnServicesPatcher {
                 : new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, site[1], 0, 0, 0, 0, groupRef);
             mut.addInstruction(site[0] + 1, call);
             mut.addInstruction(site[0] + 2, new BuilderInstruction11x(Opcode.MOVE_RESULT, site[1]));
+            if (isRate) wrappedRate = true;
+            else wrappedGroup = true;
             System.out.println("    -> [PASS] Wrapped " + (isRate ? "isAlertRateLimited" : "suppressAlertingDueToGrouping")
                 + " result (v" + site[1] + ") with FcmWakeFilter");
+        }
+        if (noteOut != null && noteOut.length > 0) {
+            if (wrappedGroup && wrappedRate) {
+                noteOut[0] = "Group Alert & Rate-Limit Filters";
+            } else if (wrappedGroup) {
+                noteOut[0] = "Group Alert Filter";
+            } else {
+                noteOut[0] = "Rate-Limit Filter";
+            }
         }
         return new ImmutableMethod(
             m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),

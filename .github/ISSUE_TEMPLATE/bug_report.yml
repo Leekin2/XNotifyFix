@@ -1,5 +1,5 @@
 name: Bug Report / Incompatible ROM
-description: Report an issue where the patcher failed on your HyperOS or MIUI ROM
+description: Report an issue where XNotifyFix failed to patch, mount, or deliver notifications on your HyperOS / MIUI ROM
 title: "[ROM Issue]: "
 labels: ["bug", "needs-triage"]
 body:
@@ -7,15 +7,22 @@ body:
     attributes:
       value: |
         ### Diagnostic Log Collector
-        To help us test and fix your ROM automatically, run the following command in Termux (with root) or via `adb shell`:
+        To help us diagnose and fix your ROM quickly, run the following command in Termux (with root) or via `adb shell`:
         ```bash
-        su -c "getprop ro.build.version.incremental; getprop ro.product.model; getprop ro.build.version.sdk"
+        su -c 'echo "Model: $(getprop ro.product.model)"; echo "OS: $(getprop ro.mi.os.version.name) / $(getprop ro.build.version.incremental) (SDK $(getprop ro.build.version.sdk))"; grep -E "^(version|versionCode)=" /data/adb/modules/fcm_notification_fix/module.prop 2>/dev/null; echo "Metamodule: $(readlink -f /data/adb/metamodule 2>/dev/null || echo none)"; echo "--- repatch.log ---"; tail -n 30 /data/adb/modules/fcm_notification_fix/repatch.log 2>/dev/null'
         ```
   - type: input
     id: device_model
     attributes:
-      label: Device Model & HyperOS Version
-      placeholder: "e.g. Redmi K80, HyperOS 3.0.307.0.WOKCNXM.C09 (Android 16)"
+      label: Device Model & HyperOS / MIUI Version
+      placeholder: "e.g. Redmi K80, HyperOS 3.0.307.0.WOKCNXM.C11 (Android 16) / Xiaomi Pad 8 Pro, HyperOS 4.0.0.37 (Android 17)"
+    validations:
+      required: true
+  - type: input
+    id: module_version
+    attributes:
+      label: XNotifyFix Version
+      placeholder: "e.g. v1.6.3 (versionCode 19)"
     validations:
       required: true
   - type: input
@@ -25,6 +32,23 @@ body:
       placeholder: "e.g. China (CN), Global (MI), EEA (EU), India (IN)"
     validations:
       required: true
+  - type: dropdown
+    id: rom_origin
+    attributes:
+      label: ROM Type
+      options:
+        - Official Stock ROM
+        - Ported / Custom HyperOS ROM
+        - Unsure
+    validations:
+      required: true
+  - type: input
+    id: root_metamodule
+    attributes:
+      label: Root Manager & Active Metamodule
+      placeholder: "e.g. KernelSU Next + Hybrid Mount / APatch + NoMount / KernelSU + mountify / Magisk (none)"
+    validations:
+      required: true
   - type: textarea
     id: patcher_log
     attributes:
@@ -32,9 +56,15 @@ body:
       placeholder: "Paste the full output from your root manager during module flash..."
     validations:
       required: true
+  - type: textarea
+    id: repatch_log
+    attributes:
+      label: Diagnostic Output & repatch.log (Optional)
+      description: "Paste the output of the Diagnostic Log Collector command above (especially important for boot-loop guard, conflict warnings, or 'Live framework: stock' issues)."
+      placeholder: "Paste /data/adb/modules/fcm_notification_fix/repatch.log output..."
   - type: input
     id: jar_dump_url
     attributes:
       label: Framework Dump Download URL (Optional)
-      description: "If possible, upload /system/framework/services.jar and /system_ext/framework/miui-services.jar to Google Drive/Dropbox/Catbox and paste the link here for 1-click CI testing."
+      description: "If possible, upload /system/framework/services.jar and miui-services.jar (from /system_ext/framework/, /system/system_ext/framework/, or /product/framework/) to Google Drive/Dropbox/Catbox and paste the link here for 1-click CI testing."
       placeholder: "https://..."

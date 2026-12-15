@@ -3,7 +3,8 @@
 # HyperOS FCM Bytecode Patcher CLI Wrapper
 # Automatically selects ART runtime (dalvikvm or app_process) with safe classpath.
 # ==============================================================================
-DIR=$(dirname "$0")
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+DIR=$(dirname "$SELF")
 case "$DIR" in
     /*) ;;
     *) DIR="$PWD/$DIR" ;;
@@ -22,7 +23,9 @@ fi
 export ANDROID_DATA
 
 # 1. Prefer dalvikvm
-if [ -x /apex/com.android.art/bin/dalvikvm ]; then
+if [ -x /apex/com.android.art/bin/dalvikvm64 ]; then
+    exec /apex/com.android.art/bin/dalvikvm64 -Xmx512m -cp "$JAR" com.hyperos.fcm.patcher.Main "$@"
+elif [ -x /apex/com.android.art/bin/dalvikvm ]; then
     exec /apex/com.android.art/bin/dalvikvm -Xmx512m -cp "$JAR" com.hyperos.fcm.patcher.Main "$@"
 elif [ -x /system/bin/dalvikvm ]; then
     exec /system/bin/dalvikvm -Xmx512m -cp "$JAR" com.hyperos.fcm.patcher.Main "$@"

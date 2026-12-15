@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.6.4 (versionCode: 20)
+### Added
+- **HyperOS / Miuix WebUI Redesign**: Clean, emoji-free HyperOS-inspired interface with monochrome icons, an instant **Light / OLED Dark** theme toggle, and a collapsible **Installed Apps** panel.
+- **Diagnostics & Logs Modal + Push Wake Tester**: On-demand health check (live framework status, ART AOT vs JIT odex check, metamodule & conflicts, GMS MCS socket, PowerKeeper firewall, Doze/Greezer, Dual Apps), `patch_report.json` hook vector checklist, zero-overhead live hook counters (`/data/system/fcm_stats.json` via `XNF_DUMP_STATS`), interactive per-app **Push Wake Tester**, scrollable `repatch.log` viewer, and 1-tap diagnostic report copy.
+- **15s Post-Wake Freeze Grace (`WAKE_GRACE`)**: Zero-timer, zero-wakelock 15-second shield right after an allowed C2DM push (Vector 9 `AurogonFilterManager.filter` → `FcmWakeFilter.shouldShieldFromFreeze`) so apps finish displaying notifications before Greezer re-freezes them, with 0 idle battery drain.
+- **Unimportant Notifications Protection (Vector 21, `UNFOLD_NOTIF` / `UNFOLD_PKG`)**: Optional `Off` / `Selected Apps` / `All Apps` policy and per-app button to keep apps out of China ROM's silent "Unimportant notifications" folder (`FcmWakeFilter.shouldPreventFold` + best-effort `setFold`).
+- **FCM Token Renewal Support (`c2dm.intent.REGISTRATION`)**: V1 and V2 now allow `com.google.android.c2dm.intent.REGISTRATION` alongside `RECEIVE` under the active wake mode so stopped apps never miss token renewals.
+- **Dual Apps (`User 999`) Support**: `list_active_users`, `notif_scan_all`, `notif_set` (`999:<pkg>`), WebUI App Notifications card (`Dual` badge), and `action.sh` now inspect and manage cloned Dual Apps alongside User 0.
+- **Full Profile Backup & Restore + UI Controls**: Single-JSON **Backup All** / **Restore All** (`export_profile` / `import_profile`), **Discard** button on the floating Save Bar, `Kept` and `FSI` app filter chips, and **Force Re-Sync** on the Channel Sync card.
+- **KernelSU v2 `meta-overlayfs` Support & `patch_report.json`**: Added `meta-overlayfs` metamodule delegation and per-vector `patch_report.json` output on install and OTA re-patch.
+
+### Changed
+- **Zero-Allocation `FcmWakeFilter` Snapshot & Backoff**: Consolidated config state into an immutable `ConfigSnapshot` with `Locale.ROOT` case normalization, `FileObserver` `ATTRIB`/`IN_IGNORED` handling, and exponential retry backoff on read errors.
+- **Unified PowerKeeper Disarm**: Consolidated `disarm_powerkeeper_gms` into `module/common.sh` (`com.google.android.gms` → `noRestrict`, `com.android.vending` → `miuiAuto`) and removed duplicate disarm calls from `boot_sync` / `run_channel_sync`.
+- **8-Language i18n Parity**: Completed all translations across EN, TR, RU, ZH, PT, JA, HI, and BN (100% key, placeholder, and HTML tag parity, emoji-free).
+
+### Fixed
+- **AOT Cache SELinux Poisoning (Critical)**: `archive_aot_cache` now copies instead of hardlinking `/data/dalvik-cache` inodes into `$MODDIR/cache` (preventing KernelSU's `adb_data_file` relabel from poisoning live dalvik-cache artifacts and forcing `system_server` into JIT), and `restore_aot_cache` always enforces `0644` / `0:0` / `dalvikcache_data_file` even on existing files. Also fixed `archive_aot_cache` `shift 2` bug and `compile_aot_cache` `IFS=:` breaking downstream/standalone `dex2oat` arguments.
+- **Bytecode Patcher & Liveness Safety**: Fixed `op.name` → `op.name()` in `Hyperos3A16CnServicesPatcher` register liveness analysis (`isRegisterDeadAt` / `isWideOpReg`), TryBlock handler seeding, Vector 5 `resReg != pkgReg` guard, Vector 7 `INVOKE_STATIC_RANGE` post-move hook, Vector 14 `getSbn()` null check, MIUI 14 `ownLocals` & register resolution, source DEX `Opcodes` preservation, 64K spill across all patchers, and `LinkageVerifier` wide-register / frame-underflow / 64K proto checks.
+- **WebUI Security, Concurrency & State**: Fixed XSS vectors via `escapeHtml()` and event delegation (removed inline `onclick`/`onchange`), scoped `setMode()` slider selector, added atomic `acquire_file_lock` around `fcm_wake.conf` writes, fixed `import_profile` GNU BRE `\|` regex and partial-profile preservation, enforced UID guard (`0`/`1000`/`2000`) on `XNF_DUMP_STATS`, fixed `gms_mcs` live-state parsing, aligned module card notification counts to User 0, and silenced mutating `content`/`settings` stdout to prevent JSON corruption.
+- **OTA Re-Patch, Boot-Loop Guard & Uninstall**: Required `is_fingerprint_match` before stock-stash fallback in `repatch.sh`, atomic `mkdir` locking, `boot_attempts` increment only after fingerprint/jar checks, bounded `restore-on-boot.sh` retries (max 3 boots) with full sound backup restoration and `/data/system/fcm_*` cleanup.
+- **CI & Release Pipeline Hardening**: Fixed shell expression injection in `test-user-jars.yml`, added `unit-tests` gate, tag/version match check, `permissions: contents: read`, `concurrency` groups, `.sha256` release asset generation before `update.json` commit, and region/branch filtering in `fetch_rom_jars.py`.
+
+### Tests
+- Added `PatcherUnitTest.java` (covering `FcmWakeFilter`, `REGISTRATION`, 15s `WAKE_GRACE`, `UNFOLD_NOTIF`, live counters/stats dump, `LinkageVerifier`, and `AlignedJarRepacker`) and `module_helpers_test.sh` (covering shell helpers, Dual Apps, metamodule detection, diagnostics, CGI endpoints, 8-language i18n parity, `bash -n`, LF endings, and `node --check`).
+- Expanded `PatcherIntegrationTest.java` with full `version.json` parsing, stock-aware `LinkageVerifier`, `patch_report.json` validation, and semantic checks for V5, V7, V8 non-regression, V9, V14, V20, V21, and `isGmsApp`.
+
 ## v1.6.3 (versionCode: 19)
 ### Added
 - **App notifications card** (WebUI): many China ROM installs leave the notification permission (`POST_NOTIFICATIONS`) off for sideloaded apps, so FCM messages arrive but nothing is shown. The card shows how many third-party apps have notifications on and off, turns them all on in one tap, or one by one from a folded list. It makes the same change as the app's own settings switch. System apps are never touched, and nothing is applied on its own at boot.

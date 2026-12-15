@@ -9,10 +9,9 @@ import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.builder.instruction.*;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
-import com.android.tools.smali.dexlib2.iface.DexFile;
+import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
@@ -22,8 +21,6 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation;
 import com.android.tools.smali.dexlib2.immutable.instruction.*;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
-import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference;
-import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.hyperos.fcm.patcher.common.AlignedJarRepacker;
 import com.hyperos.fcm.patcher.common.DexUtils;
@@ -43,7 +40,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
 
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(sourceJar, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(sourceJar, null);
 
             List<String> entryNames = container.getDexEntryNames();
             System.out.println("[HyperOS 3.0 / A16 CN miui-services.jar] Scanning Multi-DEX container (" + entryNames.size() + " DEX entries)...");
@@ -57,8 +54,8 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             System.out.println("  -> [DEX-GUARD] Designated carrier entry for FcmWakeFilter: " + carrierEntryName);
 
             Map<String, byte[]> replacementDexMap = new HashMap<>();
-
             List<ClassDef> spilledClasses = new ArrayList<>();
+            Opcodes detectedOpcodes = null;
 
             // Ensure carrierEntryName is processed last among existing DEX entries so that any
             // classes spilled from earlier entries are ready to be injected into carrierEntryName.
@@ -71,19 +68,28 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                 MultiDexContainer.DexEntry<? extends DexBackedDexFile> dexEntry = container.getEntry(entryName);
                 if (dexEntry == null) continue;
                 DexBackedDexFile dexFile = dexEntry.getDexFile();
+                Opcodes entryOpcodes = DexUtils.resolveOpcodes(dexFile, detectedOpcodes);
+                if (detectedOpcodes == null) {
+                    detectedOpcodes = entryOpcodes;
+                }
 
                 boolean dexModified = false;
                 List<ClassDef> classesList = new ArrayList<>();
 
                 for (ClassDef cd : dexFile.getClasses()) {
                     String type = cd.getType();
+                    if (DexUtils.isFcmWakeFilterType(type)) {
+                        // Strip any pre-existing FcmWakeFilter classes so re-patching is idempotent.
+                        dexModified = true;
+                        continue;
+                    }
 
                     // Vector 2 & 3: GreezeManagerService (Vector 2: Screen-OFF C2DM Thaw, Vector 3: GMS Quick-Freeze Neutralizer)
                     if (type.equals("Lcom/miui/server/greeze/GreezeManagerService;")) {
                         System.out.println("  -> Located GreezeManagerService in " + entryName);
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
-                            if (m.getName().equals("triggerGMSLimitAction") && m.getReturnType().equals("V")) {
+                            if (m.getName().equals("triggerGMSLimitAction") && m.getReturnType().equals("V") && m.getImplementation() != null) {
                                 // The signature is not stable across HyperOS 3 CN builds:
                                 //   OS2.x / early OS3 : triggerGMSLimitAction()V
                                 //   OS3.0.307.0 (MIX Fold 4, 24072PX77C) : triggerGMSLimitAction(Z)V
@@ -106,10 +112,12 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             } else if (m.getName().equals("isAllowBroadcast") && m.getImplementation() != null) {
                                 int paramCount = 0;
                                 for (CharSequence pt : m.getParameterTypes()) paramCount++;
-                                // Expected (int callingUid, String callerPkg, int calleeUid, String calleePkg, String action).
-                                // Check the types and that v0/v1 are locals, so a reordered signature is skipped
-                                // instead of handing the hook a non-String (an ART VerifyError at boot).
+                                // Expected (int callingUid, String callerPkg, int calleeUid, String calleePkg, String action)Z.
+                                // Check return type, parameter types, and that v0/v1 are locals, so a reordered
+                                // signature is skipped instead of causing an ART VerifyError at boot.
+                                boolean returnOk = m.getReturnType().equals("Z") || m.getReturnType().equals("I");
                                 boolean sigOk = paramCount == 5
+                                    && returnOk
                                     && DexUtils.paramTypeIs(m, 3, "Ljava/lang/String;")
                                     && DexUtils.paramTypeIs(m, 4, "Ljava/lang/String;")
                                     && m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m) >= 2;
@@ -148,8 +156,8 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 } else {
                                     methods.add(m);
                                 }
-                            } else if (m.getName().equals("isGmsApp") && m.getReturnType().equals("Z")) {
-                                int stubRegs = DexUtils.paramRegCount(m);
+                            } else if (m.getName().equals("isGmsApp") && m.getReturnType().equals("Z") && m.getImplementation() != null) {
+                                int stubRegs = DexUtils.paramRegCount(m) + 1; // v0 is a dedicated local (safe even for 0-arg static)
                                 System.out.println("    -> Rewriting isGmsApp("
                                     + String.join("", m.getParameterTypes()) + ")Z to return false (GMS screen-off thaw, "
                                     + stubRegs + " regs)");
@@ -178,10 +186,20 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                     // Vector 9: AurogonFilterManager (Signal CANNOT_FREEZE for GMS)
                     } else if (type.equals("Lcom/miui/server/greeze/AurogonFilterManager;")) {
                         System.out.println("  -> Located AurogonFilterManager in " + entryName);
+                        boolean hasContinueReasonField = false;
+                        for (Field f : cd.getFields()) {
+                            if ("mContinueReason".equals(f.getName()) && "I".equals(f.getType())
+                                    && !AccessFlags.STATIC.isSet(f.getAccessFlags())) {
+                                hasContinueReasonField = true;
+                                break;
+                            }
+                        }
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
-                            List<? extends CharSequence> params = m.getParameters();
-                            boolean isTargetFilter = m.getName().equals("filter") && m.getReturnType().equals("Z")
+                            List<? extends CharSequence> params = m.getParameterTypes();
+                            boolean isTargetFilter = hasContinueReasonField
+                                && m.getName().equals("filter") && m.getReturnType().equals("Z")
+                                && !AccessFlags.STATIC.isSet(m.getAccessFlags())
                                 && params != null && params.size() == 3
                                 && "I".equals(params.get(0).toString())
                                 && "Ljava/lang/String;".equals(params.get(1).toString())
@@ -190,38 +208,50 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             if (isTargetFilter) {
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 int totalRegs = mut.getRegisterCount();
-                                int p0 = totalRegs - DexUtils.paramRegCount(m);
+                                int locals = totalRegs - DexUtils.paramRegCount(m);
+                                int p0 = locals; // instance method: this is right after locals
                                 int p2 = DexUtils.paramRegister(m, totalRegs, 1);
-                                if (totalRegs < 5 || totalRegs > 16 || p0 < 0 || p2 < 0 || p0 >= 16 || p2 >= 16) {
+                                boolean needsAuxForThis = (p0 >= 16);
+                                if (locals < (needsAuxForThis ? 2 : 1) || p0 < 0 || p2 < 0) {
                                     System.err.println("    -> [WARNING] AurogonFilterManager.filter has unexpected register configuration: totalRegs=" + totalRegs + ", p0=" + p0 + ", p2=" + p2);
                                     methods.add(m);
                                     continue;
                                 }
-                                // Since totalRegs >= 5, v0 is a local register (v0 < p0), guaranteed distinct from this (p0)
                                 int scratchReg = 0;
+                                int auxReg = 1;
                                 Label cont = mut.newLabelForIndex(0);
+                                ImmutableMethodReference shieldRef = new ImmutableMethodReference(
+                                    "Lcom/android/server/am/FcmWakeFilter;", "shouldShieldFromFreeze",
+                                    Collections.singletonList("Ljava/lang/String;"), "Z");
                                 int cur = 0;
-                                mut.addInstruction(cur++, new BuilderInstruction21c(Opcode.CONST_STRING, scratchReg, new ImmutableStringReference("com.google.android.gms")));
-                                mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 2, scratchReg, p2, 0, 0, 0,
-                                    new ImmutableMethodReference("Ljava/lang/String;", "equals", Collections.singletonList("Ljava/lang/Object;"), "Z")));
+                                mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, scratchReg, p2));
+                                mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, scratchReg, 0, 0, 0, 0, shieldRef));
                                 mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, scratchReg));
                                 mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, scratchReg, cont));
                                 // Set this.mContinueReason = 64 (isNoRestrictApp / MSG_FILTER_NO_RESTRICT_CASE)
                                 ImmutableFieldReference reasonField = new ImmutableFieldReference(
                                     "Lcom/miui/server/greeze/AurogonFilterManager;", "mContinueReason", "I");
                                 mut.addInstruction(cur++, new BuilderInstruction21s(Opcode.CONST_16, scratchReg, 64));
-                                mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IPUT, scratchReg, p0, reasonField));
+                                int thisOperand = p0;
+                                if (p0 >= 16) {
+                                    mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, auxReg, p0));
+                                    thisOperand = auxReg;
+                                }
+                                mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IPUT, scratchReg, thisOperand, reasonField));
                                 // false = CANNOT_FREEZE in PolicyMaker line 195
                                 mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, scratchReg, 0));
                                 mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, scratchReg));
-                                System.out.println("    -> Injected GMS freeze shield into AurogonFilterManager.filter");
+                                System.out.println("    -> Injected GMS + 15s Wake Grace freeze shield into AurogonFilterManager.filter");
                                 result.v9_aurogon_filter = true;
-                                result.v9_note = "AurogonFilterManager.filter: GMS returns false with reason 64 (CANNOT_FREEZE)";
+                                result.v9_note = "AurogonFilterManager.filter: FcmWakeFilter.shouldShieldFromFreeze (GMS + 15s Wake Grace, reason 64)";
                                 dexModified = true;
                                 methods.add(new ImmutableMethod(
                                     m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                     m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                             } else {
+                                if (!hasContinueReasonField && m.getName().equals("filter")) {
+                                    System.err.println("    -> [SKIP] AurogonFilterManager missing mContinueReason:I field");
+                                }
                                 methods.add(m);
                             }
                         }
@@ -243,7 +273,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
 
                                 int idx = 0;
                                 for (BuilderInstruction ins : mut.getInstructions()) {
-                                    if (ins instanceof BuilderInstruction21c) {
+                                    if (ins instanceof BuilderInstruction21c && ins.getOpcode() == Opcode.SGET_BOOLEAN) {
                                         BuilderInstruction21c refIns = (BuilderInstruction21c) ins;
                                         if (refIns.getReference() instanceof FieldReference) {
                                             FieldReference fr = (FieldReference) refIns.getReference();
@@ -258,24 +288,27 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 }
 
                                 if (replaceIdx != -1) {
-                                    mut.replaceInstruction(replaceIdx, new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1));
-                                    System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const/4 v" + targetReg + ", 1 at index " + replaceIdx);
+                                    mut.replaceInstruction(replaceIdx, targetReg < 16
+                                        ? new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1)
+                                        : new BuilderInstruction21s(Opcode.CONST_16, targetReg, 1));
+                                    System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const v" + targetReg + ", 1 at index " + replaceIdx);
                                     result.v4_autostart_bypass = true;
-                                    result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const/4 1)";
+                                    result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const 1)";
                                     dexModified = true;
+                                    methods.add(new ImmutableMethod(
+                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 } else if (hasC2dmAutoStartBypass(mut)) {
                                     // Ported ROMs often ship this gate already forced open (the IS_INTERNATIONAL_BUILD
                                     // read is gone, the C2DM action check remains). Nothing to patch, same result.
                                     System.out.println("    -> [PASS] C2DM auto-start gate is already open in this ROM (no IS_INTERNATIONAL_BUILD read)");
                                     result.v4_autostart_bypass = true;
                                     result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (already bypassed by ROM)";
+                                    methods.add(m);
                                 } else {
                                     System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD instruction not found in BroadcastQueueModernStubImpl#checkApplicationAutoStart");
+                                    methods.add(m);
                                 }
-
-                                methods.add(new ImmutableMethod(
-                                    m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                    m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                             } else {
                                 methods.add(m);
                             }
@@ -296,11 +329,6 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 System.out.println("    -> Hooking checkRunningCompatibility(ComponentName,...) with FcmWakeFilter");
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 int totalRegs = mut.getRegisterCount();
-                                // Resolve the ComponentName register from the signature instead of
-                                // assuming four single-width parameters. One long or double anywhere
-                                // in the list shifts every register after it, and the hook would then
-                                // be handed a non-reference - in bounds, so LinkageVerifier passes it,
-                                // and it only fails when ART verifies the class at load.
                                 int compReg = DexUtils.paramRegister(m, totalRegs, 0);
                                 if (compReg == -1) {
                                     System.err.println("    -> [SKIP] cannot resolve the ComponentName register in checkRunningCompatibility" + params);
@@ -312,7 +340,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 int targetReg = -1;
                                 int idx = 0;
                                 for (BuilderInstruction ins : mut.getInstructions()) {
-                                    if (ins instanceof BuilderInstruction21c) {
+                                    if (ins instanceof BuilderInstruction21c && ins.getOpcode() == Opcode.SGET_BOOLEAN) {
                                         BuilderInstruction21c refIns = (BuilderInstruction21c) ins;
                                         if (refIns.getReference() instanceof FieldReference) {
                                             FieldReference fr = (FieldReference) refIns.getReference();
@@ -338,13 +366,13 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     result.v17_note = "ActivityManagerServiceImpl.checkRunningCompatibility (Filter-Mode Hook)";
                                     dexModified = true;
                                     System.out.println("    -> [PASS] Hooked checkRunningCompatibility with FcmWakeFilter.shouldAllowRunningCompatibility");
+                                    methods.add(new ImmutableMethod(
+                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 } else {
                                     System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD not found in checkRunningCompatibility");
+                                    methods.add(m);
                                 }
-
-                                methods.add(new ImmutableMethod(
-                                    m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                    m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                             } else {
                                 methods.add(m);
                             }
@@ -362,11 +390,6 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 System.out.println("    -> Hooking checkFullScreenIntent with FcmWakeFilter");
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 int totalRegs = mut.getRegisterCount();
-                                // The hook is declared as shouldBypassFullScreenIntent(String), so the
-                                // vector only holds while the last parameter really is the String pkg.
-                                // Matching on name and return type alone would hand it whatever the last
-                                // parameter happens to be on a ROM that reordered or extended the
-                                // signature; confirm the type and skip the vector when it does not hold.
                                 int pkgIdx = DexUtils.lastParamIndex(m);
                                 int pkgReg = DexUtils.paramRegister(m, totalRegs, pkgIdx);
                                 if (!DexUtils.paramTypeIs(m, pkgIdx, "Ljava/lang/String;") || pkgReg == -1) {
@@ -379,7 +402,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 int targetReg = -1;
                                 int idx = 0;
                                 for (BuilderInstruction ins : mut.getInstructions()) {
-                                    if (ins instanceof BuilderInstruction21c) {
+                                    if (ins instanceof BuilderInstruction21c && ins.getOpcode() == Opcode.SGET_BOOLEAN) {
                                         BuilderInstruction21c refIns = (BuilderInstruction21c) ins;
                                         if (refIns.getReference() instanceof FieldReference) {
                                             FieldReference fr = (FieldReference) refIns.getReference();
@@ -405,13 +428,24 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     result.v18_note = "NotificationManagerServiceImpl.checkFullScreenIntent (Filter-Mode Hook)";
                                     dexModified = true;
                                     System.out.println("    -> [PASS] Hooked checkFullScreenIntent with FcmWakeFilter.shouldBypassFullScreenIntent");
+                                    methods.add(new ImmutableMethod(
+                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 } else {
                                     System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD not found in checkFullScreenIntent");
+                                    methods.add(m);
                                 }
-
-                                methods.add(new ImmutableMethod(
-                                    m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                    m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
+                            } else if (isUnfoldTarget(m)) {
+                                Method patchedFold = hookUnfoldPredicate(m);
+                                if (patchedFold != null) {
+                                    methods.add(patchedFold);
+                                    result.v21_unfold_notif = true;
+                                    result.v21_note = appendFoldNote(result.v21_note, "NotificationManagerServiceImpl." + m.getName());
+                                    dexModified = true;
+                                    System.out.println("    -> [PASS] Hooked NotificationManagerServiceImpl." + m.getName() + " with FcmWakeFilter.shouldPreventFold");
+                                } else {
+                                    methods.add(m);
+                                }
                             } else {
                                 methods.add(m);
                             }
@@ -420,7 +454,33 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
                             cd.getSourceFile(), cd.getAnnotations(), cd.getFields(), methods));
 
-                    // Vector 19: AlarmManagerServiceStubImpl.init (IS_INTERNATIONAL_BUILD -> const/4 1)
+                    // Vector 21 (secondary target): NotificationFilterHelper fold/unimportant predicates
+                    } else if (type.equals("Lcom/android/server/notification/NotificationFilterHelper;")) {
+                        System.out.println("  -> Located NotificationFilterHelper in " + entryName);
+                        List<Method> methods = new ArrayList<>();
+                        boolean filterModified = false;
+                        for (Method m : cd.getMethods()) {
+                            Method patchedFold = isUnfoldTarget(m) ? hookUnfoldPredicate(m) : null;
+                            if (patchedFold != null) {
+                                methods.add(patchedFold);
+                                result.v21_unfold_notif = true;
+                                result.v21_note = appendFoldNote(result.v21_note, "NotificationFilterHelper." + m.getName());
+                                dexModified = true;
+                                filterModified = true;
+                                System.out.println("    -> [PASS] Hooked NotificationFilterHelper." + m.getName() + " with FcmWakeFilter.shouldPreventFold");
+                            } else {
+                                methods.add(m);
+                            }
+                        }
+                        if (filterModified) {
+                            classesList.add(new ImmutableClassDef(
+                                cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
+                                cd.getSourceFile(), cd.getAnnotations(), cd.getFields(), methods));
+                        } else {
+                            classesList.add(cd);
+                        }
+
+                    // Vector 19: AlarmManagerServiceStubImpl.init (IS_INTERNATIONAL_BUILD -> const 1)
                     } else if (type.equals("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;")) {
                         System.out.println("  -> Located AlarmManagerServiceStubImpl in " + entryName);
                         List<Method> methods = new ArrayList<>();
@@ -430,17 +490,22 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
 
                                 int idx = 0;
+                                boolean patchedInit = false;
                                 for (BuilderInstruction ins : mut.getInstructions()) {
-                                    if (ins instanceof BuilderInstruction21c) {
+                                    if (ins instanceof BuilderInstruction21c && ins.getOpcode() == Opcode.SGET_BOOLEAN) {
                                         BuilderInstruction21c refIns = (BuilderInstruction21c) ins;
                                         if (refIns.getReference() instanceof FieldReference) {
                                             FieldReference fr = (FieldReference) refIns.getReference();
                                             if (fr.getName().equals("IS_INTERNATIONAL_BUILD") && fr.getDefiningClass().contains("Build")) {
-                                                mut.replaceInstruction(idx, new BuilderInstruction11n(Opcode.CONST_4, refIns.getRegisterA(), 1));
+                                                int targetReg = refIns.getRegisterA();
+                                                mut.replaceInstruction(idx, targetReg < 16
+                                                    ? new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1)
+                                                    : new BuilderInstruction21s(Opcode.CONST_16, targetReg, 1));
                                                 result.v19_alarm_whitelist = true;
-                                                result.v19_note = "AlarmManagerServiceStubImpl.init (IS_INTERNATIONAL_BUILD -> const/4 1)";
+                                                result.v19_note = "AlarmManagerServiceStubImpl.init (IS_INTERNATIONAL_BUILD -> const 1)";
                                                 dexModified = true;
-                                                System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const/4 1 in init");
+                                                patchedInit = true;
+                                                System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const v" + targetReg + ", 1 in init");
                                                 break;
                                             }
                                         }
@@ -448,9 +513,13 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     idx++;
                                 }
 
-                                methods.add(new ImmutableMethod(
-                                    m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                    m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
+                                if (patchedInit) {
+                                    methods.add(new ImmutableMethod(
+                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
+                                } else {
+                                    methods.add(m);
+                                }
                             } else {
                                 methods.add(m);
                             }
@@ -484,7 +553,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                     }
                 }
 
-                // Inject FcmWakeFilter and any spilled classes into designated carrier entry to prevent 64K method table overflow
+                // Inject FcmWakeFilter and any spilled classes into designated carrier entry to prevent 64K table overflow
                 if (entryName.equals(carrierEntryName)) {
                     if (!fcmFilterClassDefs.isEmpty()) {
                         classesList.addAll(fcmFilterClassDefs);
@@ -500,49 +569,9 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                 }
 
                 if (dexModified) {
-                    File tempDex = new File(workDir, "patched_hyperos3_a16_cn_miui_" + entryName);
-                    byte[] patchedBytes = null;
-                    int spillAttempts = 0;
-
-                    while (true) {
-                        try {
-                            final Set<ClassDef> classesSet = new LinkedHashSet<>(classesList);
-                            DexFile outDexFile = new DexFile() {
-                                @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                                @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                            };
-
-                            DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                            patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                            tempDex.delete();
-                            break;
-                        } catch (Exception e) {
-                            String fullErr = e.toString();
-                            Throwable t = e.getCause();
-                            while (t != null) {
-                                fullErr += " " + t.toString();
-                                t = t.getCause();
-                            }
-                            if (fullErr.contains("Unsigned short value out of range") && spillAttempts < 10 && classesList.size() > 50) {
-                                spillAttempts++;
-                                System.out.println("  -> [DEX-GUARD] 64K method table limit exceeded in " + entryName + " (attempt " + spillAttempts + "). Spilling tail classes to " + carrierEntryName + "...");
-                                int spilledCount = 0;
-                                int idx = classesList.size() - 1;
-                                while (idx >= 0 && spilledCount < 30) {
-                                    ClassDef candidate = classesList.get(idx);
-                                    if (!isProtectedClass(candidate.getType())) {
-                                        classesList.remove(idx);
-                                        spilledClasses.add(candidate);
-                                        spilledCount++;
-                                    }
-                                    idx--;
-                                }
-                            } else {
-                                throw e;
-                            }
-                        }
-                    }
-
+                    byte[] patchedBytes = DexUtils.writeDexWithSpill(
+                        workDir, "patched_hyperos3_a16_cn_miui_", entryName, carrierEntryName,
+                        classesList, spilledClasses, entryOpcodes, Hyperos3A16CnMiuiServicesPatcher::isProtectedClass);
                     replacementDexMap.put(entryName, patchedBytes);
                     System.out.println("  -> [PASS] Patched and buffered " + entryName + " (" + patchedBytes.length + " bytes)");
                 }
@@ -550,58 +579,22 @@ public class Hyperos3A16CnMiuiServicesPatcher {
 
             // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it
             if (!replacementDexMap.containsKey(carrierEntryName) && (!fcmFilterClassDefs.isEmpty() || !spilledClasses.isEmpty())) {
-                final Set<ClassDef> classesSet = new LinkedHashSet<>();
-                classesSet.addAll(fcmFilterClassDefs);
-                classesSet.addAll(spilledClasses);
+                List<ClassDef> carrierClasses = new ArrayList<>();
+                carrierClasses.addAll(fcmFilterClassDefs);
+                carrierClasses.addAll(spilledClasses);
                 int count = spilledClasses.size();
                 spilledClasses.clear();
-                DexFile outDexFile = new DexFile() {
-                    @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                    @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                };
-
-                File tempDex = new File(workDir, "patched_hyperos3_a16_cn_miui_" + carrierEntryName);
-                DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                tempDex.delete();
-
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_hyperos3_a16_cn_miui_" + carrierEntryName, carrierClasses, detectedOpcodes);
                 replacementDexMap.put(carrierEntryName, patchedBytes);
                 System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef (" + count + " spilled classes) into carrier entry " + carrierEntryName);
             }
 
             // If there are still spilled classes (e.g. carrier entry itself had to spill), allocate classes(N+1).dex
             if (!spilledClasses.isEmpty()) {
-                int maxDexIndex = 1;
-                for (String existing : entryNames) {
-                    if (existing.equals("classes.dex")) {
-                        maxDexIndex = Math.max(maxDexIndex, 1);
-                    } else if (existing.startsWith("classes") && existing.endsWith(".dex")) {
-                        try {
-                            int idx = Integer.parseInt(existing.substring(7, existing.length() - 4));
-                            maxDexIndex = Math.max(maxDexIndex, idx);
-                        } catch (NumberFormatException ignored) {}
-                    }
-                }
-                for (String existing : replacementDexMap.keySet()) {
-                    if (existing.startsWith("classes") && existing.endsWith(".dex")) {
-                        try {
-                            int idx = Integer.parseInt(existing.substring(7, existing.length() - 4));
-                            maxDexIndex = Math.max(maxDexIndex, idx);
-                        } catch (NumberFormatException ignored) {}
-                    }
-                }
-                String overflowEntryName = "classes" + (maxDexIndex + 1) + ".dex";
-                final Set<ClassDef> classesSet = new LinkedHashSet<>(spilledClasses);
-                DexFile outDexFile = new DexFile() {
-                    @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
-                    @Override public Opcodes getOpcodes() { return Opcodes.getDefault(); }
-                };
-
-                File tempDex = new File(workDir, "patched_hyperos3_a16_cn_miui_" + overflowEntryName);
-                DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
-                byte[] patchedBytes = java.nio.file.Files.readAllBytes(tempDex.toPath());
-                tempDex.delete();
-
+                String overflowEntryName = DexUtils.nextOverflowDexName(entryNames, replacementDexMap.keySet());
+                byte[] patchedBytes = DexUtils.writeDexBytes(
+                    workDir, "patched_hyperos3_a16_cn_miui_" + overflowEntryName, spilledClasses, detectedOpcodes);
                 replacementDexMap.put(overflowEntryName, patchedBytes);
                 System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into newly allocated overflow entry " + overflowEntryName);
                 spilledClasses.clear();
@@ -625,8 +618,19 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             System.out.println("[HyperOS 3.0 / A16 CN miui-services.jar] Repacking with 4-byte DEX alignment...");
             AlignedJarRepacker.repackJar(sourceJar, replacementDexMap, destJar);
 
+            List<String> applied = new ArrayList<>();
+            applied.add("2");
+            applied.add("3");
+            applied.add("4");
+            if (result.v9_aurogon_filter) applied.add("9");
+            if (result.v17_running_compat) applied.add("17");
+            if (result.v18_fullscreen_intent) applied.add("18");
+            if (result.v19_alarm_whitelist) applied.add("19");
+            if (result.v20_keep_notifications) applied.add("20");
+            if (result.v21_unfold_notif) applied.add("21");
+
             result.success = true;
-            result.details = "Vectors 2, 3, 4, 8, 9, 17, 18, 19 successfully applied to HyperOS 3.0 A16 CN miui-services.jar";
+            result.details = "Vectors " + String.join(", ", applied) + " successfully applied to HyperOS CN miui-services.jar";
             return result;
 
         } catch (Exception e) {
@@ -642,12 +646,116 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             || type.equals("Lcom/android/server/am/BroadcastQueueModernStubImpl;")
             || type.equals("Lcom/android/server/am/BroadcastQueueImpl;")
             || type.equals("Lcom/android/server/notification/NotificationManagerServiceImpl;")
+            || type.equals("Lcom/android/server/notification/NotificationFilterHelper;")
             || type.equals("Lcom/android/server/am/ActivityManagerServiceImpl;")
             || type.equals("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;")
             || type.equals("Lcom/android/server/am/ProcessManagerService;")
-            || type.equals("Lcom/miui/server/smartpower/PolicyManager;")
-            || type.equals("Lcom/android/server/am/AurogonFilterManager;")
-            || type.equals("Lcom/android/server/am/FcmWakeFilter;");
+            || type.equals("Lcom/miui/server/greeze/PolicyManager;")
+            || type.equals("Lcom/miui/server/greeze/AurogonFilterManager;")
+            || DexUtils.isFcmWakeFilterType(type);
+    }
+
+    private static boolean isUnfoldTarget(Method m) {
+        if (m.getImplementation() == null || !m.getReturnType().equals("Z")) {
+            return false;
+        }
+        String name = m.getName();
+        return name.equals("isFoldNotification")
+            || name.equals("shouldFoldNotification")
+            || name.equals("isNeedFold")
+            || name.equals("shouldFold")
+            || name.equals("isUnimportantNotification")
+            || name.equals("isUnimportant")
+            || name.equals("canFold");
+    }
+
+    private static String appendFoldNote(String existing, String site) {
+        if (existing == null || existing.isEmpty()) {
+            return site + " (Unimportant Fold Protection)";
+        }
+        return existing + ", " + site;
+    }
+
+    /**
+     * Prepends an opt-in fold bypass to verified notification fold/unimportant predicates:
+     *   if (FcmWakeFilter.shouldPreventFold(pkg)) return false;
+     * Only hooks methods with a verified String, StatusBarNotification, or NotificationRecord
+     * parameter and at least 1 local register; skips safely otherwise.
+     */
+    private static Method hookUnfoldPredicate(Method m) {
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        if (locals < 1) {
+            return null;
+        }
+
+        List<? extends CharSequence> params = m.getParameterTypes();
+        int strIdx = -1;
+        int sbnIdx = -1;
+        int recIdx = -1;
+        for (int i = 0; i < params.size(); i++) {
+            String pt = params.get(i).toString();
+            if (strIdx == -1 && pt.equals("Ljava/lang/String;")) {
+                strIdx = i;
+            } else if (sbnIdx == -1 && pt.equals("Landroid/service/notification/StatusBarNotification;")) {
+                sbnIdx = i;
+            } else if (recIdx == -1 && pt.equals("Lcom/android/server/notification/NotificationRecord;")) {
+                recIdx = i;
+            }
+        }
+
+        int s = 0; // v0 is a guaranteed local (locals >= 1)
+        Label stock = mut.newLabelForIndex(0);
+        ImmutableMethodReference unfoldRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldPreventFold",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+        int cur = 0;
+
+        if (sbnIdx >= 0) {
+            int sbnReg = DexUtils.paramRegister(m, totalRegs, sbnIdx);
+            if (sbnReg < 0) return null;
+            ImmutableMethodReference getPkgRef = new ImmutableMethodReference(
+                "Landroid/service/notification/StatusBarNotification;", "getPackageName",
+                Collections.emptyList(), "Ljava/lang/String;");
+            mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, s, sbnReg));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, s, 0, 0, 0, 0, getPkgRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, s));
+        } else if (recIdx >= 0) {
+            int recReg = DexUtils.paramRegister(m, totalRegs, recIdx);
+            if (recReg < 0) return null;
+            ImmutableMethodReference getSbnRef = new ImmutableMethodReference(
+                "Lcom/android/server/notification/NotificationRecord;", "getSbn",
+                Collections.emptyList(), "Landroid/service/notification/StatusBarNotification;");
+            ImmutableMethodReference getPkgRef = new ImmutableMethodReference(
+                "Landroid/service/notification/StatusBarNotification;", "getPackageName",
+                Collections.emptyList(), "Ljava/lang/String;");
+            mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, s, recReg));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, s, 0, 0, 0, 0, getSbnRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, s));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, s, 0, 0, 0, 0, getPkgRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, s));
+        } else if (strIdx >= 0) {
+            int pkgReg = DexUtils.paramRegister(m, totalRegs, strIdx);
+            if (pkgReg < 0) return null;
+            mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, s, pkgReg));
+        } else {
+            return null;
+        }
+
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, s, 0, 0, 0, 0, unfoldRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, s));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, s, 0));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, s));
+
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
     }
     private static boolean isForceStopEnableTarget(Method m) {
         List<? extends CharSequence> params = m.getParameterTypes();
@@ -672,7 +780,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
         int totalRegs = mut.getRegisterCount();
         int appReg = DexUtils.paramRegister(m, totalRegs, 0);
         int locals = totalRegs - DexUtils.paramRegCount(m);
-        if (appReg < 0 || appReg >= 16 || locals < 1) {
+        if (appReg < 0 || locals < 1) {
             System.err.println("    -> [SKIP] isForceStopEnable has an unexpected frame: regs=" + totalRegs + ", app=v" + appReg);
             return null;
         }
@@ -703,8 +811,10 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             "Lcom/android/server/am/FcmWakeFilter;", "shouldKeepNotificationsOnClean",
             Collections.singletonList("Ljava/lang/String;"), "Z");
         int cur = 0;
-        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, appReg, stock));
-        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, s, appReg, infoField));
+        // Move appReg into v0 via move-object/from16 so any appReg (including >= 16) works with 4-bit IGET_OBJECT.
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, s, appReg));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
+        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, s, s, infoField));
         mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
         mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, s, s, pkgField));
         mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, s, 0, 0, 0, 0, keepRef));

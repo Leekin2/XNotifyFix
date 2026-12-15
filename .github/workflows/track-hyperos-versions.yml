@@ -26,6 +26,7 @@ jobs:
 
       - name: Check Live Releases & Update rom_matrix.json
         run: |
+          set -euo pipefail
           python3 tests/fetch_rom_jars.py --update-matrix
 
       - name: Check for Matrix Changes

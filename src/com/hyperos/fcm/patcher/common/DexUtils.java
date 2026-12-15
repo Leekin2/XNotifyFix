@@ -5,12 +5,21 @@ import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
+import com.android.tools.smali.dexlib2.iface.DexFile;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
+import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Common DEX scanning and inspection utilities.
@@ -24,18 +33,19 @@ public class DexUtils {
      */
     public static List<ClassDef> findClassesByPrefix(File patcherJar, String baseType) {
         List<ClassDef> results = new ArrayList<>();
+        Set<String> seenTypes = new HashSet<>();
         String normalizedBaseType = baseType.endsWith(";") ? baseType : (baseType + ";");
         String prefix = normalizedBaseType.substring(0, normalizedBaseType.length() - 1);
 
         if (patcherJar != null && patcherJar.exists()) {
             try {
                 MultiDexContainer<? extends DexBackedDexFile> container =
-                    DexFileFactory.loadDexContainer(patcherJar, Opcodes.getDefault());
+                    DexFileFactory.loadDexContainer(patcherJar, null);
                 for (String entry : container.getDexEntryNames()) {
                     DexBackedDexFile df = container.getEntry(entry).getDexFile();
                     for (ClassDef cd : df.getClasses()) {
                         String t = cd.getType();
-                        if (t.equals(normalizedBaseType) || t.startsWith(prefix + "$")) {
+                        if ((t.equals(normalizedBaseType) || t.startsWith(prefix + "$")) && seenTypes.add(t)) {
                             results.add(cd);
                         }
                     }
@@ -53,12 +63,12 @@ public class DexUtils {
                     if (f.exists() && (f.getName().endsWith(".jar") || f.getName().endsWith(".dex") || f.getName().endsWith(".apk"))) {
                         try {
                             MultiDexContainer<? extends DexBackedDexFile> container =
-                                DexFileFactory.loadDexContainer(f, Opcodes.getDefault());
+                                DexFileFactory.loadDexContainer(f, null);
                             for (String entry : container.getDexEntryNames()) {
                                 DexBackedDexFile df = container.getEntry(entry).getDexFile();
                                 for (ClassDef cd : df.getClasses()) {
                                     String t = cd.getType();
-                                    if (t.equals(normalizedBaseType) || t.startsWith(prefix + "$")) {
+                                    if ((t.equals(normalizedBaseType) || t.startsWith(prefix + "$")) && seenTypes.add(t)) {
                                         results.add(cd);
                                     }
                                 }
@@ -88,7 +98,7 @@ public class DexUtils {
         }
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(jarFile, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(jarFile, null);
             for (String entry : container.getDexEntryNames()) {
                 DexBackedDexFile df = container.getEntry(entry).getDexFile();
                 for (ClassDef cd : df.getClasses()) {
@@ -192,7 +202,7 @@ public class DexUtils {
         }
 
         String bestEntry = null;
-        int minMethods = Integer.MAX_VALUE;
+        int minMaxTable = Integer.MAX_VALUE;
         int maxDexIndex = 1;
 
         for (String entryName : entryNames) {
@@ -216,19 +226,133 @@ public class DexUtils {
                 if (entry != null) {
                     DexBackedDexFile df = entry.getDexFile();
                     int methodCount = df.getMethodSection().size();
-                    if (methodCount < minMethods) {
-                        minMethods = methodCount;
+                    int fieldCount = df.getFieldSection().size();
+                    int typeCount = df.getTypeSection().size();
+                    int protoCount = df.getProtoSection().size();
+                    int maxTable = Math.max(Math.max(methodCount, fieldCount), Math.max(typeCount, protoCount));
+                    if (maxTable < minMaxTable) {
+                        minMaxTable = maxTable;
                         bestEntry = entryName;
                     }
                 }
             } catch (Exception ignored) {}
         }
 
-        if (bestEntry != null && minMethods <= MAX_SAFE_METHOD_COUNT) {
+        if (bestEntry != null && minMaxTable <= MAX_SAFE_METHOD_COUNT) {
             return bestEntry;
         }
 
         int nextIndex = maxDexIndex + 1;
         return nextIndex == 1 ? "classes.dex" : ("classes" + nextIndex + ".dex");
+    }
+
+    public static boolean isFcmWakeFilterType(String type) {
+        return type != null && (type.equals("Lcom/android/server/am/FcmWakeFilter;")
+            || type.startsWith("Lcom/android/server/am/FcmWakeFilter$"));
+    }
+
+    public static Opcodes resolveOpcodes(DexBackedDexFile df, Opcodes fallback) {
+        if (df != null && df.getOpcodes() != null) {
+            return df.getOpcodes();
+        }
+        return fallback != null ? fallback : Opcodes.getDefault();
+    }
+
+    public static String nextOverflowDexName(Collection<String> entryNames, Collection<String> replacementNames) {
+        int maxDexIndex = 1;
+        if (entryNames != null) {
+            for (String existing : entryNames) {
+                maxDexIndex = Math.max(maxDexIndex, parseDexIndex(existing));
+            }
+        }
+        if (replacementNames != null) {
+            for (String existing : replacementNames) {
+                maxDexIndex = Math.max(maxDexIndex, parseDexIndex(existing));
+            }
+        }
+        return "classes" + (maxDexIndex + 1) + ".dex";
+    }
+
+    private static int parseDexIndex(String entryName) {
+        if (entryName == null) return 1;
+        if (entryName.equals("classes.dex")) return 1;
+        if (entryName.startsWith("classes") && entryName.endsWith(".dex")) {
+            try {
+                return Integer.parseInt(entryName.substring(7, entryName.length() - 4));
+            } catch (NumberFormatException ignored) {}
+        }
+        return 1;
+    }
+
+    public static byte[] writeDexBytes(File workDir, String tempName, Collection<ClassDef> classes, final Opcodes opcodes)
+            throws IOException {
+        final Set<ClassDef> classesSet = new LinkedHashSet<>(classes);
+        final Opcodes effectiveOpcodes = opcodes != null ? opcodes : Opcodes.getDefault();
+        DexFile outDexFile = new DexFile() {
+            @Override public Set<? extends ClassDef> getClasses() { return classesSet; }
+            @Override public Opcodes getOpcodes() { return effectiveOpcodes; }
+        };
+        File tempDex = new File(workDir, tempName);
+        try {
+            DexPool.writeTo(tempDex.getAbsolutePath(), outDexFile);
+            return Files.readAllBytes(tempDex.toPath());
+        } finally {
+            if (tempDex.exists()) {
+                tempDex.delete();
+            }
+        }
+    }
+
+    /**
+     * Writes a modified DEX entry while automatically spilling unprotected tail classes if any
+     * 16-bit DEX reference section (method/field/type/proto) overflows 65,535 entries.
+     */
+    public static byte[] writeDexWithSpill(File workDir,
+                                           String tempPrefix,
+                                           String entryName,
+                                           String carrierEntryName,
+                                           List<ClassDef> classesList,
+                                           List<ClassDef> spilledClasses,
+                                           final Opcodes opcodes,
+                                           Predicate<String> isProtected) throws IOException {
+        int spillAttempts = 0;
+        while (true) {
+            try {
+                return writeDexBytes(workDir, tempPrefix + entryName, classesList, opcodes);
+            } catch (Exception e) {
+                StringBuilder errBuf = new StringBuilder(e.toString());
+                Throwable t = e.getCause();
+                while (t != null) {
+                    errBuf.append(' ').append(t.toString());
+                    t = t.getCause();
+                }
+                if (errBuf.toString().contains("Unsigned short value out of range")
+                        && spillAttempts < 10 && classesList.size() > 1) {
+                    spillAttempts++;
+                    System.out.println("  -> [DEX-GUARD] 64K DEX table limit exceeded in " + entryName
+                        + " (attempt " + spillAttempts + "). Spilling tail classes toward " + carrierEntryName + "...");
+                    int spilledCount = 0;
+                    int idx = classesList.size() - 1;
+                    while (idx >= 0 && spilledCount < 30) {
+                        ClassDef candidate = classesList.get(idx);
+                        if (isProtected == null || !isProtected.test(candidate.getType())) {
+                            classesList.remove(idx);
+                            spilledClasses.add(candidate);
+                            spilledCount++;
+                        }
+                        idx--;
+                    }
+                    if (spilledCount == 0) {
+                        if (e instanceof IOException) throw (IOException) e;
+                        if (e instanceof RuntimeException) throw (RuntimeException) e;
+                        throw new IOException("64K table overflow in " + entryName + " with no spillable classes", e);
+                    }
+                } else {
+                    if (e instanceof IOException) throw (IOException) e;
+                    if (e instanceof RuntimeException) throw (RuntimeException) e;
+                    throw new IOException("Failed to write DEX " + entryName + ": " + e.getMessage(), e);
+                }
+            }
+        }
     }
 }

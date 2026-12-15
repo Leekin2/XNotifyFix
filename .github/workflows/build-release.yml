@@ -1,4 +1,4 @@
-name: Build & Release FCM Fix Module
+name: Build & Release XNotifyFix Module
 
 on:
   push:
@@ -11,17 +11,56 @@ on:
     branches:
       - main
       - master
-  release:
-    types:
-      - published
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  unit-tests:
+    name: Fast Unit, Shell & i18n Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Maven Test Dependencies Cache
+        uses: actions/cache@v4
+        with:
+          path: .deps/*.jar
+          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
+
+      - name: Run Unit, Shell & Static Test Suite
+        run: |
+          chmod +x tests/run_ci_tests.sh
+          ./tests/run_ci_tests.sh --unit-only
+
   build:
-    name: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release') && 'Build Module + Publish Release' || 'Build Flashable Module' }}
+    name: ${{ startsWith(github.ref, 'refs/tags/v') && 'Build Module + Publish Release' || 'Build Flashable Module' }}
+    needs: unit-tests
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
 
     steps:
       - name: Checkout Repository
@@ -49,62 +88,106 @@ jobs:
           yes | sdkmanager --licenses || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
+      - name: Restore Build Dependencies Cache
+        uses: actions/cache@v4
+        with:
+          path: .deps/*.jar
+          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
+
       - name: Grant Execute Permission for Scripts
         run: chmod +x build.sh 2>/dev/null || true
 
       - name: Build Flashable KernelSU / Magisk Module Zip
         run: ./build.sh
 
-      - name: Extract Module Version
+      - name: Extract Module Version & Generate SHA256 Asset
         id: version
         run: |
+          set -euo pipefail
           VERSION=$(grep "^version=" module/module.prop | cut -d= -f2 | tr -d '\r')
+          VERSION_CODE=$(grep "^versionCode=" module/module.prop | cut -d= -f2 | tr -d '\r')
           [ -z "$VERSION" ] && VERSION="v1.0"
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          [ -z "$VERSION_CODE" ] && VERSION_CODE="1"
+          TAG_NAME="${GITHUB_REF_NAME:-$VERSION}"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] && [ "$TAG_NAME" != "$VERSION" ]; then
+            echo "[!] Tag/version mismatch: tag '$TAG_NAME' != module/module.prop version '$VERSION'" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+          ZIP_FILE="out/XNotifyFix-${VERSION}.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "[!] Expected built archive not found: $ZIP_FILE" >&2
+            exit 1
+          fi
+          (cd out && sha256sum "XNotifyFix-${VERSION}.zip" > "XNotifyFix-${VERSION}.zip.sha256")
+          cat "out/XNotifyFix-${VERSION}.zip.sha256"
 
       - name: Upload Module Artifact
         uses: actions/upload-artifact@v4
         with:
           name: XNotifyFix-${{ env.VERSION }}
-          path: module/
+          path: |
+            out/*.zip
+            out/*.sha256
+
+      - name: Publish GitHub Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.zip
+            out/*.sha256
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  update-manifest:
+    name: Update update.json on Main
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Main Branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Update update.json and Commit to Main
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          TAG_NAME: ${{ needs.build.outputs.tag_name }}
+          REPO: ${{ github.repository }}
         run: |
-          VERSION=$(grep "^version=" module/module.prop | cut -d= -f2 | tr -d '\r')
-          VERSION_CODE=$(grep "^versionCode=" module/module.prop | cut -d= -f2 | tr -d '\r')
-          TAG_NAME="${{ github.ref_name }}"
-          [ -z "$TAG_NAME" ] && TAG_NAME="$VERSION"
-
-          # Switch to main branch to update update.json
-          git checkout main || git checkout -b main origin/main
-          git pull origin main --rebase || true
-
-          cat <<EOF > update.json
-          {
-            "version": "$VERSION",
-            "versionCode": $VERSION_CODE,
-            "zipUrl": "https://github.com/${{ github.repository }}/releases/download/$TAG_NAME/XNotifyFix-$VERSION.zip",
-            "changelog": "https://raw.githubusercontent.com/${{ github.repository }}/main/CHANGELOG.md"
+          set -euo pipefail
+          python3 -c '
+          import json, os
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG_NAME"]
+          ver = os.environ["VERSION"]
+          manifest = {
+              "version": ver,
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "zipUrl": f"https://github.com/{repo}/releases/download/{tag}/XNotifyFix-{ver}.zip",
+              "changelog": f"https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md",
           }
-          EOF
+          with open("update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          '
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add update.json
 
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): auto-update update.json for $VERSION ($VERSION_CODE) [skip ci]"
+            git commit -m "chore(release): auto-update update.json for ${VERSION} (${VERSION_CODE}) [skip ci]"
             git push origin main
           fi
-
-      - name: Publish GitHub Release Asset
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: out/*.zip
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-

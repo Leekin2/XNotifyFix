@@ -14,12 +14,14 @@ STAGE_DIR="/data/local/tmp/fcm_patch_stage_$$"
 mkdir -p "$STAGE_DIR"
 
 cleanup() {
-    rm -rf "$STAGE_DIR"
+    rm -rf "$STAGE_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+# Do not register `trap cleanup EXIT` here: customize.sh is sourced by the root
+# manager installer (Magisk/KernelSU/APatch), so overwriting the EXIT trap would
+# clobber the manager's own temporary directory cleanup trap.
 
 # Ensure sufficient storage on /data for staging and AOT compilation
-DATA_FREE_KB=$(df -k /data 2>/dev/null | tail -n 1 | awk '{print $4}')
+DATA_FREE_KB=$(df -Pk /data 2>/dev/null | awk 'NR>1 {print $(NF-2)}' | tail -n 1 | tr -cd '0-9')
 if [ -n "$DATA_FREE_KB" ] && [ "$DATA_FREE_KB" -lt 150000 ]; then
     ui_print ""
     ui_print "[!] LOW DISK SPACE: ${DATA_FREE_KB} KB free on /data"
@@ -102,7 +104,7 @@ ui_print "- Device: $(getprop ro.product.model) ($(getprop ro.product.manufactur
 ui_print "- OS Target: $OS_TYPE ($REGION_TYPE, $INCREMENTAL, Android $(getprop ro.build.version.release) / SDK $API_LEVEL)"
 ui_print "- Found stock services.jar ($(ls -lh "$SERVICES_STOCK" | awk '{print $5}'))"
 ui_print "- Found stock miui-services.jar ($(ls -lh "$MIUI_SERVICES_STOCK" | awk '{print $5}'))"
-if [ -f /data/adb/modules/nomount/metamount.sh ] && [ ! -f /data/adb/modules/nomount/disable ] && [ ! -f /data/adb/modules/nomount/remove ]; then
+if [ -f /data/adb/modules/nomount/metamount.sh ] && [ ! -f /data/adb/modules/nomount/disable ] && [ ! -f /data/adb/modules/nomount/remove ] && [ ! -f /data/adb/nomount/disable ]; then
     ui_print "- NoMount detected: the patched framework will be redirected by NoMount (no mounts) after reboot"
 fi
 _mm_dir="$(active_metamodule_dir 2>/dev/null)"
@@ -133,12 +135,15 @@ STASH_STATUS="none"   # none | kept | created | carried | skipped
 # Carry an existing stash forward so it survives the modules_update swap
 if [ -f "$OLD_MOD_DIR/stock/services.jar" ] && [ -f "$OLD_MOD_DIR/stock/miui-services.jar" ]; then
     mkdir -p "$STOCK_DIR"
-    cp -f "$OLD_MOD_DIR/stock/services.jar" "$STOCK_DIR/services.jar"
-    cp -f "$OLD_MOD_DIR/stock/miui-services.jar" "$STOCK_DIR/miui-services.jar"
-    if [ -f "$OLD_MOD_DIR/stock/fingerprint" ]; then
-        cp -f "$OLD_MOD_DIR/stock/fingerprint" "$STOCK_DIR/fingerprint"
-    elif [ -f "$OLD_MOD_DIR/rom.fingerprint" ]; then
-        cp -f "$OLD_MOD_DIR/rom.fingerprint" "$STOCK_DIR/fingerprint"
+    if cp -f "$OLD_MOD_DIR/stock/services.jar" "$STOCK_DIR/services.jar" 2>/dev/null && \
+       cp -f "$OLD_MOD_DIR/stock/miui-services.jar" "$STOCK_DIR/miui-services.jar" 2>/dev/null; then
+        if [ -f "$OLD_MOD_DIR/stock/fingerprint" ]; then
+            cp -f "$OLD_MOD_DIR/stock/fingerprint" "$STOCK_DIR/fingerprint" 2>/dev/null || true
+        elif [ -f "$OLD_MOD_DIR/rom.fingerprint" ]; then
+            cp -f "$OLD_MOD_DIR/rom.fingerprint" "$STOCK_DIR/fingerprint" 2>/dev/null || true
+        fi
+    else
+        rm -rf "$STOCK_DIR" 2>/dev/null || true
     fi
 fi
 
@@ -180,20 +185,27 @@ elif [ -d "$STOCK_DIR" ] && [ -n "$STASHED_FP" ] && ! is_fingerprint_match "$STA
 fi
 
 if [ "$USING_STASH" != "1" ] && [ "$LIVE_IS_STOCK" = "1" ]; then
-    if [ -f "$STOCK_DIR/services.jar" ] && is_fingerprint_match "$STASHED_FP" "$CURRENT_FP" \
+    if [ -f "$STOCK_DIR/services.jar" ] && [ -f "$STOCK_DIR/miui-services.jar" ] \
+        && is_fingerprint_match "$STASHED_FP" "$CURRENT_FP" \
         && is_stock_jar "$STOCK_DIR/services.jar" && is_stock_jar "$STOCK_DIR/miui-services.jar"; then
         STASH_STATUS="kept"
         get_rom_fingerprint > "$STOCK_DIR/fingerprint"
     else
-        FREE_KB=$(df -k /data/adb 2>/dev/null | tail -n 1 | awk '{print $4}')
-        NEED_KB=$(( ($(stat -c %s "$SERVICES_STOCK") + $(stat -c %s "$MIUI_SERVICES_STOCK")) / 1024 + 4096 ))
+        FREE_KB=$(df -Pk /data/adb 2>/dev/null | awk 'NR>1 {print $(NF-2)}' | tail -n 1 | tr -cd '0-9')
+        _sz_s=$(stat -c %s "$SERVICES_STOCK" 2>/dev/null | tr -cd '0-9')
+        _sz_m=$(stat -c %s "$MIUI_SERVICES_STOCK" 2>/dev/null | tr -cd '0-9')
+        NEED_KB=$(( (${_sz_s:-0} + ${_sz_m:-0}) / 1024 + 4096 ))
         if [ "${FREE_KB:-0}" -ge "$NEED_KB" ]; then
             rm -rf "$STOCK_DIR"
             mkdir -p "$STOCK_DIR"
-            cp -f "$SERVICES_STOCK" "$STOCK_DIR/services.jar"
-            cp -f "$MIUI_SERVICES_STOCK" "$STOCK_DIR/miui-services.jar"
-            get_rom_fingerprint > "$STOCK_DIR/fingerprint"
-            STASH_STATUS="created"
+            if cp -f "$SERVICES_STOCK" "$STOCK_DIR/services.jar" 2>/dev/null && \
+               cp -f "$MIUI_SERVICES_STOCK" "$STOCK_DIR/miui-services.jar" 2>/dev/null; then
+                get_rom_fingerprint > "$STOCK_DIR/fingerprint"
+                STASH_STATUS="created"
+            else
+                rm -rf "$STOCK_DIR" 2>/dev/null || true
+                STASH_STATUS="skipped"
+            fi
         else
             STASH_STATUS="skipped"
             ui_print "- [!] Low /data space (${FREE_KB:-0} KB free): skipping stock stash."
@@ -209,6 +221,7 @@ ui_print ""
 PATCHER_JAR="$MODPATH/tools/patcher.jar"
 [ ! -f "$PATCHER_JAR" ] && abort_install "Patcher engine not found at $PATCHER_JAR"
 
+PATCH_STATUS=0
 execute_patcher_engine "$PATCHER_JAR" "$STAGE_DIR" \
     --services "$SERVICES_READ" \
     --miui-services "$MIUI_READ" \
@@ -216,9 +229,7 @@ execute_patcher_engine "$PATCHER_JAR" "$STAGE_DIR" \
     --out-dir "$STAGE_DIR" \
     --sdk "$API_LEVEL" \
     --os "$OS_TYPE" \
-    --region "$REGION_TYPE"
-
-PATCH_STATUS=$?
+    --region "$REGION_TYPE" || PATCH_STATUS=$?
 
 if [ $PATCH_STATUS -ne 0 ]; then
     abort_install "Bytecode patch verification failed (exit code $PATCH_STATUS). Check log above."
@@ -260,6 +271,15 @@ rm -rf "$MODPATH/framework" "$MODPATH/system" "$MODPATH/system_ext"
 if ! mv "$PUB_DIR" "$MODPATH/framework"; then
     rm -rf "$PUB_DIR"
     abort_install "Failed to publish framework directory into module."
+fi
+
+# Publish machine-readable patcher vector report atomically if emitted by Main.java
+if [ -s "$STAGE_DIR/patch_report.json" ]; then
+    if cp -f "$STAGE_DIR/patch_report.json" "$MODPATH/patch_report.json.tmp.$$" 2>/dev/null; then
+        set_perm "$MODPATH/patch_report.json.tmp.$$" 0 0 0644
+        mv -f "$MODPATH/patch_report.json.tmp.$$" "$MODPATH/patch_report.json" 2>/dev/null || \
+            rm -f "$MODPATH/patch_report.json.tmp.$$" 2>/dev/null
+    fi
 fi
 
 # Initialize default FCM dynamic filter config if not existing
@@ -331,14 +351,15 @@ fi
 
 # 7.6 Backup PowerKeeper stock configuration at install time
 if command -v content >/dev/null 2>&1 && [ "$(getprop sys.boot_completed)" = "1" ]; then
-    _has_pk_gms=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=' | head -n1)
+    _has_pk_gms=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=' | head -n1 || true)
     if [ "$ROM_REGION" = "cn" ] || [ -n "$_has_pk_gms" ]; then
         ui_print "- Backing up stock PowerKeeper configuration..."
         STOCK_CONF="$MODPATH/stock_settings.conf"
-        if command -v ensure_powerkeeper_backup >/dev/null 2>&1; then
-            ensure_powerkeeper_backup "$STOCK_CONF"
+        if command -v ensure_powerkeeper_backup >/dev/null 2>&1 && ensure_powerkeeper_backup "$STOCK_CONF"; then
+            ui_print "- [PASS] PowerKeeper stock configuration backed up."
+        else
+            ui_print "- [WARN] PowerKeeper backup skipped (provider unavailable); will retry at boot."
         fi
-        ui_print "- [PASS] PowerKeeper stock configuration backed up."
     fi
 fi
 
@@ -379,6 +400,16 @@ fi
 if [ -d "$MODPATH/webroot" ]; then
     set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
     [ -f "$MODPATH/webroot/cgi-bin/exec" ] && set_perm "$MODPATH/webroot/cgi-bin/exec" 0 0 0755
+fi
+
+# Ensure hardlinked AOT cache archive inodes retain dalvikcache_data_file context
+# (post-fs-data.sh -> restore_aot_cache also re-enforces this on every boot).
+if [ -d "$MODPATH/cache" ]; then
+    for _aot_f in "$MODPATH"/cache/*/*; do
+        [ -f "$_aot_f" ] || continue
+        case "${_aot_f##*/}" in .*) continue ;; esac
+        set_perm "$_aot_f" 0 0 0644 "u:object_r:dalvikcache_data_file:s0"
+    done
 fi
 
 # Clean up staging directory

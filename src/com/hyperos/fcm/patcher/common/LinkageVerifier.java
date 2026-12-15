@@ -1,7 +1,7 @@
 package com.hyperos.fcm.patcher.common;
 
 import com.android.tools.smali.dexlib2.DexFileFactory;
-import com.android.tools.smali.dexlib2.Opcodes;
+import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.Field;
@@ -50,7 +50,7 @@ public class LinkageVerifier {
 
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(jarFile, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(jarFile, null);
 
             Set<String> definedClasses = new HashSet<>();
             Set<String> definedMethods = new HashSet<>();
@@ -73,6 +73,7 @@ public class LinkageVerifier {
                 int methodCount = df.getMethodSection().size();
                 int fieldCount = df.getFieldSection().size();
                 int typeCount = df.getTypeSection().size();
+                int protoCount = df.getProtoSection().size();
                 if (methodCount > 65535) {
                     violations.add("TABLE OVERFLOW in " + entryName + ": method section size ("
                         + methodCount + ") exceeds Dalvik 16-bit limit (65535)");
@@ -84,6 +85,10 @@ public class LinkageVerifier {
                 if (typeCount > 65535) {
                     violations.add("TABLE OVERFLOW in " + entryName + ": type section size ("
                         + typeCount + ") exceeds Dalvik 16-bit limit (65535)");
+                }
+                if (protoCount > 65535) {
+                    violations.add("TABLE OVERFLOW in " + entryName + ": proto section size ("
+                        + protoCount + ") exceeds Dalvik 16-bit limit (65535)");
                 }
 
                 for (ClassDef cd : df.getClasses()) {
@@ -122,27 +127,39 @@ public class LinkageVerifier {
                         if (m.getImplementation() == null) continue;
 
                         int maxReg = m.getImplementation().getRegisterCount();
+                        int insSize = DexUtils.paramRegCount(m);
+                        if (insSize > maxReg) {
+                            violations.add("REGISTER FRAME UNDERFLOW in " + cd.getType() + "->" + m.getName()
+                                + ": ins_size (" + insSize + ") > registerCount (" + maxReg + ")");
+                        }
                         for (Instruction ins : m.getImplementation().getInstructions()) {
-                            // Verify register operand bounds against allocated code item registerCount
+                            Opcode op = ins.getOpcode();
+                            // Verify register operand bounds against allocated code item registerCount (including wide pairs)
                             if (ins instanceof OneRegisterInstruction) {
                                 int rA = ((OneRegisterInstruction) ins).getRegisterA();
-                                if (rA >= maxReg) {
+                                int topA = isWideRegA(op) ? (rA + 1) : rA;
+                                if (topA >= maxReg) {
                                     violations.add("REGISTER OVERFLOW in " + cd.getType() + "->" + m.getName()
-                                        + ": register v" + rA + " >= registerCount (" + maxReg + ")");
+                                        + ": register v" + rA + (topA != rA ? "..v" + topA : "")
+                                        + " >= registerCount (" + maxReg + ")");
                                 }
                             }
                             if (ins instanceof TwoRegisterInstruction) {
                                 int rB = ((TwoRegisterInstruction) ins).getRegisterB();
-                                if (rB >= maxReg) {
+                                int topB = isWideRegB(op) ? (rB + 1) : rB;
+                                if (topB >= maxReg) {
                                     violations.add("REGISTER OVERFLOW in " + cd.getType() + "->" + m.getName()
-                                        + ": register v" + rB + " >= registerCount (" + maxReg + ")");
+                                        + ": register v" + rB + (topB != rB ? "..v" + topB : "")
+                                        + " >= registerCount (" + maxReg + ")");
                                 }
                             }
                             if (ins instanceof ThreeRegisterInstruction) {
                                 int rC = ((ThreeRegisterInstruction) ins).getRegisterC();
-                                if (rC >= maxReg) {
+                                int topC = isWideRegC(op) ? (rC + 1) : rC;
+                                if (topC >= maxReg) {
                                     violations.add("REGISTER OVERFLOW in " + cd.getType() + "->" + m.getName()
-                                        + ": register v" + rC + " >= registerCount (" + maxReg + ")");
+                                        + ": register v" + rC + (topC != rC ? "..v" + topC : "")
+                                        + " >= registerCount (" + maxReg + ")");
                                 }
                             }
                             if (ins instanceof FiveRegisterInstruction) {
@@ -257,7 +274,7 @@ public class LinkageVerifier {
         if (jarFile == null || !jarFile.exists()) return duplicates;
         try {
             MultiDexContainer<? extends DexBackedDexFile> container =
-                DexFileFactory.loadDexContainer(jarFile, Opcodes.getDefault());
+                DexFileFactory.loadDexContainer(jarFile, null);
             Map<String, String> seen = new HashMap<>();
             for (String entryName : container.getDexEntryNames()) {
                 MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry = container.getEntry(entryName);
@@ -277,5 +294,148 @@ public class LinkageVerifier {
         if (type == null || targetPrefix == null) return false;
         String cleanPrefix = targetPrefix.endsWith(";") ? targetPrefix.substring(0, targetPrefix.length() - 1) : targetPrefix;
         return type.equals(cleanPrefix + ";") || type.startsWith(cleanPrefix + "$");
+    }
+
+    private static boolean isWideRegA(Opcode op) {
+        if (op == null) return false;
+        switch (op) {
+            case MOVE_WIDE:
+            case MOVE_WIDE_FROM16:
+            case MOVE_WIDE_16:
+            case MOVE_RESULT_WIDE:
+            case RETURN_WIDE:
+            case CONST_WIDE_16:
+            case CONST_WIDE_32:
+            case CONST_WIDE:
+            case CONST_WIDE_HIGH16:
+            case AGET_WIDE:
+            case APUT_WIDE:
+            case IGET_WIDE:
+            case IPUT_WIDE:
+            case SGET_WIDE:
+            case SPUT_WIDE:
+            case NEG_LONG:
+            case NOT_LONG:
+            case NEG_DOUBLE:
+            case INT_TO_LONG:
+            case INT_TO_DOUBLE:
+            case FLOAT_TO_LONG:
+            case FLOAT_TO_DOUBLE:
+            case LONG_TO_DOUBLE:
+            case DOUBLE_TO_LONG:
+            case ADD_LONG:
+            case SUB_LONG:
+            case MUL_LONG:
+            case DIV_LONG:
+            case REM_LONG:
+            case AND_LONG:
+            case OR_LONG:
+            case XOR_LONG:
+            case SHL_LONG:
+            case SHR_LONG:
+            case USHR_LONG:
+            case ADD_DOUBLE:
+            case SUB_DOUBLE:
+            case MUL_DOUBLE:
+            case DIV_DOUBLE:
+            case REM_DOUBLE:
+            case ADD_LONG_2ADDR:
+            case SUB_LONG_2ADDR:
+            case MUL_LONG_2ADDR:
+            case DIV_LONG_2ADDR:
+            case REM_LONG_2ADDR:
+            case AND_LONG_2ADDR:
+            case OR_LONG_2ADDR:
+            case XOR_LONG_2ADDR:
+            case SHL_LONG_2ADDR:
+            case SHR_LONG_2ADDR:
+            case USHR_LONG_2ADDR:
+            case ADD_DOUBLE_2ADDR:
+            case SUB_DOUBLE_2ADDR:
+            case MUL_DOUBLE_2ADDR:
+            case DIV_DOUBLE_2ADDR:
+            case REM_DOUBLE_2ADDR:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isWideRegB(Opcode op) {
+        if (op == null) return false;
+        switch (op) {
+            case MOVE_WIDE:
+            case MOVE_WIDE_FROM16:
+            case MOVE_WIDE_16:
+            case CMPL_DOUBLE:
+            case CMPG_DOUBLE:
+            case CMP_LONG:
+            case NEG_LONG:
+            case NOT_LONG:
+            case NEG_DOUBLE:
+            case LONG_TO_INT:
+            case LONG_TO_FLOAT:
+            case LONG_TO_DOUBLE:
+            case DOUBLE_TO_INT:
+            case DOUBLE_TO_FLOAT:
+            case DOUBLE_TO_LONG:
+            case ADD_LONG:
+            case SUB_LONG:
+            case MUL_LONG:
+            case DIV_LONG:
+            case REM_LONG:
+            case AND_LONG:
+            case OR_LONG:
+            case XOR_LONG:
+            case SHL_LONG:
+            case SHR_LONG:
+            case USHR_LONG:
+            case ADD_DOUBLE:
+            case SUB_DOUBLE:
+            case MUL_DOUBLE:
+            case DIV_DOUBLE:
+            case REM_DOUBLE:
+            case ADD_LONG_2ADDR:
+            case SUB_LONG_2ADDR:
+            case MUL_LONG_2ADDR:
+            case DIV_LONG_2ADDR:
+            case REM_LONG_2ADDR:
+            case AND_LONG_2ADDR:
+            case OR_LONG_2ADDR:
+            case XOR_LONG_2ADDR:
+            case ADD_DOUBLE_2ADDR:
+            case SUB_DOUBLE_2ADDR:
+            case MUL_DOUBLE_2ADDR:
+            case DIV_DOUBLE_2ADDR:
+            case REM_DOUBLE_2ADDR:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isWideRegC(Opcode op) {
+        if (op == null) return false;
+        switch (op) {
+            case CMPL_DOUBLE:
+            case CMPG_DOUBLE:
+            case CMP_LONG:
+            case ADD_LONG:
+            case SUB_LONG:
+            case MUL_LONG:
+            case DIV_LONG:
+            case REM_LONG:
+            case AND_LONG:
+            case OR_LONG:
+            case XOR_LONG:
+            case ADD_DOUBLE:
+            case SUB_DOUBLE:
+            case MUL_DOUBLE:
+            case DIV_DOUBLE:
+            case REM_DOUBLE:
+                return true;
+            default:
+                return false;
+        }
     }
 }

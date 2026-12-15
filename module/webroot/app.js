@@ -38,6 +38,15 @@
         try { return localStorage.getItem(key); } catch (e) { return null; }
     }
 
+    function escapeHtml(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     async function loadJson(path) {
         const res = await fetch(path, { cache: 'no-cache' });
         if (!res.ok) throw new Error(path + ': HTTP ' + res.status);
@@ -48,7 +57,7 @@
     async function loadDict(code) {
         if (!code) return null;
         if (!DICT[code]) {
-            const cached = restore('fcm_lang_' + code);
+            const cached = restore('fcm_lang_v2_' + code);
             if (cached) {
                 try {
                     DICT[code] = JSON.parse(cached);
@@ -58,7 +67,7 @@
         try {
             const data = await loadJson('lang/' + code + '.json');
             DICT[code] = data;
-            store('fcm_lang_' + code, JSON.stringify(data));
+            store('fcm_lang_v2_' + code, JSON.stringify(data));
             return data;
         } catch (e) {
             if (DICT[code]) return DICT[code];
@@ -71,7 +80,7 @@
         LANG = detectLang();
         ['en', LANG].forEach(code => {
             if (!code || DICT[code]) return;
-            const cached = restore('fcm_lang_' + code);
+            const cached = restore('fcm_lang_v2_' + code);
             if (cached) {
                 try { DICT[code] = JSON.parse(cached); } catch (e) {}
             }
@@ -94,7 +103,7 @@
 
     function detectLang() {
         const saved = restore(LANG_KEY);
-        if (saved && (LANGS.some(l => l.code === saved) || restore('fcm_lang_' + saved))) return saved;
+        if (saved && (LANGS.some(l => l.code === saved) || restore('fcm_lang_v2_' + saved))) return saved;
         const nav = (navigator.language || navigator.userLanguage || 'en').toLowerCase();
         const exact = LANGS.find(l => nav === l.code.toLowerCase());
         const base = LANGS.find(l => nav.split('-')[0] === l.code.toLowerCase());
@@ -104,14 +113,25 @@
     function renderLangOptions() {
         const sel = document.getElementById('langSelect');
         if (!sel) return;
-        sel.innerHTML = LANGS.map(l =>
-            '<option value="' + l.code + '">' + l.name + '</option>').join('');
+        sel.textContent = '';
+        LANGS.forEach(l => {
+            const opt = document.createElement('option');
+            opt.value = l.code;
+            opt.textContent = l.name;
+            sel.appendChild(opt);
+        });
         sel.value = LANG;
+    }
+
+    function stripLeadingEmoji(str) {
+        if (!str) return '';
+        return str.replace(/^(?:[\u2600-\u27BF\u2B00-\u2BFF\u21BA\u21BB\u{1F000}-\u{1FAFF}\uFE0E\uFE0F\u200D])+\s*/u, '');
     }
 
     function applyI18n() {
         document.querySelectorAll('[data-i18n]').forEach(el => {
-            el.textContent = t(el.getAttribute('data-i18n'));
+            const val = t(el.getAttribute('data-i18n'));
+            el.textContent = el.hasAttribute('data-strip-emoji') ? stripLeadingEmoji(val) : val;
         });
         document.querySelectorAll('[data-i18n-html]').forEach(el => {
             el.innerHTML = t(el.getAttribute('data-i18n-html'));
@@ -130,7 +150,7 @@
         store(LANG_KEY, code);
         // Instant 0ms apply from memory or localStorage cache if available
         if (!DICT[code]) {
-            const cached = restore('fcm_lang_' + code);
+            const cached = restore('fcm_lang_v2_' + code);
             if (cached) {
                 try { DICT[code] = JSON.parse(cached); } catch (e) {}
             }
@@ -139,23 +159,27 @@
             applyI18n();
             updateModeUI();
             updateKeepUI();
+            updateUnfoldUI();
             updateSoundFixUI();
             updateChannelSyncUI();
             if (currentGmsParity) updateGmsParityUI(currentGmsParity);
             if (romState) renderRomStatus();
             if (installedApps.length) filterApps();
             renderNotif();
+            if (lastDiagData) renderDiagnostics(lastDiagData);
         }
         await loadDict(code);
         applyI18n();
         updateModeUI();
         updateKeepUI();
+        updateUnfoldUI();
         updateSoundFixUI();
         updateChannelSyncUI();
         if (currentGmsParity) updateGmsParityUI(currentGmsParity);
-        if (installedApps.length) filterApps(); else loadStatus();
+        if (installedApps.length) filterApps(); else if (!isLoadingApps) loadStatus();
         renderRomStatus();
         renderNotif();
+        if (lastDiagData) renderDiagnostics(lastDiagData);
     }
 
     async function initI18n() {
@@ -184,8 +208,8 @@
      * ====================================================================== */
     let romState = null;
 
-    function showRomSkeleton() {
-        if (romState) {
+    function showRomSkeleton(force) {
+        if (romState && !force) {
             const badge = document.getElementById('romBadge');
             if (badge && romState.state === 'running') {
                 badge.className = 'status-pill status-running';
@@ -194,6 +218,13 @@
             return;
         }
         const badge = document.getElementById('romBadge');
+        if (romState && force) {
+            if (badge) {
+                badge.className = 'status-pill status-running';
+                badge.textContent = t('rom.state.checking');
+            }
+            return;
+        }
         const cur = document.getElementById('romCurrent');
         const stored = document.getElementById('romStored');
         const live = document.getElementById('romLive');
@@ -208,13 +239,13 @@
         if (hint) hint.innerHTML = '<span class="skeleton skeleton-text" style="width: 65%; height: 11px;"></span>';
     }
 
-    async function refreshRomStatus() {
-        showRomSkeleton();
+    async function refreshRomStatus(isManual) {
+        showRomSkeleton(!!isManual);
         const res = await execAction('repatch_status');
         if (res.data && res.data.state) {
             romState = res.data;
             saveStateCache({ rom_state: romState });
-        } else {
+        } else if (!romState) {
             romState = null;
         }
         renderRomStatus();
@@ -224,13 +255,23 @@
         const badge = document.getElementById('romBadge');
         const hint = document.getElementById('romHint');
         const btn = document.getElementById('btnRepatch');
+        const romActions = document.getElementById('romActions');
+        const setRepatchLabel = (label) => {
+            const span = btn.querySelector('span');
+            if (span) span.textContent = label;
+            else btn.textContent = label;
+        };
+        const setRepatchVisible = (visible) => {
+            btn.style.display = visible ? '' : 'none';
+            if (romActions) romActions.classList.toggle('single-col', !visible);
+        };
         if (!badge || !hint || !btn) return;
 
         if (!romState) {
             badge.textContent = t('rom.state.checking');
             badge.className = 'status-pill status-stopped';
-            hint.innerHTML = t('rom.hint.unavailable');
-            btn.style.display = 'none';
+            hint.innerHTML = escapeHtml(t('rom.hint.unavailable'));
+            setRepatchVisible(false);
             return;
         }
 
@@ -240,26 +281,40 @@
             romState.active === 'yes' ? t('rom.live.patched') :
             romState.active === 'partial' ? t('rom.live.partial') : t('rom.live.stock');
 
-        const state = romState.state;
+        const knownStates = new Set(['checking', 'ok', 'pending', 'running', 'failed', 'reboot', 'inactive']);
+        const state = knownStates.has(romState.state) ? romState.state : 'failed';
         badge.textContent = t('rom.state.' + state);
         badge.className = 'status-pill ' + (
             state === 'ok' ? 'status-running' :
             state === 'failed' ? 'status-stopped' : 'status-warn'
         );
+        const safeLast = romState.last ? escapeHtml(romState.last) : '';
+        const safeConflicts = romState.conflicts ? escapeHtml(romState.conflicts) : '';
         hint.innerHTML = t('rom.hint.' + state) + (
-            state === 'failed' && romState.last ? '<br><code>' + romState.last + '</code>' : ''
+            state === 'failed' && safeLast ? '<br><code>' + safeLast + '</code>' : ''
         ) + (
-            romState.conflicts ? '<br>' + t('rom.hint.conflicts', { mods: romState.conflicts }) : ''
+            safeConflicts ? '<br>' + t('rom.hint.conflicts', { mods: safeConflicts }) : ''
         );
 
         if (state === 'reboot') {
-            btn.style.display = '';
-            btn.textContent = t('rom.reboot');
-            btn.onclick = () => execAction('reboot');
+            setRepatchVisible(true);
+            btn.disabled = false;
+            setRepatchLabel(t('rom.reboot'));
+            btn.onclick = async () => {
+                if (btn.disabled) return;
+                btn.disabled = true;
+                showToast(t('rom.reboot') + '…');
+                const res = await execAction('reboot');
+                if (!res || !res.success) {
+                    btn.disabled = false;
+                    showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Reboot failed'));
+                }
+            };
         } else {
-            btn.textContent = t('rom.repatch');
+            btn.disabled = false;
+            setRepatchLabel(t('rom.repatch'));
             btn.onclick = runRepatch;
-            btn.style.display = (state === 'pending' || state === 'failed') ? '' : 'none';
+            setRepatchVisible(state === 'pending' || state === 'failed');
         }
     }
 
@@ -359,25 +414,46 @@
         showToast(`${title}: ${statusText}`);
     }
 
+    let soundFeatureQueue = new Map();
+    let soundFeatureSaveInProgress = false;
+
     async function toggleSoundFeature(featureName, isEnabled) {
+        soundFeatures[featureName] = !!isEnabled;
+        soundFeatureQueue.set(featureName, !!isEnabled);
+        if (soundFeatureSaveInProgress) return;
+
+        soundFeatureSaveInProgress = true;
         try {
-            const res = await execAction('set_sound_feature', { feature: featureName, enabled: isEnabled });
-            if (res && res.success && res.data) {
-                updateSoundFixUI(res.data.active, res.data.has_backup ?? true, res.data.features);
-                saveStateCache();
-                const soundTitles = {
-                    'miui_cooldown': t('sound.feat.miui_cooldown'),
-                    'android15_cooldown': t('sound.feat.android15_cooldown'),
-                    'offbody_mute': t('sound.feat.offbody')
-                };
-                showSwitchToast(soundTitles[featureName] || featureName, isEnabled);
-            } else {
-                showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
-                loadStatus();
+            while (soundFeatureQueue.size > 0) {
+                const nextEntry = soundFeatureQueue.entries().next().value;
+                const feat = nextEntry[0];
+                const enabled = nextEntry[1];
+                soundFeatureQueue.delete(feat);
+
+                const res = await execAction('set_sound_feature', { feature: feat, enabled: enabled });
+                if (res && res.success && res.data) {
+                    if (soundFeatureQueue.size === 0) {
+                        updateSoundFixUI(res.data.active, res.data.has_backup ?? true, res.data.features);
+                        saveStateCache();
+                        const soundTitles = {
+                            'miui_cooldown': t('sound.feat.miui_cooldown'),
+                            'android15_cooldown': t('sound.feat.android15_cooldown'),
+                            'offbody_mute': t('sound.feat.offbody')
+                        };
+                        showSwitchToast(soundTitles[feat] || feat, enabled);
+                    }
+                } else {
+                    soundFeatureQueue.clear();
+                    showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                    await loadSoundFixStatus();
+                }
             }
         } catch (e) {
+            soundFeatureQueue.clear();
             showToast(t('alert.saveError') + e.message);
-            loadStatus();
+            await loadSoundFixStatus();
+        } finally {
+            soundFeatureSaveInProgress = false;
         }
     }
 
@@ -386,7 +462,7 @@
         if (btn) {
             btn.disabled = true;
             btn.style.opacity = '0.7';
-            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + t('sound.btn.apply');
+            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + escapeHtml(stripLeadingEmoji(t('sound.btn.apply')));
         }
         await new Promise(r => setTimeout(r, 40));
         try {
@@ -406,21 +482,21 @@
                     });
                     saveStateCache();
                 } else {
-                    loadStatus();
+                    await loadSoundFixStatus();
                 }
             } else {
                 showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
-                loadStatus();
+                await loadSoundFixStatus();
             }
         } catch (e) {
             showToast(t('alert.saveError') + e.message);
-            loadStatus();
+            await loadSoundFixStatus();
         } finally {
             if (btn) {
                 btn.disabled = false;
-                btn.style.opacity = '1';
-                btn.innerHTML = t('sound.btn.apply');
+                btn.textContent = stripLeadingEmoji(t('sound.btn.apply'));
             }
+            updateSoundFixUI();
         }
     }
 
@@ -429,7 +505,7 @@
         if (btn) {
             btn.disabled = true;
             btn.style.opacity = '0.7';
-            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + t('sound.btn.restore');
+            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + escapeHtml(stripLeadingEmoji(t('sound.btn.restore')));
         }
         await new Promise(r => setTimeout(r, 40));
         try {
@@ -444,26 +520,27 @@
                     });
                     updateAlertFixUI(res.data.alert_fix || {
                         group_alert_fix: false,
-                        anti_mute_update: true,
+                        anti_mute_update: false,
                         unthrottle_alert: false
                     });
                     saveStateCache();
                 } else {
-                    loadStatus();
+                    await loadSoundFixStatus();
                 }
             } else {
                 showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
-                loadStatus();
+                await loadSoundFixStatus();
             }
         } catch (e) {
             showToast(t('alert.saveError') + e.message);
-            loadStatus();
+            await loadSoundFixStatus();
         } finally {
             if (btn) {
                 btn.disabled = false;
                 btn.style.opacity = '1';
-                btn.innerHTML = t('sound.btn.restore');
+                btn.textContent = stripLeadingEmoji(t('sound.btn.restore'));
             }
+            updateSoundFixUI();
         }
     }
 
@@ -585,6 +662,7 @@
 
     let pkGmsSaveInProgress = false;
     let pkGmsSavePending = false;
+    let pkGmsDesiredChecked = false;
 
     async function onTogglePkGmsSwitch(isChecked) {
         const switchPk = document.getElementById('switchPkGms');
@@ -600,6 +678,7 @@
             return;
         }
 
+        pkGmsDesiredChecked = !!isChecked;
         pkGmsSavePending = true;
         if (pkGmsSaveInProgress) return;
         pkGmsSaveInProgress = true;
@@ -615,25 +694,29 @@
         try {
             while (pkGmsSavePending) {
                 pkGmsSavePending = false;
-                const targetState = switchPk ? (switchPk.checked ? 'false' : 'true') : (isChecked ? 'false' : 'true');
+                const targetState = pkGmsDesiredChecked ? 'false' : 'true';
                 const res = await execAction('set_pk_gms', targetState);
 
                 if (res && res.success && res.data && res.data.powerkeeper_gms_control) {
                     currentPkCtrl = res.data.powerkeeper_gms_control;
-                    updateGmsParityUI({
-                        powerkeeper_gms_control: currentPkCtrl,
-                        boot_apply: currentPkBoot,
-                        v18_active: currentV18Active
-                    });
-                    saveStateCache();
-                    if (currentPkCtrl === 'false') {
-                        showToast(t('parity.toast.disarmed') || 'GMS Firewall disarmed ✓');
-                    } else {
-                        showToast(t('parity.toast.enabled') || 'GMS Firewall enabled');
+                    if (!pkGmsSavePending) {
+                        updateGmsParityUI({
+                            powerkeeper_gms_control: currentPkCtrl,
+                            boot_apply: currentPkBoot,
+                            v18_active: currentV18Active
+                        });
+                        saveStateCache();
+                        if (currentPkCtrl === 'false') {
+                            showToast(t('parity.toast.disarmed') || 'GMS Firewall disarmed');
+                        } else {
+                            showToast(t('parity.toast.enabled') || 'GMS Firewall enabled');
+                        }
                     }
                 } else {
-                    if (switchPk) switchPk.checked = (currentPkCtrl === 'false');
-                    showToast(t('parity.toast.error') || 'Failed to update firewall state');
+                    if (!pkGmsSavePending) {
+                        if (switchPk) switchPk.checked = (currentPkCtrl === 'false');
+                        showToast(t('parity.toast.error') || 'Failed to update firewall state');
+                    }
                 }
             }
         } catch (e) {
@@ -644,11 +727,17 @@
             pkGmsSaveInProgress = false;
             if (spinPk) spinPk.style.display = 'none';
             if (badgePk) badgePk.style.opacity = '1';
-            if (lblSwitchPk) lblSwitchPk.style.opacity = '1';
+            if (currentGmsParity) {
+                updateGmsParityUI(currentGmsParity);
+            } else if (lblSwitchPk) {
+                lblSwitchPk.style.opacity = (currentPkCtrl === 'global_na' || currentPkCtrl === 'unknown') ? '0.35' : '1';
+            }
         }
     }
 
     let pkGmsBootSaveInProgress = false;
+    let pkGmsBootSavePending = false;
+    let pkGmsBootDesiredChecked = true;
 
     async function onTogglePkGmsBoot(isChecked) {
         const switchPkBoot = document.getElementById('switchPkGmsBoot');
@@ -663,6 +752,8 @@
             return;
         }
 
+        pkGmsBootDesiredChecked = !!isChecked;
+        pkGmsBootSavePending = true;
         if (pkGmsBootSaveInProgress) return;
         pkGmsBootSaveInProgress = true;
 
@@ -673,41 +764,58 @@
         await new Promise(r => setTimeout(r, 50));
 
         try {
-            const targetState = isChecked ? 'true' : 'false';
-            const res = await execAction('set_pk_gms_boot', targetState);
+            while (pkGmsBootSavePending) {
+                pkGmsBootSavePending = false;
+                const targetState = pkGmsBootDesiredChecked ? 'true' : 'false';
+                const res = await execAction('set_pk_gms_boot', targetState);
 
-            if (res && res.success && res.data && res.data.boot_apply !== undefined) {
-                currentPkBoot = !!res.data.boot_apply;
-                if (res.data.powerkeeper_gms_control) {
-                    currentPkCtrl = res.data.powerkeeper_gms_control;
-                }
-                updateGmsParityUI({
-                    powerkeeper_gms_control: currentPkCtrl,
-                    boot_apply: currentPkBoot,
-                    v18_active: currentV18Active
-                });
-                saveStateCache();
-                if (currentPkBoot) {
-                    showToast(t('parity.toast.boot_enabled') || 'Apply on boot enabled ✓');
+                if (res && res.success && res.data && res.data.boot_apply !== undefined) {
+                    currentPkBoot = !!res.data.boot_apply;
+                    if (res.data.powerkeeper_gms_control && res.data.powerkeeper_gms_control !== 'unknown') {
+                        currentPkCtrl = res.data.powerkeeper_gms_control;
+                    }
+                    if (!pkGmsBootSavePending) {
+                        updateGmsParityUI({
+                            powerkeeper_gms_control: currentPkCtrl,
+                            boot_apply: currentPkBoot,
+                            v18_active: currentV18Active
+                        });
+                        saveStateCache();
+                        if (currentPkBoot) {
+                            showToast(t('parity.toast.boot_enabled') || 'Apply on boot enabled');
+                        } else {
+                            showToast(t('parity.toast.boot_disabled') || 'Apply on boot disabled');
+                        }
+                    }
                 } else {
-                    showToast(t('parity.toast.boot_disabled') || 'Apply on boot disabled');
+                    if (!pkGmsBootSavePending) {
+                        if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
+                        showToast(t('parity.toast.error') || 'Failed to update boot apply state');
+                    }
                 }
-            } else {
-                if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
-                showToast(t('parity.toast.error') || 'Failed to update boot apply state');
             }
         } catch (e) {
+            pkGmsBootSavePending = false;
             if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
             showToast(t('parity.toast.error') || 'Failed to update boot apply state');
         } finally {
             pkGmsBootSaveInProgress = false;
             if (spinPkBoot) spinPkBoot.style.display = 'none';
-            if (lblSwitchPkBoot) lblSwitchPkBoot.style.opacity = '1';
+            if (currentGmsParity) {
+                updateGmsParityUI(currentGmsParity);
+            } else if (lblSwitchPkBoot) {
+                lblSwitchPkBoot.style.opacity = (currentPkCtrl === 'global_na' || currentPkCtrl === 'unknown') ? '0.35' : '1';
+            }
         }
     }
 
+    let lastAlertFixFeature = null;
+    let lastAlertFixEnabled = false;
+
     async function toggleAlertFix(feature, isEnabled) {
         alertFixConfig[feature] = isEnabled;
+        lastAlertFixFeature = feature;
+        lastAlertFixEnabled = isEnabled;
         alertFixSavePending = true;
         if (alertFixSaveInProgress) return;
 
@@ -721,7 +829,7 @@
                 if (!res || !res.success) {
                     if (!alertFixSavePending) {
                         showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
-                        await loadStatus();
+                        await loadSoundFixStatus();
                     }
                     continue;
                 }
@@ -734,12 +842,13 @@
                         'group_alert_fix': t('sound.feat.group_alert'),
                         'unthrottle_alert': t('sound.feat.unthrottle_alert')
                     };
-                    showSwitchToast(alertTitles[feature] || feature, isEnabled);
+                    showSwitchToast(alertTitles[lastAlertFixFeature] || lastAlertFixFeature, lastAlertFixEnabled);
                 }
             }
         } catch (e) {
             alertFixSavePending = false;
             showToast(t('alert.saveError') + e.message);
+            await loadSoundFixStatus();
         } finally {
             alertFixSaveInProgress = false;
         }
@@ -787,19 +896,14 @@
         }
     }
 
-    async function loadChannelSyncConfig() {
-        try {
-            const res = await execAction('get_channel_sync_config');
-            if (res && res.success && res.data) {
-                updateChannelSyncUI(res.data);
-                saveStateCache();
-            }
-        } catch (e) {
-            console.warn('Failed to load channel sync config:', e);
-        }
-    }
+    let lastChannelSyncFeature = null;
+    let lastChannelSyncEnabled = false;
 
     async function updateChannelSyncConfig(changedFeature, isEnabled) {
+        if (changedFeature) {
+            lastChannelSyncFeature = changedFeature;
+            lastChannelSyncEnabled = !!isEnabled;
+        }
         channelSyncSavePending = true;
         if (channelSyncSaveInProgress) return;
 
@@ -833,7 +937,7 @@
                 if (!channelSyncSavePending) {
                     updateChannelSyncUI(channelSyncConfig);
                     saveStateCache();
-                    if (changedFeature) {
+                    if (lastChannelSyncFeature) {
                         const syncTitles = {
                             'auto_sync_boot': t('sync.feat.boot'),
                             'sync_sound': t('sync.feat.sound'),
@@ -841,7 +945,7 @@
                             'sync_lockscreen': t('sync.feat.lockscreen'),
                             'sync_float': t('sync.feat.float')
                         };
-                        showSwitchToast(syncTitles[changedFeature] || changedFeature, isEnabled);
+                        showSwitchToast(syncTitles[lastChannelSyncFeature] || lastChannelSyncFeature, lastChannelSyncEnabled);
                     } else {
                         showToast(t('sync.toast.saved'));
                     }
@@ -856,16 +960,20 @@
         }
     }
 
-    async function triggerChannelSync() {
-        const btn = document.getElementById('btnRunSync');
-        if (btn) {
-            btn.disabled = true;
-            btn.style.opacity = '0.7';
-            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + (t('sync.toast.started') || 'Syncing Channels…');
+    async function triggerChannelSync(force) {
+        const isForce = !!force;
+        const btnRun = document.getElementById('btnRunSync');
+        const btnForce = document.getElementById('btnForceSync');
+        const activeBtn = isForce ? btnForce : btnRun;
+        if (btnRun) btnRun.disabled = true;
+        if (btnForce) btnForce.disabled = true;
+        if (activeBtn) {
+            activeBtn.style.opacity = '0.7';
+            activeBtn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + escapeHtml(t('sync.toast.started') || 'Syncing Channels…');
         }
         await new Promise(r => setTimeout(r, 40));
         try {
-            const res = await execAction('run_channel_sync');
+            const res = await execAction('run_channel_sync', { force: isForce });
             if (res && res.success) {
                 const total = (res.data && res.data.total !== undefined) ? res.data.total : 0;
                 const synced = (res.data && res.data.synced !== undefined) ? res.data.synced : 0;
@@ -880,10 +988,15 @@
         } catch (e) {
             showToast(t('alert.saveError') + e.message);
         } finally {
-            if (btn) {
-                btn.disabled = false;
-                btn.style.opacity = '1';
-                btn.innerHTML = t('sync.btn.run');
+            if (btnRun) {
+                btnRun.disabled = false;
+                btnRun.style.opacity = '1';
+                btnRun.textContent = stripLeadingEmoji(t('sync.btn.run'));
+            }
+            if (btnForce) {
+                btnForce.disabled = false;
+                btnForce.style.opacity = '1';
+                btnForce.textContent = stripLeadingEmoji(t('sync.btn.force'));
             }
         }
     }
@@ -898,9 +1011,10 @@
 
         return new Promise((resolve) => {
             const cbName = 'fcm_cb_' + Date.now() + '_' + (cbCounter++);
+            const escapedAction = String(action || '').replace(/'/g, "'\\''");
             const jsonPayload = payload ? (typeof payload === 'string' ? payload : JSON.stringify(payload)) : '';
             const escapedPayload = jsonPayload.replace(/'/g, "'\\''");
-            const cmd = `sh /data/adb/modules/fcm_notification_fix/webroot/cgi-bin/exec '${action}' '${escapedPayload}' 2>/dev/null`;
+            const cmd = `sh /data/adb/modules/fcm_notification_fix/webroot/cgi-bin/exec '${escapedAction}' '${escapedPayload}'`;
 
             window[cbName] = function(errno, stdout, stderr) {
                 delete window[cbName];
@@ -976,11 +1090,11 @@
         const idx = pkg.lastIndexOf('.');
         let res;
         if (idx !== -1) {
-            const prefix = pkg.substring(0, idx + 1);
-            const name = pkg.substring(idx + 1);
+            const prefix = escapeHtml(pkg.substring(0, idx + 1));
+            const name = escapeHtml(pkg.substring(idx + 1));
             res = `<span class="app-pkg-prefix">${prefix}</span><span class="app-pkg-highlight">${name}</span>`;
         } else {
-            res = `<span class="app-pkg-highlight">${pkg}</span>`;
+            res = `<span class="app-pkg-highlight">${escapeHtml(pkg)}</span>`;
         }
         pkgFormatCache.set(pkg, res);
         return res;
@@ -1004,6 +1118,57 @@
     let keepApps = new Set();
     let savedKeepApps = new Set();
     let keepHookActive = null;
+    // Unimportant Notifications fold protection (Vector 21)
+    let unfoldMode = 'OFF';
+    let savedUnfoldMode = 'OFF';
+    let unfoldApps = new Set();
+    let savedUnfoldApps = new Set();
+    let unfoldHookActive = null;
+    // 15s post-C2DM wake grace window (Vector 9)
+    let wakeGraceEnabled = true;
+    let wakeGraceSaveInProgress = false;
+    let wakeGraceSavePending = false;
+    let wakeGraceDesired = true;
+    let dualUsers = [];
+    let lastPatchReport = null;
+
+    function updateWakeGraceUI() {
+        const sw = document.getElementById('switchWakeGrace');
+        if (sw) sw.checked = !!wakeGraceEnabled;
+    }
+
+    async function onToggleWakeGrace(isChecked) {
+        wakeGraceDesired = !!isChecked;
+        wakeGraceSavePending = true;
+        if (wakeGraceSaveInProgress) return;
+        wakeGraceSaveInProgress = true;
+        try {
+            while (wakeGraceSavePending) {
+                wakeGraceSavePending = false;
+                const target = wakeGraceDesired;
+                const res = await execAction('set_wake_grace', { wake_grace: target });
+                if (res && res.success && res.data && res.data.wake_grace !== undefined) {
+                    wakeGraceEnabled = !!res.data.wake_grace;
+                    if (!wakeGraceSavePending) {
+                        updateWakeGraceUI();
+                        saveStateCache();
+                        showSwitchToast(t('parity.feat.grace'), wakeGraceEnabled);
+                    }
+                } else {
+                    if (!wakeGraceSavePending) {
+                        updateWakeGraceUI();
+                        showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                    }
+                }
+            }
+        } catch (e) {
+            wakeGraceSavePending = false;
+            updateWakeGraceUI();
+            showToast(t('alert.saveError') + e.message);
+        } finally {
+            wakeGraceSaveInProgress = false;
+        }
+    }
 
     function setsDiffer(a, b) {
         if (a.size !== b.size) return true;
@@ -1046,6 +1211,10 @@
             isDirty = true;
         }
 
+        if (!isDirty && (unfoldMode !== savedUnfoldMode || setsDiffer(unfoldApps, savedUnfoldApps))) {
+            isDirty = true;
+        }
+
         const saveBar = document.getElementById('saveBar');
         if (saveBar) {
             if (isDirty) {
@@ -1057,8 +1226,28 @@
         return isDirty;
     }
 
+    function discardDraftChanges() {
+        currentMode = savedMode || 'ALL';
+        selectedApps = new Set(savedApps);
+        fsiApps = new Set(savedFsiApps);
+        keepMode = savedKeepMode;
+        keepApps = new Set(savedKeepApps);
+        unfoldMode = savedUnfoldMode;
+        unfoldApps = new Set(savedUnfoldApps);
+        updateModeUI();
+        updateKeepUI();
+        updateUnfoldUI();
+        filterApps();
+        document.querySelectorAll('#appList .slider').forEach(slider => {
+            slider.className = 'slider ' + (currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : ''));
+        });
+        checkDraftChanges();
+        showToast(t('save.discarded'));
+    }
+
     // Persistent State Cache (Instant 0ms UI Hydration)
     const CACHE_KEY = 'fcm_ui_cache_v2';
+    const CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
     function saveStateCache(extra) {
         try {
@@ -1070,6 +1259,10 @@
                 keep_mode: savedKeepMode,
                 keep_packages: Array.from(savedKeepApps),
                 keep_hook_active: keepHookActive,
+                unfold_mode: savedUnfoldMode,
+                unfold_packages: Array.from(savedUnfoldApps),
+                unfold_hook_active: unfoldHookActive,
+                wake_grace: wakeGraceEnabled,
                 installed: installedApps,
                 stopped: Array.from(stoppedApps),
                 sound_active: soundFixActive,
@@ -1091,6 +1284,9 @@
             const raw = restore(CACHE_KEY);
             if (!raw) return;
             const cache = JSON.parse(raw);
+            if (cache.ts && (Date.now() - Number(cache.ts)) > CACHE_MAX_AGE_MS) {
+                return;
+            }
             if (cache.mode) {
                 savedMode = cache.mode;
                 currentMode = cache.mode;
@@ -1113,6 +1309,20 @@
             }
             if (cache.keep_hook_active !== undefined) {
                 keepHookActive = cache.keep_hook_active;
+            }
+            if (cache.unfold_mode) {
+                savedUnfoldMode = cache.unfold_mode;
+                unfoldMode = cache.unfold_mode;
+            }
+            if (Array.isArray(cache.unfold_packages)) {
+                savedUnfoldApps = new Set(cache.unfold_packages);
+                unfoldApps = new Set(cache.unfold_packages);
+            }
+            if (cache.unfold_hook_active !== undefined) {
+                unfoldHookActive = cache.unfold_hook_active;
+            }
+            if (cache.wake_grace !== undefined) {
+                wakeGraceEnabled = !!cache.wake_grace;
             }
             if (Array.isArray(cache.fsi_capable) && cache.fsi_capable.length) {
                 fsiCapableApps = new Set(cache.fsi_capable);
@@ -1150,6 +1360,9 @@
             }
 
             updateModeUI();
+            updateKeepUI();
+            updateUnfoldUI();
+            updateWakeGraceUI();
             updateSoundFixUI(soundFixActive, soundFixHasBackup, soundFeatures);
             updateChannelSyncUI(channelSyncConfig);
             updateAlertFixUI(alertFixConfig);
@@ -1169,35 +1382,6 @@
     let searchDebounceTimer = null;
     let sentinelObserver = null;
 
-    function getSkeletonAppListHtml(count = 6) {
-        const widths = [
-            { title: '62%', sub: '42%', badge: '42px' },
-            { title: '78%', sub: '50%', badge: '46px' },
-            { title: '55%', sub: '35%', badge: '40px' },
-            { title: '84%', sub: '48%', badge: '44px' },
-            { title: '68%', sub: '38%', badge: '42px' },
-            { title: '50%', sub: '30%', badge: '40px' }
-        ];
-        let html = '';
-        for (let i = 0; i < count; i++) {
-            const w = widths[i % widths.length];
-            html += `
-                <div class="skeleton-app-item">
-                    <div class="skeleton skeleton-icon"></div>
-                    <div class="skeleton-app-info">
-                        <span class="skeleton skeleton-text" style="width: ${w.title}; height: 13px;"></span>
-                        <span class="skeleton skeleton-text" style="width: ${w.sub}; height: 9px;"></span>
-                    </div>
-                    <div class="skeleton-app-actions">
-                        <span class="skeleton skeleton-pill" style="width: ${w.badge}; height: 16px;"></span>
-                        <span class="skeleton skeleton-switch"></span>
-                    </div>
-                </div>
-            `;
-        }
-        return html;
-    }
-
     async function loadStatus() {
         try {
             const res = await execAction('load_status');
@@ -1206,10 +1390,15 @@
             }
 
             const data = res.data;
+            // Preserve unsaved user edits if user interacted with cached UI before live status arrived
+            const hadDirtyDraft = (savedMode !== null) && checkDraftChanges();
+
             savedMode = (data.mode || 'ALL').toUpperCase();
-            currentMode = savedMode;
             savedApps = new Set(data.packages || []);
-            selectedApps = new Set(savedApps);
+            if (!hadDirtyDraft) {
+                currentMode = savedMode;
+                selectedApps = new Set(savedApps);
+            }
             installedApps = (data.installed || []).sort();
             isLoadingApps = false;
 
@@ -1229,23 +1418,55 @@
             }
             if (Array.isArray(data.fsi_packages)) {
                 savedFsiApps = new Set(data.fsi_packages);
-                fsiApps = new Set(data.fsi_packages);
+                if (!hadDirtyDraft) {
+                    fsiApps = new Set(data.fsi_packages);
+                }
                 for (const pkg of fsiApps) {
                     fsiCapableApps.add(pkg);
                 }
             }
             if (data.keep_mode) {
                 savedKeepMode = String(data.keep_mode).toUpperCase();
-                keepMode = savedKeepMode;
+                if (!hadDirtyDraft) {
+                    keepMode = savedKeepMode;
+                }
             }
             if (Array.isArray(data.keep_packages)) {
                 savedKeepApps = new Set(data.keep_packages);
-                keepApps = new Set(data.keep_packages);
+                if (!hadDirtyDraft) {
+                    keepApps = new Set(data.keep_packages);
+                }
             }
             if (data.v20_active !== undefined) {
                 keepHookActive = !!data.v20_active;
             }
+            if (data.unfold_mode) {
+                savedUnfoldMode = String(data.unfold_mode).toUpperCase();
+                if (!hadDirtyDraft) {
+                    unfoldMode = savedUnfoldMode;
+                }
+            }
+            if (Array.isArray(data.unfold_packages)) {
+                savedUnfoldApps = new Set(data.unfold_packages);
+                if (!hadDirtyDraft) {
+                    unfoldApps = new Set(data.unfold_packages);
+                }
+            }
+            if (data.v21_active !== undefined) {
+                unfoldHookActive = !!data.v21_active;
+            }
+            if (data.wake_grace !== undefined) {
+                wakeGraceEnabled = !!data.wake_grace;
+            }
+            if (Array.isArray(data.dual_users)) {
+                dualUsers = data.dual_users;
+            }
+            if (data.patch_report !== undefined) {
+                lastPatchReport = data.patch_report;
+            }
             updateKeepUI();
+            updateUnfoldUI();
+            updateWakeGraceUI();
             filterApps();
             checkDraftChanges();
             saveStateCache();
@@ -1257,7 +1478,7 @@
             isLoadingApps = false;
             if (!installedApps.length) {
                 document.getElementById('appList').innerHTML = 
-                    `<div style="text-align: center; color: var(--accent-rose); padding: 16px; font-size: 0.75rem;">${t('bridge.fail')}<br><small>${e.message}</small></div>`;
+                    `<div style="text-align: center; color: var(--accent-rose-text); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('bridge.fail'))}<br><small>${escapeHtml(e.message)}</small></div>`;
             }
         }
     }
@@ -1281,6 +1502,12 @@
                 updateStoppedBadgesInDOM();
                 updateFsiButtonsInDOM();
                 saveStateCache();
+            } else {
+                hasLoadedStoppedStatus = true;
+                hasLoadedFsiCapable = true;
+                updateCounts();
+                updateStoppedBadgesInDOM();
+                updateFsiButtonsInDOM();
             }
         } catch (e) {
             console.warn('Background stopped state fetch skipped:', e);
@@ -1314,9 +1541,10 @@
                 const isFsi = fsiApps.has(pkg);
                 if (!btn) {
                     const switchEl = actions.querySelector('.switch');
-                    const fsiTitle = fsiTitleFor(isFsi);
+                    const fsiTitle = escapeHtml(fsiTitleFor(isFsi));
+                    const safePkg = escapeHtml(pkg);
                     const tmp = document.createElement('div');
-                    tmp.innerHTML = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" data-fsi-pkg="${pkg}" title="${fsiTitle}" onclick="toggleFsi('${pkg}', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12" y2="18.01"/></svg></button>`;
+                    tmp.innerHTML = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" type="button" data-fsi-pkg="${safePkg}" title="${fsiTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/></svg></button>`;
                     if (switchEl) {
                         actions.insertBefore(tmp.firstElementChild, switchEl);
                     } else {
@@ -1335,8 +1563,8 @@
     function setMode(mode) {
         currentMode = mode;
         updateModeUI();
-        // Update slider colors dynamically
-        document.querySelectorAll('.slider').forEach(slider => {
+        // Update slider colors dynamically for package list switches only
+        document.querySelectorAll('#appList .slider').forEach(slider => {
             slider.className = 'slider ' + (currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : ''));
         });
         checkDraftChanges();
@@ -1344,14 +1572,16 @@
 
     function setViewFilter(filter) {
         viewFilter = filter;
-        document.querySelectorAll('.filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app'));
+        document.querySelectorAll('.filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'fsi-app'));
         
         const tabEl = document.getElementById(
             filter === 'ALL' ? 'tabFilterAll' :
             filter === 'ENABLED' ? 'tabFilterEnabled' :
             filter === 'DISABLED' ? 'tabFilterDisabled' :
             filter === 'ACTIVE' ? 'tabFilterActive' :
-            filter === 'STOPPED' ? 'tabFilterStopped' : 'tabFilterAll'
+            filter === 'STOPPED' ? 'tabFilterStopped' :
+            filter === 'KEPT' ? 'tabFilterKept' :
+            filter === 'FSI' ? 'tabFilterFsi' : 'tabFilterAll'
         );
         if (tabEl) {
             tabEl.classList.add('active');
@@ -1359,6 +1589,8 @@
             if (filter === 'DISABLED') tabEl.classList.add('disabled');
             if (filter === 'ACTIVE') tabEl.classList.add('active-app');
             if (filter === 'STOPPED') tabEl.classList.add('stopped-app');
+            if (filter === 'KEPT') tabEl.classList.add('kept-app');
+            if (filter === 'FSI') tabEl.classList.add('fsi-app');
         }
         filterApps();
     }
@@ -1385,16 +1617,16 @@
             listTitle.textContent = t('list.title.all');
         } else if (currentMode === 'WHITELIST') {
             badge.textContent = t('badge.whitelist');
-            badge.className = 'status-pill';
-            badge.style.background = 'rgba(6, 182, 212, 0.2)';
-            badge.style.color = '#22d3ee';
+            badge.className = 'status-pill status-whitelist';
+            badge.style.background = '';
+            badge.style.color = '';
             desc.innerHTML = t('mode.desc.whitelist');
             listTitle.textContent = t('list.title.whitelist');
         } else if (currentMode === 'BLACKLIST') {
             badge.textContent = t('badge.blacklist');
-            badge.className = 'status-pill';
-            badge.style.background = 'rgba(244, 63, 94, 0.2)';
-            badge.style.color = '#fb7185';
+            badge.className = 'status-pill status-blacklist';
+            badge.style.background = '';
+            badge.style.color = '';
             desc.innerHTML = t('mode.desc.blacklist');
             listTitle.textContent = t('list.title.blacklist');
         }
@@ -1404,16 +1636,20 @@
 
     function updateCounts() {
         const total = installedApps.length;
-        const enabled = selectedApps.size;
-        const disabled = Math.max(0, total - enabled);
-
+        let enabled = 0;
         let stoppedCount = 0;
         let activeCount = 0;
+        let keptCount = 0;
+        let fsiCount = 0;
 
         installedApps.forEach(pkg => {
+            if (selectedApps.has(pkg)) enabled++;
             if (stoppedApps.has(pkg)) stoppedCount++;
             else activeCount++;
+            if (keepApps.has(pkg)) keptCount++;
+            if (fsiApps.has(pkg)) fsiCount++;
         });
+        const disabled = Math.max(0, total - enabled);
 
         document.getElementById('countAll').textContent = total;
         document.getElementById('countEnabled').textContent = enabled;
@@ -1425,6 +1661,10 @@
             document.getElementById('countActive').innerHTML = '<span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span>';
             document.getElementById('countStopped').innerHTML = '<span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span>';
         }
+        const elKept = document.getElementById('countKept');
+        if (elKept) elKept.textContent = keptCount;
+        const elFsi = document.getElementById('countFsi');
+        if (elFsi) elFsi.textContent = fsiCount;
         document.getElementById('selectedCount').textContent = t('pill.selected', { n: enabled });
     }
 
@@ -1443,7 +1683,7 @@
         }
 
         if (installedApps.length === 0) {
-            document.getElementById('appList').innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 16px; font-size: 0.75rem;">${t('list.empty')}</div>`;
+            document.getElementById('appList').innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('list.empty'))}</div>`;
             return;
         }
 
@@ -1455,6 +1695,8 @@
             if (viewFilter === 'DISABLED' && isChecked) return false;
             if (viewFilter === 'ACTIVE' && isStopped) return false;
             if (viewFilter === 'STOPPED' && !isStopped) return false;
+            if (viewFilter === 'KEPT' && !keepApps.has(pkg)) return false;
+            if (viewFilter === 'FSI' && !fsiApps.has(pkg)) return false;
 
             if (search && !pkg.toLowerCase().includes(search)) {
                 return false;
@@ -1467,7 +1709,7 @@
         listEl.innerHTML = '';
 
         if (filteredApps.length === 0) {
-            listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 20px; font-size: 0.75rem;">${t('list.noMatch')}</div>`;
+            listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 20px; font-size: 0.75rem;">${escapeHtml(t('list.noMatch'))}</div>`;
             updateCounts();
             return;
         }
@@ -1477,41 +1719,51 @@
     }
 
     function generateAppItemHtml(pkg, isChecked, isStopped) {
+        const safePkg = escapeHtml(pkg);
         const sliderClass = currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : '');
         const badgeHtml = hasLoadedStoppedStatus
-            ? `<span class="status-pill ${isStopped ? 'status-stopped' : 'status-running'}" data-badge-pkg="${pkg}">${isStopped ? t('pill.stopped') : t('pill.active')}</span>`
-            : `<span class="status-pill status-running" data-badge-pkg="${pkg}"><span class="skeleton skeleton-text" style="width: 36px; height: 10px;"></span></span>`;
+            ? `<span class="status-pill ${isStopped ? 'status-stopped' : 'status-running'}" data-badge-pkg="${safePkg}">${escapeHtml(isStopped ? t('pill.stopped') : t('pill.active'))}</span>`
+            : `<span class="status-pill status-running" data-badge-pkg="${safePkg}"><span class="skeleton skeleton-text" style="width: 36px; height: 10px;"></span></span>`;
 
         const canFsi = fsiCapableApps.has(pkg) || fsiApps.has(pkg);
         let fsiBtnHtml = '';
         if (canFsi) {
             const isFsi = fsiApps.has(pkg);
-            const fsiTitle = fsiTitleFor(isFsi);
-            fsiBtnHtml = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" data-fsi-pkg="${pkg}" title="${fsiTitle}" onclick="toggleFsi('${pkg}', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12" y2="18.01"/></svg></button>`;
+            const fsiTitle = escapeHtml(fsiTitleFor(isFsi));
+            fsiBtnHtml = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" type="button" data-fsi-pkg="${safePkg}" title="${fsiTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/></svg></button>`;
         }
 
         let keepBtnHtml = '';
         if (keepMode === 'SELECTED') {
             const isKeep = keepApps.has(pkg);
-            keepBtnHtml = `<button class="keep-btn ${isKeep ? 'keep-active' : ''}" data-keep-pkg="${pkg}" title="${isKeep ? t('keep.btn.active') : t('keep.btn.hint')}" onclick="toggleKeep('${pkg}', event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>`;
+            const keepTitle = escapeHtml(isKeep ? t('keep.btn.active') : t('keep.btn.hint'));
+            keepBtnHtml = `<button class="keep-btn ${isKeep ? 'keep-active' : ''}" type="button" data-keep-pkg="${safePkg}" title="${keepTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></button>`;
+        }
+
+        let unfoldBtnHtml = '';
+        if (unfoldMode === 'SELECTED') {
+            const isUnfold = unfoldApps.has(pkg);
+            const unfoldTitle = escapeHtml(isUnfold ? t('unfold.btn.active') : t('unfold.btn.hint'));
+            unfoldBtnHtml = `<button class="unfold-btn ${isUnfold ? 'unfold-active' : ''}" type="button" data-unfold-pkg="${safePkg}" title="${unfoldTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg></button>`;
         }
 
         return `
-            <div class="app-item ${isChecked ? 'selected' : ''}" data-pkg="${pkg}">
-                <div class="app-pkg-container" onclick="copyPkg(event, '${pkg}')" title="Tap to copy package name">
-                    <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
-                    <span class="copy-icon">
-                        <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                        </svg>
-                    </span>
+            <div class="app-item ${isChecked ? 'selected' : ''}" data-pkg="${safePkg}">
+                <div class="app-main">
+                    <div class="app-pkg-container" data-copy-pkg="${safePkg}">
+                        <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
+                        <span class="copy-icon">
+                            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
+                        </span>
+                    </div>
+                    <div class="app-meta-row">${badgeHtml}</div>
                 </div>
                 <div class="app-actions">
-                    ${badgeHtml}
                     ${keepBtnHtml}
+                    ${unfoldBtnHtml}
                     ${fsiBtnHtml}
-                    <label class="switch" onclick="event.stopPropagation()">
-                        <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleApp('${pkg}', this.checked)">
+                    <label class="switch">
+                        <input type="checkbox" data-toggle-pkg="${safePkg}" ${isChecked ? 'checked' : ''}>
                         <span class="slider ${sliderClass}"></span>
                     </label>
                 </div>
@@ -1610,8 +1862,24 @@
             const chk = el.querySelector('input[type="checkbox"]');
             if (chk) chk.checked = val;
 
-            if (viewFilter === 'ENABLED' && !val) el.remove();
-            else if (viewFilter === 'DISABLED' && val) el.remove();
+            if ((viewFilter === 'ENABLED' && !val) || (viewFilter === 'DISABLED' && val)) {
+                el.remove();
+                const idx = filteredApps.indexOf(pkg);
+                if (idx !== -1) {
+                    filteredApps.splice(idx, 1);
+                    if (idx < renderedCount) renderedCount = Math.max(0, renderedCount - 1);
+                }
+                const sentinel = document.getElementById('scrollSentinel');
+                if (filteredApps.length === 0) {
+                    removeSentinel();
+                    const listEl = document.getElementById('appList');
+                    if (listEl) {
+                        listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 20px; font-size: 0.75rem;">${escapeHtml(t('list.noMatch'))}</div>`;
+                    }
+                } else if (sentinel) {
+                    sentinel.textContent = t('list.more', { a: renderedCount, b: filteredApps.length });
+                }
+            }
         }
 
         updateCounts();
@@ -1644,6 +1912,7 @@
             btn.title = fsiTitleFor(isActive);
         }
 
+        updateCounts();
         checkDraftChanges();
 
         // The permission list rides on the toast, not only on the tooltip: the
@@ -1669,7 +1938,7 @@
         const desc = document.getElementById('keepDescription');
         if (desc) {
             let text = t(keepMode === 'OFF' ? 'keep.desc.off' : (keepMode === 'ALL' ? 'keep.desc.all' : 'keep.desc.selected'), { n: keepApps.size });
-            if (keepHookActive === false) text += '<br><span style="color: var(--accent-rose);">' + t('keep.inactive') + '</span>';
+            if (keepHookActive === false) text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('keep.inactive')) + '</span>';
             desc.innerHTML = text;
         }
         const actions = document.getElementById('keepActions');
@@ -1699,6 +1968,7 @@
             btn.title = isActive ? t('keep.btn.active') : t('keep.btn.hint');
         }
         updateKeepUI();
+        updateCounts();
         checkDraftChanges();
         showToast(t(isActive ? 'keep.toast.enabled' : 'keep.toast.disabled', { pkg }));
     }
@@ -1720,6 +1990,78 @@
     function clearKeep() {
         keepApps.clear();
         updateKeepUI();
+        filterApps();
+        checkDraftChanges();
+    }
+
+    /* === Unimportant Notifications fold protection (Vector 21) === */
+    function setUnfoldMode(mode) {
+        unfoldMode = mode;
+        updateUnfoldUI();
+        filterApps();
+        checkDraftChanges();
+    }
+
+    function updateUnfoldUI() {
+        const ids = { OFF: 'btnUnfoldOff', SELECTED: 'btnUnfoldSelected', ALL: 'btnUnfoldAll' };
+        Object.keys(ids).forEach(m => {
+            const el = document.getElementById(ids[m]);
+            if (el) el.className = 'mode-btn' + (unfoldMode === m ? (m === 'OFF' ? ' active' : ' active unfold') : '');
+        });
+        const desc = document.getElementById('unfoldDescription');
+        if (desc) {
+            let text = t(unfoldMode === 'OFF' ? 'unfold.desc.off' : (unfoldMode === 'ALL' ? 'unfold.desc.all' : 'unfold.desc.selected'), { n: unfoldApps.size });
+            if (unfoldHookActive === false) text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('keep.inactive')) + '</span>';
+            desc.innerHTML = text;
+        }
+        const actions = document.getElementById('unfoldActions');
+        if (actions) actions.style.display = unfoldMode === 'SELECTED' ? '' : 'none';
+        const badge = document.getElementById('unfoldBadge');
+        if (badge) {
+            if (unfoldHookActive === false) {
+                badge.className = 'status-pill status-stopped';
+                badge.textContent = t('keep.badge.inactive');
+            } else if (unfoldMode === 'OFF') {
+                badge.className = 'status-pill status-stopped';
+                badge.textContent = t('keep.badge.off');
+            } else {
+                badge.className = 'status-pill status-running';
+                badge.textContent = unfoldMode === 'ALL' ? t('keep.badge.all') : t('keep.badge.selected', { n: unfoldApps.size });
+            }
+        }
+    }
+
+    function toggleUnfold(pkg, event) {
+        if (event) event.stopPropagation();
+        const isActive = !unfoldApps.has(pkg);
+        if (isActive) unfoldApps.add(pkg); else unfoldApps.delete(pkg);
+        const btn = document.querySelector(`.unfold-btn[data-unfold-pkg="${CSS.escape(pkg)}"]`);
+        if (btn) {
+            btn.classList.toggle('unfold-active', isActive);
+            btn.title = isActive ? t('unfold.btn.active') : t('unfold.btn.hint');
+        }
+        updateUnfoldUI();
+        checkDraftChanges();
+        showToast(t(isActive ? 'unfold.toast.enabled' : 'unfold.toast.disabled', { pkg }));
+    }
+
+    function selectUnfoldRecommended() {
+        let count = 0;
+        installedApps.forEach(pkg => {
+            if (isCriticalApp(pkg) && !unfoldApps.has(pkg)) {
+                unfoldApps.add(pkg);
+                count++;
+            }
+        });
+        updateUnfoldUI();
+        filterApps();
+        checkDraftChanges();
+        showToast(t('toast.recommended', { n: count }));
+    }
+
+    function clearUnfold() {
+        unfoldApps.clear();
+        updateUnfoldUI();
         filterApps();
         checkDraftChanges();
     }
@@ -1752,15 +2094,21 @@
         if (!notifOn) {
             badge.className = 'status-pill status-stopped';
             badge.textContent = t('notif.badge.unknown');
-            allOn.disabled = true;
-            pick.style.display = 'none';
+            if (allOn) allOn.disabled = true;
+            if (pick) {
+                pick.style.display = '';
+                pick.textContent = t('rom.refresh');
+            }
+            list.style.display = 'none';
             return;
         }
         badge.className = 'status-pill ' + (notifOff.size ? 'status-stopped' : 'status-running');
         badge.textContent = notifOff.size ? t('notif.badge', { on: notifOn.size, off: notifOff.size }) : t('notif.badge.allOn');
-        allOn.disabled = notifBusy || !notifOff.size;
-        pick.style.display = notifOff.size || notifShown ? '' : 'none';
-        pick.textContent = t(notifShown ? 'notif.pick.hide' : 'notif.pick.show');
+        if (allOn) allOn.disabled = notifBusy || !notifOff.size;
+        if (pick) {
+            pick.style.display = (notifOff.size || notifOn.size || notifShown) ? '' : 'none';
+            pick.textContent = t(notifShown ? 'notif.pick.hide' : 'notif.pick.show');
+        }
 
         if (!notifShown) {
             list.style.display = 'none';
@@ -1769,19 +2117,28 @@
         list.style.display = '';
         const pkgs = [...notifShown].sort();
         if (!pkgs.length) {
-            list.innerHTML = `<div class="notif-empty">${t('notif.empty')}</div>`;
+            list.innerHTML = `<div class="notif-empty">${escapeHtml(t('notif.empty'))}</div>`;
             return;
         }
-        list.innerHTML = pkgs.map(pkg => {
-            const isOn = notifOn.has(pkg);
+        list.innerHTML = pkgs.map(entry => {
+            const isOn = notifOn.has(entry);
+            const dualMatch = /^(\d+):(.+)$/.exec(entry);
+            const displayPkg = dualMatch ? dualMatch[2] : entry;
+            const dualBadge = dualMatch
+                ? `<span class="dual-badge">${escapeHtml(t('notif.dual'))} ${escapeHtml(dualMatch[1])}</span>`
+                : '';
+            const safeEntry = escapeHtml(entry);
+            const safePkg = escapeHtml(displayPkg);
             return `
-            <div class="app-item ${isOn ? 'selected' : ''}">
-                <div class="app-pkg-container" onclick="copyPkg(event, '${pkg}')">
-                    <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
+            <div class="app-item ${isOn ? 'selected' : ''}" data-notif-pkg="${safeEntry}">
+                <div class="app-main">
+                    <div class="app-pkg-container" data-copy-pkg="${safePkg}">
+                        <span class="app-pkg">${dualBadge}${renderFormattedPkg(displayPkg)}</span>
+                    </div>
                 </div>
                 <div class="app-actions">
-                    <label class="switch" onclick="event.stopPropagation()">
-                        <input type="checkbox" ${isOn ? 'checked' : ''} ${notifBusy ? 'disabled' : ''} onchange="toggleNotif('${pkg}', this.checked)">
+                    <label class="switch">
+                        <input type="checkbox" data-notif-toggle="${safeEntry}" ${isOn ? 'checked' : ''} ${notifBusy ? 'disabled' : ''}>
                         <span class="slider cyan"></span>
                     </label>
                 </div>
@@ -1790,7 +2147,15 @@
     }
 
     function toggleNotifList() {
-        notifShown = notifShown ? null : new Set(notifOff || []);
+        if (!notifOn) {
+            loadNotifStatus();
+            return;
+        }
+        if (notifShown) {
+            notifShown = null;
+        } else {
+            notifShown = notifOff.size ? new Set(notifOff) : new Set(notifOn);
+        }
         renderNotif();
     }
 
@@ -1813,13 +2178,26 @@
 
     async function toggleNotif(pkg, enable) {
         const data = await notifApply({ state: enable ? 'on' : 'off', packages: [pkg] });
-        if (data) showToast(t(enable ? 'notif.toast.oneOn' : 'notif.toast.oneOff', { pkg }));
+        if (data) {
+            if (data.failed > 0) {
+                showToast(t('notif.toast.failed'));
+            } else {
+                showToast(t(enable ? 'notif.toast.oneOn' : 'notif.toast.oneOff', { pkg }));
+            }
+        }
     }
 
     async function notifAllOn() {
+        if (notifBusy) return;
         showToast(t('notif.toast.working'));
         const data = await notifApply({ state: 'on', scope: 'all' });
-        if (data) showToast(t('notif.toast.allOn', { n: data.changed }));
+        if (data) {
+            if (data.failed > 0 && !data.changed) {
+                showToast(t('notif.toast.failed'));
+            } else {
+                showToast(t('notif.toast.allOn', { n: data.changed }));
+            }
+        }
     }
 
     function copyPkg(event, pkg) {
@@ -1854,17 +2232,24 @@
         checkDraftChanges();
     }
 
-    /* === Import & Export Preset System === */
+    /* === Import & Export Preset / Full Profile System === */
+    let modalMode = 'import_pkgs';
+
     function openImportModal() {
+        modalMode = 'import_pkgs';
         const modal = document.getElementById('ioModal');
         const textarea = document.getElementById('modalTextarea');
         const title = document.getElementById('modalTitle');
         const help = document.getElementById('modalHelp');
+        const clearBtn = document.getElementById('modalClearBtn');
         const applyBtn = document.getElementById('modalApplyBtn');
 
         title.textContent = t('modal.title.import');
         help.textContent = t('modal.help.import');
+        textarea.readOnly = false;
         textarea.value = '';
+        if (clearBtn) clearBtn.style.display = '';
+        applyBtn.textContent = t('modal.apply');
         applyBtn.style.display = 'inline-flex';
         modal.classList.add('show');
         setTimeout(() => textarea.focus(), 100);
@@ -1880,23 +2265,369 @@
         copyText(pkgList).then(() => {
             showToast(t('toast.exported', { n: selectedApps.size }));
         }).catch(() => {
+            modalMode = 'export_pkgs';
             const modal = document.getElementById('ioModal');
             const textarea = document.getElementById('modalTextarea');
             const title = document.getElementById('modalTitle');
             const help = document.getElementById('modalHelp');
+            const clearBtn = document.getElementById('modalClearBtn');
             const applyBtn = document.getElementById('modalApplyBtn');
 
             title.textContent = t('modal.title.export');
             help.textContent = t('modal.help.export');
+            textarea.readOnly = true;
             textarea.value = pkgList;
+            if (clearBtn) clearBtn.style.display = 'none';
             applyBtn.style.display = 'none';
             modal.classList.add('show');
             textarea.select();
         });
     }
 
+    async function exportFullProfile() {
+        const res = await execAction('export_profile');
+        if (!res || !res.success || !res.data || !res.data.profile) {
+            showToast(t('profile.toast.exportFail'));
+            return;
+        }
+        const jsonStr = JSON.stringify(res.data.profile, null, 2);
+        copyText(jsonStr).then(() => {
+            showToast(t('profile.toast.exported'));
+        }).catch(() => {
+            modalMode = 'export_profile';
+            const modal = document.getElementById('ioModal');
+            const textarea = document.getElementById('modalTextarea');
+            const title = document.getElementById('modalTitle');
+            const help = document.getElementById('modalHelp');
+            const clearBtn = document.getElementById('modalClearBtn');
+            const applyBtn = document.getElementById('modalApplyBtn');
+
+            title.textContent = t('profile.modal.export');
+            help.textContent = t('profile.modal.exportHelp');
+            textarea.readOnly = true;
+            textarea.value = jsonStr;
+            if (clearBtn) clearBtn.style.display = 'none';
+            applyBtn.style.display = 'none';
+            modal.classList.add('show');
+            textarea.select();
+        });
+    }
+
+    function openProfileImportModal() {
+        modalMode = 'import_profile';
+        const modal = document.getElementById('ioModal');
+        const textarea = document.getElementById('modalTextarea');
+        const title = document.getElementById('modalTitle');
+        const help = document.getElementById('modalHelp');
+        const clearBtn = document.getElementById('modalClearBtn');
+        const applyBtn = document.getElementById('modalApplyBtn');
+
+        title.textContent = t('profile.modal.import');
+        help.textContent = t('profile.modal.importHelp');
+        textarea.readOnly = false;
+        textarea.value = '';
+        if (clearBtn) clearBtn.style.display = '';
+        applyBtn.textContent = t('profile.modal.apply');
+        applyBtn.style.display = 'inline-flex';
+        modal.classList.add('show');
+        setTimeout(() => textarea.focus(), 100);
+    }
+
+    function applyModalAction() {
+        if (modalMode === 'import_profile') {
+            applyProfileImport();
+        } else {
+            applyImport();
+        }
+    }
+
+    async function applyProfileImport() {
+        const rawText = (document.getElementById('modalTextarea').value || '').trim();
+        if (!rawText) {
+            showToast(t('toast.noInput'));
+            return;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(rawText);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid JSON');
+        } catch (e) {
+            showToast(t('profile.toast.invalid'));
+            return;
+        }
+        const applyBtn = document.getElementById('modalApplyBtn');
+        if (applyBtn) applyBtn.disabled = true;
+        try {
+            const res = await execAction('import_profile', parsed);
+            if (res && res.success) {
+                closeModal();
+                showToast(t('profile.toast.imported'));
+                // Reload all live settings without retaining old dirty draft
+                savedMode = null;
+                await loadStatus();
+            } else {
+                showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Error'));
+            }
+        } catch (e) {
+            showToast(t('alert.saveError') + e.message);
+        } finally {
+            if (applyBtn) applyBtn.disabled = false;
+        }
+    }
+
+    /* === Diagnostics, Live Telemetry, Push Tester & Log Viewer === */
+    let lastDiagData = null;
+    let pushTestInProgress = false;
+
+    function openDiagnosticsModal() {
+        const modal = document.getElementById('diagModal');
+        if (!modal) return;
+        modal.classList.add('show');
+        populatePushTestSelect();
+        loadDiagnostics();
+    }
+
+    function closeDiagModal(e) {
+        if (!e || e.target.id === 'diagModal' || (e.target.closest && e.target.closest('.modal-close'))) {
+            const modal = document.getElementById('diagModal');
+            if (modal) modal.classList.remove('show');
+        }
+    }
+
+    function populatePushTestSelect() {
+        const sel = document.getElementById('pushTestSelect');
+        if (!sel) return;
+        const prev = sel.value;
+        sel.textContent = '';
+        const list = installedApps.length ? installedApps : [];
+        if (!list.length) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = t('list.empty');
+            sel.appendChild(opt);
+            return;
+        }
+        list.forEach(pkg => {
+            const opt = document.createElement('option');
+            opt.value = pkg;
+            opt.textContent = pkg;
+            sel.appendChild(opt);
+        });
+        if (prev && list.includes(prev)) {
+            sel.value = prev;
+        }
+    }
+
+    async function loadDiagnostics() {
+        const healthGrid = document.getElementById('diagHealthGrid');
+        const logsEl = document.getElementById('diagLogs');
+        if (healthGrid) {
+            healthGrid.innerHTML = `<div class="diag-row"><span>${escapeHtml(t('rom.state.checking'))}</span><span class="spinner-small"></span></div>`;
+        }
+        if (logsEl && !lastDiagData) {
+            logsEl.textContent = '…';
+        }
+        const res = await execAction('diagnose');
+        if (res && res.success && res.data) {
+            lastDiagData = res.data;
+            renderDiagnostics(res.data);
+        } else {
+            if (healthGrid) {
+                healthGrid.innerHTML = `<div class="diag-row"><span style="color: var(--accent-rose-text);">${escapeHtml(t('rom.hint.unavailable'))}</span></div>`;
+            }
+        }
+    }
+
+    function diagPill(label, cls) {
+        return `<span class="status-pill ${cls}">${escapeHtml(label)}</span>`;
+    }
+
+    function renderDiagnostics(data) {
+        const diag = (data && data.diag) || {};
+        const stats = (data && data.stats) || null;
+        const report = (data && data.patch_report) || lastPatchReport || null;
+        const logs = Array.isArray(data && data.logs) ? data.logs : [];
+
+        const healthGrid = document.getElementById('diagHealthGrid');
+        if (healthGrid) {
+            const fwOk = diag.live_services === 'patched' && diag.live_miui === 'patched';
+            const fwPartial = !fwOk && (diag.live_services === 'patched' || diag.live_miui === 'patched');
+            const fwLabel = fwOk ? t('rom.live.patched') : (fwPartial ? t('rom.live.partial') : t('rom.live.stock'));
+            const fwCls = fwOk ? 'status-running' : (fwPartial ? 'status-warn' : 'status-fail');
+
+            const aotLabel = diag.aot_status === 'aot'
+                ? `${t('diag.val.aot')} (${diag.aot_odex_count || '0'})`
+                : (diag.aot_status === 'jit' ? t('diag.val.jit') : t('parity.unknown'));
+            const aotCls = diag.aot_status === 'aot' ? 'status-running' : (diag.aot_status === 'jit' ? 'status-warn' : 'status-stopped');
+
+            const mountLabel = (diag.metamodule && diag.metamodule !== 'none')
+                ? `${diag.metamodule} (${diag.mount_mode || 'metamodule'})`
+                : (diag.mount_mode || 'stock');
+            const mountCls = diag.mount_mode === 'stock' ? 'status-warn' : 'status-running';
+
+            const mcsLabel = diag.gms_mcs === 'connected' ? t('diag.val.connected')
+                : (diag.gms_mcs === 'disconnected' ? t('diag.val.disconnected') : t('parity.unknown'));
+            const mcsCls = diag.gms_mcs === 'connected' ? 'status-running' : (diag.gms_mcs === 'disconnected' ? 'status-fail' : 'status-stopped');
+
+            const pkLabel = diag.pk_gms_control === 'false' ? t('parity.disarmed')
+                : (diag.pk_gms_control === 'global_na' ? t('parity.not_applicable')
+                : (diag.pk_gms_control === 'true' ? t('parity.active') : t('parity.unknown')));
+            const pkCls = (diag.pk_gms_control === 'false' || diag.pk_gms_control === 'global_na') ? 'status-running' : 'status-stopped';
+
+            const dozeOk = diag.gms_doze === 'whitelisted';
+            const grzOk = diag.gms_greezer === 'exempt';
+            const gmsLabel = `${diag.gms_doze || '?'} / ${diag.gms_greezer || '?'}`;
+            const gmsCls = (dozeOk && grzOk) ? 'status-running' : (dozeOk || grzOk ? 'status-warn' : 'status-stopped');
+
+            const dualLabel = diag.dual_users ? diag.dual_users : t('diag.val.none');
+            let rows = ''
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.framework'))}</span>${diagPill(fwLabel, fwCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.aot'))}</span>${diagPill(aotLabel, aotCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.mount'))}</span>${diagPill(mountLabel, mountCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.mcs'))}</span>${diagPill(mcsLabel, mcsCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.pk'))}</span>${diagPill(pkLabel + (diag.gms_wall_rules && diag.gms_wall_rules !== 'unknown' ? ` (wall:${diag.gms_wall_rules})` : ''), pkCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.gms'))}</span>${diagPill(gmsLabel, gmsCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.dual'))}</span>${diagPill(dualLabel, diag.dual_users ? 'status-running' : 'status-stopped')}</div>`;
+            if (diag.conflicts) {
+                rows += `<div class="diag-row"><span>${escapeHtml(t('diag.row.conflicts'))}</span>${diagPill(diag.conflicts, 'status-fail')}</div>`;
+            }
+            healthGrid.innerHTML = rows;
+        }
+
+        const vecSection = document.getElementById('diagVectorsSection');
+        const vecGrid = document.getElementById('diagVectorsGrid');
+        if (vecGrid && vecSection) {
+            if (report && report.vectors && typeof report.vectors === 'object') {
+                vecSection.style.display = '';
+                vecGrid.innerHTML = Object.keys(report.vectors).map(k => {
+                    const entry = report.vectors[k] || {};
+                    const st = entry.status === 'pass' ? 'pass' : (entry.status === 'disabled' ? 'disabled' : 'skip');
+                    const note = entry.note ? `${k.toUpperCase()}: ${entry.note}` : k.toUpperCase();
+                    const icon = st === 'pass' ? '' : (st === 'disabled' ? '–' : '!');
+                    return `<span class="diag-vec-pill ${st}" title="${escapeHtml(note)}">${escapeHtml(k.toUpperCase())}${icon ? ' ' + icon : ''}</span>`;
+                }).join('');
+            } else {
+                vecSection.style.display = '';
+                vecGrid.innerHTML = `<span style="font-size: 0.68rem; color: var(--text-muted);">${escapeHtml(t('diag.vectors.empty'))}</span>`;
+            }
+        }
+
+        const statsSection = document.getElementById('diagStatsSection');
+        const statsGrid = document.getElementById('diagStatsGrid');
+        if (statsGrid && statsSection) {
+            if (stats && typeof stats === 'object') {
+                statsSection.style.display = '';
+                const items = [
+                    { lbl: t('diag.stat.c2dm'), val: stats.c2dm_allowed ?? 0 },
+                    { lbl: t('diag.stat.reg'), val: stats.reg_allowed ?? 0 },
+                    { lbl: t('diag.stat.greeze'), val: stats.greeze_thawed ?? 0 },
+                    { lbl: t('diag.stat.grace'), val: stats.wake_grace_saved ?? 0 },
+                    { lbl: t('diag.stat.antimute'), val: stats.anti_mute_saved ?? 0 },
+                    { lbl: t('diag.stat.keep'), val: stats.keep_notif_saved ?? 0 },
+                    { lbl: t('diag.stat.unfold'), val: stats.unfold_saved ?? 0 },
+                    { lbl: t('diag.stat.blocked'), val: stats.c2dm_blocked ?? 0 }
+                ];
+                statsGrid.innerHTML = items.map(it =>
+                    `<div class="diag-stat-card"><span class="diag-stat-val">${escapeHtml(String(it.val))}</span><span class="diag-stat-lbl">${escapeHtml(it.lbl)}</span></div>`
+                ).join('');
+            } else {
+                statsSection.style.display = '';
+                statsGrid.innerHTML = `<div style="grid-column: 1 / -1; font-size: 0.68rem; color: var(--text-muted);">${escapeHtml(t('diag.stats.empty'))}</div>`;
+            }
+        }
+
+        const logsEl = document.getElementById('diagLogs');
+        if (logsEl) {
+            logsEl.textContent = logs.length ? logs.join('\n') : t('diag.logs.empty');
+            logsEl.scrollTop = logsEl.scrollHeight;
+        }
+    }
+
+    async function runPushTest() {
+        if (pushTestInProgress) return;
+        const sel = document.getElementById('pushTestSelect');
+        const btn = document.getElementById('btnRunPushTest');
+        const resEl = document.getElementById('pushTestResult');
+        const pkg = sel ? sel.value : '';
+        if (!pkg) {
+            showToast(t('toast.noInput'));
+            return;
+        }
+        pushTestInProgress = true;
+        if (btn) {
+            btn.disabled = true;
+            btn.style.opacity = '0.7';
+        }
+        if (resEl) {
+            resEl.style.display = '';
+            resEl.style.color = 'var(--text-sub)';
+            resEl.textContent = t('diag.push.testing', { pkg });
+        }
+        try {
+            const res = await execAction('test_push', { package: pkg });
+            if (res && res.success && res.data) {
+                const woke = !!res.data.woke_from_stopped;
+                const ms = res.data.latency_ms ?? 0;
+                if (resEl) {
+                    resEl.style.color = woke ? 'var(--accent-green-text)' : 'var(--accent-amber-text)';
+                    resEl.textContent = (woke
+                        ? t('diag.push.woke', { ms })
+                        : t('diag.push.stopped')) + (res.data.output ? '\n' + res.data.output : '');
+                }
+            } else {
+                if (resEl) {
+                    resEl.style.color = 'var(--accent-rose-text)';
+                    resEl.textContent = t('diag.push.error') + ' ' + ((res && res.data && res.data.message) || (res && res.stderr) || '');
+                }
+            }
+        } catch (e) {
+            if (resEl) {
+                resEl.style.color = 'var(--accent-rose-text)';
+                resEl.textContent = t('diag.push.error') + ' ' + e.message;
+            }
+        } finally {
+            pushTestInProgress = false;
+            if (btn) {
+                btn.disabled = false;
+                btn.style.opacity = '1';
+            }
+        }
+    }
+
+    function copyDiagnosticReport() {
+        const d = lastDiagData || {};
+        const diag = d.diag || {};
+        const lines = [
+            '=== XNotifyFix Diagnostic Report ===',
+            'Firmware: ' + ((romState && romState.current) || 'unknown') + ' (Patched: ' + ((romState && romState.stored) || 'unknown') + ')',
+            'Mode: ' + (savedMode || 'ALL') + ' | Keep: ' + savedKeepMode + ' (' + savedKeepApps.size + ') | Unfold: ' + savedUnfoldMode + ' (' + savedUnfoldApps.size + ') | WakeGrace: ' + wakeGraceEnabled,
+            'Framework: services=' + (diag.live_services || '?') + ', miui=' + (diag.live_miui || '?'),
+            'Mount: ' + (diag.mount_mode || '?') + ' (metamodule=' + (diag.metamodule || 'none') + ', conflicts=' + (diag.conflicts || 'none') + ')',
+            'AOT: ' + (diag.aot_status || '?') + ' (odex=' + (diag.aot_odex_count || '0') + ')',
+            'GMS: mcs=' + (diag.gms_mcs || '?') + ', doze=' + (diag.gms_doze || '?') + ', greezer=' + (diag.gms_greezer || '?'),
+            'PowerKeeper: gms_control=' + (diag.pk_gms_control || '?') + ', gms_wall_rules=' + (diag.gms_wall_rules || '?') + ', boot_apply=' + currentPkBoot,
+            'Dual Users: ' + (diag.dual_users || 'none') + ' | Boot Attempts: ' + (diag.boot_attempts || '0')
+        ];
+        if (d.patch_report && d.patch_report.vectors) {
+            const vs = Object.keys(d.patch_report.vectors).map(k => k + ':' + d.patch_report.vectors[k].status).join(', ');
+            lines.push('Vectors (' + (d.patch_report.strategy || '?') + '): ' + vs);
+        }
+        if (d.stats) {
+            lines.push('Stats: ' + JSON.stringify(d.stats));
+        }
+        if (Array.isArray(d.logs) && d.logs.length) {
+            lines.push('--- Last Logs ---');
+            lines.push(d.logs.slice(-15).join('\n'));
+        }
+        copyText(lines.join('\n')).then(() => {
+            showToast(t('diag.toast.copied'));
+        }).catch(() => {
+            showToast(t('alert.saveFail') + 'Clipboard unavailable');
+        });
+    }
+
     function closeModal(e) {
-        if (!e || e.target.id === 'ioModal' || e.target.className === 'modal-close') {
+        if (!e || e.target.id === 'ioModal' || (e.target.closest && e.target.closest('.modal-close'))) {
             document.getElementById('ioModal').classList.remove('show');
         }
     }
@@ -1913,11 +2644,12 @@
             return;
         }
 
-        const lines = rawText.split(/[\n,; ]+/).map(s => s.trim()).filter(Boolean);
+        const lines = Array.from(new Set(rawText.split(/[\n,; ]+/).map(s => s.trim()).filter(Boolean)));
+        const installedSet = new Set(installedApps);
         let matchCount = 0;
 
         lines.forEach(pkg => {
-            if (installedApps.includes(pkg)) {
+            if (installedSet.has(pkg)) {
                 selectedApps.add(pkg);
                 matchCount++;
             }
@@ -1941,9 +2673,10 @@
             document.body.appendChild(el);
             el.select();
             try {
-                document.execCommand('copy');
+                const ok = document.execCommand('copy');
                 document.body.removeChild(el);
-                resolve();
+                if (ok) resolve();
+                else reject(new Error('Clipboard copy failed'));
             } catch (err) {
                 document.body.removeChild(el);
                 reject(err);
@@ -1951,32 +2684,55 @@
         });
     }
 
+    let saveConfigInProgress = false;
+
     async function saveConfiguration() {
+        if (saveConfigInProgress) return;
+        saveConfigInProgress = true;
+        const saveBtn = document.querySelector('#saveBar .save-btn');
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.style.opacity = '0.7';
+        }
         try {
             const payload = {
-                mode: currentMode,
+                mode: currentMode || 'ALL',
                 packages: Array.from(selectedApps),
                 fsi_packages: Array.from(fsiApps),
                 keep_mode: keepMode,
-                keep_packages: Array.from(keepApps)
+                keep_packages: Array.from(keepApps),
+                wake_grace: wakeGraceEnabled,
+                unfold_mode: unfoldMode,
+                unfold_packages: Array.from(unfoldApps)
             };
             const res = await execAction('save_config', payload);
             if (res.success) {
-                savedMode = currentMode;
+                savedMode = payload.mode;
+                currentMode = payload.mode;
                 savedApps = new Set(selectedApps);
                 savedFsiApps = new Set(fsiApps);
                 savedKeepMode = keepMode;
                 savedKeepApps = new Set(keepApps);
+                savedUnfoldMode = unfoldMode;
+                savedUnfoldApps = new Set(unfoldApps);
                 checkDraftChanges();
                 saveStateCache();
                 showToast(t('toast.saved'));
             } else {
-                alert(t('alert.saveError') + ((res.data && res.data.message) || res.stderr || ''));
+                showToast(t('alert.saveFail') + ((res.data && res.data.message) || res.stderr || 'Unknown error'));
             }
         } catch (e) {
-            alert(t('alert.saveFail') + e.message);
+            showToast(t('alert.saveError') + e.message);
+        } finally {
+            saveConfigInProgress = false;
+            if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.style.opacity = '1';
+            }
         }
     }
+
+    let toastTimer = null;
 
     function showToast(msg) {
         let shownKsu = false;
@@ -1993,12 +2749,103 @@
             if (toast) {
                 toast.textContent = msg;
                 toast.classList.add('show');
-                setTimeout(() => toast.classList.remove('show'), 2200);
+                if (toastTimer) clearTimeout(toastTimer);
+                toastTimer = setTimeout(() => {
+                    toast.classList.remove('show');
+                    toastTimer = null;
+                }, 2200);
             }
         }
     }
 
-    // 1. Instant hydration from localStorage before any async network requests (0ms)
+    // Event delegation for dynamic package lists (avoids inline JS handler injection)
+    function initListDelegation() {
+        const appListEl = document.getElementById('appList');
+        if (appListEl) {
+            appListEl.addEventListener('click', (e) => {
+                if (e.target.closest('.switch')) return;
+                const keepBtn = e.target.closest('.keep-btn[data-keep-pkg]');
+                if (keepBtn) {
+                    toggleKeep(keepBtn.getAttribute('data-keep-pkg'), e);
+                    return;
+                }
+                const unfoldBtn = e.target.closest('.unfold-btn[data-unfold-pkg]');
+                if (unfoldBtn) {
+                    toggleUnfold(unfoldBtn.getAttribute('data-unfold-pkg'), e);
+                    return;
+                }
+                const fsiBtn = e.target.closest('.fsi-btn[data-fsi-pkg]');
+                if (fsiBtn) {
+                    toggleFsi(fsiBtn.getAttribute('data-fsi-pkg'), e);
+                    return;
+                }
+                const copyBox = e.target.closest('.app-pkg-container[data-copy-pkg]');
+                if (copyBox) {
+                    copyPkg(e, copyBox.getAttribute('data-copy-pkg'));
+                }
+            });
+            appListEl.addEventListener('change', (e) => {
+                const input = e.target.closest('input[data-toggle-pkg]');
+                if (input) {
+                    toggleApp(input.getAttribute('data-toggle-pkg'), input.checked);
+                }
+            });
+        }
+
+        const notifListEl = document.getElementById('notifList');
+        if (notifListEl) {
+            notifListEl.addEventListener('click', (e) => {
+                if (e.target.closest('.switch')) return;
+                const copyBox = e.target.closest('.app-pkg-container[data-copy-pkg]');
+                if (copyBox) {
+                    copyPkg(e, copyBox.getAttribute('data-copy-pkg'));
+                }
+            });
+            notifListEl.addEventListener('change', (e) => {
+                const input = e.target.closest('input[data-notif-toggle]');
+                if (input) {
+                    toggleNotif(input.getAttribute('data-notif-toggle'), input.checked);
+                }
+            });
+        }
+    }
+
+    function toggleAppPanel(forceOpen) {
+        const card = document.getElementById('appManagerCard');
+        const body = document.getElementById('appPanelBody');
+        const toggle = document.getElementById('appPanelToggle');
+        if (!card || !body) return;
+        const isOpen = card.classList.contains('panel-open');
+        const next = (typeof forceOpen === 'boolean') ? forceOpen : !isOpen;
+        card.classList.toggle('panel-open', next);
+        body.style.display = next ? '' : 'none';
+        if (toggle) toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+        if (next) {
+            requestAnimationFrame(() => {
+                const sentinel = document.getElementById('scrollSentinel');
+                if (sentinel && sentinelObserver) {
+                    sentinelObserver.unobserve(sentinel);
+                    sentinelObserver.observe(sentinel);
+                }
+                handleListScroll();
+            });
+        }
+    }
+
+    function toggleTheme() {
+        try {
+            const root = document.documentElement;
+            const currentAttr = root.getAttribute('data-theme');
+            const isDark = currentAttr === 'dark' ||
+                (!currentAttr && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+            const next = isDark ? 'light' : 'dark';
+            root.setAttribute('data-theme', next);
+            localStorage.setItem('xnf_ui_theme', next);
+        } catch (e) {}
+    }
+
+    // 1. Bind delegated listeners & instant hydration from localStorage (0ms)
+    initListDelegation();
     initCachedI18n();
     hydrateFromCache();
 
@@ -2007,6 +2854,8 @@
         applyI18n();
         updateModeUI();
         updateKeepUI();
+        updateUnfoldUI();
+        updateWakeGraceUI();
         updateSoundFixUI();
         updateChannelSyncUI();
         if (currentGmsParity) updateGmsParityUI(currentGmsParity);
