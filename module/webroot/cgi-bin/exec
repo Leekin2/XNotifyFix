@@ -23,13 +23,105 @@ MODDIR="${0%/*}/../.."
 STOCK_CONF="$MODDIR/stock_settings.conf"
 
 json_escape() {
-    printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
+    printf '%s' "$1" | awk '
+        {
+            if (NR > 1) printf " ";
+            gsub(/[\r\t]/, " ");
+            gsub(/[[:cntrl:]]/, "");
+            gsub(/\\/, "\\\\");
+            gsub(/"/, "\\\"");
+            printf "%s", $0;
+        }
+    '
+}
+
+read_json_payload() {
+    if [ -n "$1" ]; then
+        RAW_BODY="$1"
+    else
+        RAW_BODY="$(cat 2>/dev/null)"
+    fi
+    NORM_BODY=$(printf '%s' "$RAW_BODY" | tr '\r\n' '  ' | awk '{ gsub(/"[ \t]*:[ \t]*/, "\":"); print }')
+}
+
+json_get_str() {
+    printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
+        {
+            pat = "\"" k "\":\"";
+            idx = index($0, pat);
+            if (idx > 0) {
+                rest = substr($0, idx + length(pat));
+                q = index(rest, "\"");
+                if (q > 0) {
+                    print substr(rest, 1, q - 1);
+                    exit;
+                }
+            }
+        }
+    '
+}
+
+json_get_bool() {
+    printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
+        {
+            pat = "\"" k "\":";
+            idx = index($0, pat);
+            if (idx > 0) {
+                rest = substr($0, idx + length(pat));
+                if (substr(rest, 1, 4) == "true") { print "true"; exit; }
+                if (substr(rest, 1, 5) == "false") { print "false"; exit; }
+                if (substr(rest, 1, 6) == "\"true\"") { print "true"; exit; }
+                if (substr(rest, 1, 7) == "\"false\"") { print "false"; exit; }
+            }
+        }
+    '
+}
+
+json_has_array() {
+    printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
+        { if (index($0, "\"" k "\":[") > 0) { found = 1; exit; } }
+        END { exit(found ? 0 : 1); }
+    '
+}
+
+json_get_pkg_array() {
+    _jg_key="$1"
+    _jg_uid="${2:-0}"
+    printf '%s\n' "$NORM_BODY" | awk -v k="$_jg_key" -v allow_uid="$_jg_uid" '
+        {
+            pat = "\"" k "\":[";
+            idx = index($0, pat);
+            if (idx > 0) {
+                rest = substr($0, idx + length(pat));
+                end = index(rest, "]");
+                if (end > 0) {
+                    arr = substr(rest, 1, end - 1);
+                    n = split(arr, parts, ",");
+                    for (i = 1; i <= n; i++) {
+                        v = parts[i];
+                        gsub(/[" \t\r\n]/, "", v);
+                        if (allow_uid == "1") {
+                            if (v ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/) print v;
+                        } else {
+                            if (v ~ /^[A-Za-z0-9._-]+$/) print v;
+                        }
+                    }
+                }
+            }
+        }
+    '
+}
+
+read_pk_gms_control() {
+    content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+        --where "name='gms_control'" 2>/dev/null \
+        | grep -io 'value=[a-z]*' | head -n1 | cut -d= -f2 | tr '[:upper:]' '[:lower:]'
 }
 
 read_json_file_or_null() {
     _jf="$1"
     if [ -n "$_jf" ] && [ -s "$_jf" ] && [ -r "$_jf" ]; then
-        _jc=$(tr -d '\001-\037' < "$_jf" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        _jc=$(awk '{ gsub(/[[:cntrl:]]/, ""); printf "%s", $0 }' "$_jf" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         case "$_jc" in
             "{}"|\{*\"*\"*:*\})
                 printf '%s' "$_jc"
@@ -68,6 +160,50 @@ now_ms() {
     esac
 }
 
+patch_report_vector_pass() {
+    _pr_vec="$1"
+    [ -n "$PATCH_REPORT_JSON" ] && [ "$PATCH_REPORT_JSON" != "null" ] || return 1
+    printf '%s\n' "$PATCH_REPORT_JSON" | awk -v v="$_pr_vec" '
+        {
+            gsub(/"[ \t]*:[ \t]*/, "\":");
+            pat = "\"" v "\":{";
+            idx = index($0, pat);
+            if (idx > 0) {
+                rest = substr($0, idx + length(pat));
+                end = index(rest, "}");
+                if (end > 0) {
+                    seg = substr(rest, 1, end - 1);
+                    if (index(seg, "\"status\":\"pass\"") > 0) {
+                        found = 1;
+                        exit;
+                    }
+                }
+            }
+        }
+        END { exit(found ? 0 : 1); }
+    '
+}
+
+jar_symbol_called() {
+    _js_jar="$1"
+    _js_sym="$2"
+    [ -n "$_js_jar" ] && [ -f "$_js_jar" ] || return 1
+    _js_cnt=$(grep -ao "$_js_sym" "$_js_jar" 2>/dev/null | wc -l | tr -cd '0-9')
+    [ -n "$_js_cnt" ] && [ "$_js_cnt" -ge 2 ]
+}
+
+append_synced_cache() {
+    _asc_line="$1"
+    _asc_locked=0
+    if command -v acquire_file_lock >/dev/null 2>&1; then
+        acquire_file_lock "${SYNCED_CACHE_FILE}.lock" 10 && _asc_locked=1
+    fi
+    printf '%s\n' "$_asc_line" >> "$SYNCED_CACHE_FILE" 2>/dev/null || true
+    if [ "$_asc_locked" -eq 1 ] && command -v release_file_lock >/dev/null 2>&1; then
+        release_file_lock "${SYNCED_CACHE_FILE}.lock"
+    fi
+}
+
 acquire_sound_lock() {
     _retries=30
     _empty_polls=0
@@ -81,14 +217,20 @@ acquire_sound_lock() {
         if [ -n "$_lock_pid" ]; then
             _empty_polls=0
             if ! kill -0 "$_lock_pid" 2>/dev/null; then
-                rm -rf "$SOUND_LOCK_DIR" 2>/dev/null || return 1
+                _stale_dir="${SOUND_LOCK_DIR}.stale.$$"
+                if mv "$SOUND_LOCK_DIR" "$_stale_dir" 2>/dev/null; then
+                    rm -rf "$_stale_dir" 2>/dev/null || true
+                fi
                 continue
             fi
         else
             # Give the lock holder a brief window to write its PID before treating as stale.
             _empty_polls=$((_empty_polls + 1))
             if [ "$_empty_polls" -ge 5 ]; then
-                rm -rf "$SOUND_LOCK_DIR" 2>/dev/null || return 1
+                _stale_dir="${SOUND_LOCK_DIR}.stale.$$"
+                if mv "$SOUND_LOCK_DIR" "$_stale_dir" 2>/dev/null; then
+                    rm -rf "$_stale_dir" 2>/dev/null || true
+                fi
                 _empty_polls=0
                 continue
             fi
@@ -495,6 +637,16 @@ get_target_sync_packages() {
 sync_notification_channels() {
     read_channel_sync_config
 
+    _sync_locked=0
+    if command -v acquire_file_lock >/dev/null 2>&1; then
+        if ! acquire_file_lock "${DATA_DIR}/fcm_sync.lock" 30; then
+            _TOTAL_CH=0
+            _NEW_CH=0
+            return 0
+        fi
+        _sync_locked=1
+    fi
+
     _TARGET_PKGS=$(get_target_sync_packages | tr '\n' ' ')
     _XML="/data/user_de/0/com.android.systemui/shared_prefs/app_notification.xml"
     [ -f "$_XML" ] || _XML="/data/user/0/com.android.systemui/shared_prefs/app_notification.xml"
@@ -502,6 +654,7 @@ sync_notification_channels() {
 
     _STATS_FILE="$DATA_DIR/fcm_sync_stats.tmp.$$"
     _SYNC_CACHE="$SYNCED_CACHE_FILE"
+    trap 'rm -f "$_STATS_FILE" 2>/dev/null || true; [ "${_sync_locked:-0}" -eq 1 ] && command -v release_file_lock >/dev/null 2>&1 && release_file_lock "${DATA_DIR}/fcm_sync.lock"' EXIT INT TERM
 
     dumpsys notification --noredact 2>/dev/null | awk -v xml="$_XML" -v cache="$_SYNC_CACHE" -v upkgs="$_TARGET_PKGS" -v stats="$_STATS_FILE" '
       BEGIN {
@@ -579,7 +732,7 @@ sync_notification_channels() {
           [ "$SYNC_SOUND" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra canSound:b:true >/dev/null 2>&1
           [ "$SYNC_VIB" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra canVibrate:b:true >/dev/null 2>&1
           [ "$SYNC_LOCK" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra canShowOnKeyguard:b:true >/dev/null 2>&1
-          echo "$pkg" >> "$SYNCED_CACHE_FILE" 2>/dev/null || true
+          append_synced_cache "$pkg"
         ) &
         _n=$((_n + 1))
       elif [ -n "$ch" ]; then
@@ -589,7 +742,7 @@ sync_notification_channels() {
           [ "$SYNC_VIB" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canVibrate:b:true >/dev/null 2>&1
           [ "$SYNC_LOCK" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowOnKeyguard:b:true >/dev/null 2>&1
           [ "$SYNC_FLOAT" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setFloat --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowFloat:b:true >/dev/null 2>&1
-          echo "${pkg}:${ch}" >> "$SYNCED_CACHE_FILE" 2>/dev/null || true
+          append_synced_cache "${pkg}:${ch}"
         ) &
         _n=$((_n + 1))
       fi
@@ -608,6 +761,11 @@ sync_notification_channels() {
     fi
     [ -z "$_TOTAL_CH" ] && _TOTAL_CH=0
     [ -z "$_NEW_CH" ] && _NEW_CH=0
+    if [ "$_sync_locked" -eq 1 ] && command -v release_file_lock >/dev/null 2>&1; then
+        release_file_lock "${DATA_DIR}/fcm_sync.lock"
+        _sync_locked=0
+    fi
+    trap - EXIT INT TERM
 }
 
 # Ensure config file exists with proper permissions
@@ -653,7 +811,7 @@ case "$ACTION" in
         read_pk_boot_config
 
         # GMS Parity indicators
-        PK_GMS_CTRL=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+        PK_GMS_CTRL=$(read_pk_gms_control)
         if [ -z "$PK_GMS_CTRL" ]; then
             _IS_GLOBAL=$(getprop ro.product.mod_device 2>/dev/null | grep -i 'global' || getprop ro.miui.customized.region 2>/dev/null | grep -i 'global' || getprop ro.build.characteristics 2>/dev/null | grep -i 'global')
             if [ -n "$_IS_GLOBAL" ]; then
@@ -663,7 +821,11 @@ case "$ACTION" in
             fi
         fi
 
+        PATCH_REPORT_JSON=$(read_json_file_or_null "$MODDIR/patch_report.json")
+
         V18_ACTIVE=false
+        V20_ACTIVE=false
+        V21_ACTIVE=false
         _MIUI_JAR=""
         if [ ! -f "$MODDIR/repatch_pending" ] && [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; then
             if command -v live_miui_services >/dev/null 2>&1; then
@@ -673,8 +835,16 @@ case "$ACTION" in
                     [ -f "$_p" ] && { _MIUI_JAR="$_p"; break; }
                 done
             fi
-            if [ -n "$_MIUI_JAR" ] && grep -aFm1 -q "shouldBypassFullScreenIntent" "$_MIUI_JAR" 2>/dev/null; then
-                V18_ACTIVE=true
+            if [ -n "$_MIUI_JAR" ] && grep -aFm1 -q "FcmWakeFilter" "$_MIUI_JAR" 2>/dev/null; then
+                if [ "$PATCH_REPORT_JSON" != "null" ]; then
+                    patch_report_vector_pass "v18" && V18_ACTIVE=true
+                    patch_report_vector_pass "v20" && V20_ACTIVE=true
+                    patch_report_vector_pass "v21" && V21_ACTIVE=true
+                else
+                    jar_symbol_called "$_MIUI_JAR" "shouldBypassFullScreenIntent" && V18_ACTIVE=true
+                    jar_symbol_called "$_MIUI_JAR" "shouldKeepNotificationsOnClean" && V20_ACTIVE=true
+                    jar_symbol_called "$_MIUI_JAR" "shouldPreventFold" && V21_ACTIVE=true
+                fi
             fi
         fi
 
@@ -683,18 +853,6 @@ case "$ACTION" in
         read_wake_grace_config
         read_unfold_config
         read_dual_users_json
-
-        V20_ACTIVE=false
-        if [ -n "$_MIUI_JAR" ] && grep -aFm1 -q "shouldKeepNotificationsOnClean" "$_MIUI_JAR" 2>/dev/null; then
-            V20_ACTIVE=true
-        fi
-
-        V21_ACTIVE=false
-        if [ -n "$_MIUI_JAR" ] && grep -aFm1 -q "shouldPreventFold" "$_MIUI_JAR" 2>/dev/null; then
-            V21_ACTIVE=true
-        fi
-
-        PATCH_REPORT_JSON=$(read_json_file_or_null "$MODDIR/patch_report.json")
 
         printf '{"status":"ok","mode":"%s","packages":%s,"installed":%s,"prestart":"%s","sound_active":%s,"sound_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"channel_sync":{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s},"gms_parity":{"powerkeeper_gms_control":"%s","boot_apply":%s,"v18_active":%s},"fsi_packages":%s,"keep_mode":"%s","keep_packages":%s,"v20_active":%s,"wake_grace":%s,"unfold_mode":"%s","unfold_packages":%s,"v21_active":%s,"dual_users":%s,"patch_report":%s}\n' \
             "$(json_escape "$MODE")" "$PACKAGES" "$USER_PKGS" "$(json_escape "$PRESTART")" "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY" "$SYNC_BOOT" "$SYNC_SOUND" "$SYNC_VIB" "$SYNC_LOCK" "$SYNC_FLOAT" "$ALERT_GROUP_FIX" "$ALERT_ANTI_MUTE_UPDATE" "$ALERT_UNTHROTTLE_ALERT" "$(json_escape "$PK_GMS_CTRL")" "$PK_GMS_BOOT" "$V18_ACTIVE" "$FSI_JSON" "$(json_escape "$KEEP_MODE")" "$KEEP_JSON" "$V20_ACTIVE" "$WAKE_GRACE" "$(json_escape "$UNFOLD_MODE")" "$UNFOLD_JSON" "$V21_ACTIVE" "$DUAL_USERS_JSON" "$PATCH_REPORT_JSON"
@@ -747,42 +905,38 @@ case "$ACTION" in
 
 
     save_config)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        
+        read_json_payload "$2"
+
         # Extract and validate mode
-        NEW_MODE=$(echo "$BODY" | grep -o '"mode":"[^"]*"' | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        NEW_MODE=$(json_get_str "mode" | tr '[:lower:]' '[:upper:]')
         case "$NEW_MODE" in
             ALL|WHITELIST|BLACKLIST) ;;
             *) NEW_MODE="ALL" ;;
         esac
-        
+
         # Extract and sanitize package list (only valid package names)
-        PKGS=$(echo "$BODY" | sed -n 's/.*"packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        PKGS=$(json_get_pkg_array "packages")
 
         _sc_locked=0
         acquire_conf_lock && _sc_locked=1
 
         # Extract FSI packages (preserve saved list when key is omitted from payload)
         read_fsi_packages
-        if echo "$BODY" | grep -q '"fsi_packages":\['; then
-            FSI_NEW=$(echo "$BODY" | sed -n 's/.*"fsi_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "fsi_packages"; then
+            FSI_NEW=$(json_get_pkg_array "fsi_packages")
         else
             FSI_NEW="$FSI_PKGS"
         fi
 
         # Keep-notifications policy (absent from older WebUI payloads: keep what is saved)
         read_keep_config
-        NEW_KEEP_MODE=$(echo "$BODY" | grep -o '"keep_mode":"[^"]*"' | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        NEW_KEEP_MODE=$(json_get_str "keep_mode" | tr '[:lower:]' '[:upper:]')
         case "$NEW_KEEP_MODE" in
             OFF|SELECTED|ALL) ;;
             *) NEW_KEEP_MODE="$KEEP_MODE" ;;
         esac
-        if echo "$BODY" | grep -q '"keep_packages":\['; then
-            KEEP_NEW=$(echo "$BODY" | sed -n 's/.*"keep_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "keep_packages"; then
+            KEEP_NEW=$(json_get_pkg_array "keep_packages")
         else
             KEEP_NEW="$KEEP_PKGS"
         fi
@@ -792,19 +946,19 @@ case "$ACTION" in
         read_unfold_config
 
         # 15s post-wake grace (preserve saved value if absent from payload)
-        _SET_WG=$(echo "$BODY" | grep -o '"wake_grace":[a-z]*' | cut -d: -f2 | tr -d ' \r\n')
+        _SET_WG=$(json_get_bool "wake_grace")
         NEW_WAKE_GRACE="$WAKE_GRACE"
         [ "$_SET_WG" = "true" ] && NEW_WAKE_GRACE="true"
         [ "$_SET_WG" = "false" ] && NEW_WAKE_GRACE="false"
 
         # Vector 21 unfold policy (preserve saved values if absent from payload)
-        NEW_UNFOLD_MODE=$(echo "$BODY" | grep -o '"unfold_mode":"[^"]*"' | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        NEW_UNFOLD_MODE=$(json_get_str "unfold_mode" | tr '[:lower:]' '[:upper:]')
         case "$NEW_UNFOLD_MODE" in
             OFF|SELECTED|ALL) ;;
             *) NEW_UNFOLD_MODE="$UNFOLD_MODE" ;;
         esac
-        if echo "$BODY" | grep -q '"unfold_packages":\['; then
-            UNFOLD_NEW=$(echo "$BODY" | sed -n 's/.*"unfold_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "unfold_packages"; then
+            UNFOLD_NEW=$(json_get_pkg_array "unfold_packages")
         else
             UNFOLD_NEW="$UNFOLD_PKGS"
         fi
@@ -856,14 +1010,31 @@ case "$ACTION" in
         chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null || true
         [ "$_sc_locked" -eq 1 ] && release_conf_lock
 
-        # Best-effort MIUI fold preference update for newly selected unfold packages (non-fatal, 0 overhead)
-        if [ "$NEW_UNFOLD_MODE" = "SELECTED" ] && [ -n "$UNFOLD_NEW" ]; then
-            echo "$UNFOLD_NEW" | while read -r _upkg; do
+        # Best-effort MIUI fold preference update for newly added/removed unfold packages (non-fatal, 0 overhead)
+        if [ "$NEW_UNFOLD_MODE" = "SELECTED" ]; then
+            if [ -n "$UNFOLD_NEW" ]; then
+                echo "$UNFOLD_NEW" | while read -r _upkg; do
+                    [ -z "$_upkg" ] && continue
+                    if [ -z "$UNFOLD_PKGS" ] || ! printf '%s\n' "$UNFOLD_PKGS" | grep -Fqx -- "$_upkg"; then
+                        content call --uri content://statusbar.notification --method setFold \
+                            --extra package:s:"$_upkg" --extra canFold:b:false >/dev/null 2>&1 || true
+                    fi
+                done
+            fi
+            if [ -n "$UNFOLD_PKGS" ]; then
+                echo "$UNFOLD_PKGS" | while read -r _upkg; do
+                    [ -z "$_upkg" ] && continue
+                    if [ -z "$UNFOLD_NEW" ] || ! printf '%s\n' "$UNFOLD_NEW" | grep -Fqx -- "$_upkg"; then
+                        content call --uri content://statusbar.notification --method setFold \
+                            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
+                    fi
+                done
+            fi
+        elif [ "$NEW_UNFOLD_MODE" = "OFF" ] && [ -n "$UNFOLD_PKGS" ]; then
+            echo "$UNFOLD_PKGS" | while read -r _upkg; do
                 [ -z "$_upkg" ] && continue
-                if [ -z "$UNFOLD_PKGS" ] || ! printf '%s\n' "$UNFOLD_PKGS" | grep -Fqx -- "$_upkg"; then
-                    content call --uri content://statusbar.notification --method setFold \
-                        --extra package:s:"$_upkg" --extra canFold:b:false >/dev/null 2>&1 || true
-                fi
+                content call --uri content://statusbar.notification --method setFold \
+                    --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
             done
         fi
 
@@ -895,14 +1066,10 @@ case "$ACTION" in
         ;;
 
     set_wake_grace)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        _SET_WG=$(echo "$BODY" | grep -o '"wake_grace":[a-z]*' | cut -d: -f2 | tr -d ' \r\n')
+        read_json_payload "$2"
+        _SET_WG=$(json_get_bool "wake_grace")
         if [ -z "$_SET_WG" ]; then
-            case "$BODY" in
+            case "$RAW_BODY" in
                 true|1) _SET_WG="true" ;;
                 false|0) _SET_WG="false" ;;
             esac
@@ -918,14 +1085,10 @@ case "$ACTION" in
         ;;
 
     set_alert_fix)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        _SET_GRP=$(echo "$BODY" | grep -o '"group_alert_fix":[a-z]*' | cut -d: -f2)
-        _SET_MUTE=$(echo "$BODY" | grep -o '"anti_mute_update":[a-z]*' | cut -d: -f2)
-        _SET_UALT=$(echo "$BODY" | grep -o '"unthrottle_alert":[a-z]*' | cut -d: -f2)
+        read_json_payload "$2"
+        _SET_GRP=$(json_get_bool "group_alert_fix")
+        _SET_MUTE=$(json_get_bool "anti_mute_update")
+        _SET_UALT=$(json_get_bool "unthrottle_alert")
 
         read_alert_fix_config
 
@@ -945,12 +1108,8 @@ case "$ACTION" in
         ;;
 
     set_prestart)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        VAL=$(echo "$BODY" | grep -o '"prestart":"[^"]*"' | cut -d: -f2 | tr -d '"')
+        read_json_payload "$2"
+        VAL=$(json_get_str "prestart")
         [ "$VAL" = "false" ] && VAL="false" || VAL="true"
         setprop persist.sys.miui.prestart "$VAL"
         printf '{"status":"ok","prestart":"%s"}\n' "$VAL"
@@ -959,8 +1118,10 @@ case "$ACTION" in
     repatch_status)
         if [ -f "$MODDIR/repatch.sh" ]; then
             STATUS_OUT=$(sh "$MODDIR/repatch.sh" status 2>/dev/null)
+            _RS_RC=$?
         else
-            STATUS_OUT="state=ok"
+            STATUS_OUT=""
+            _RS_RC=1
         fi
         
         ST_STATE=$(printf '%s\n' "$STATUS_OUT" | grep "^state=" | head -n1 | cut -d= -f2- | tr -d '\r\n')
@@ -970,7 +1131,9 @@ case "$ACTION" in
         ST_LAST=$(printf '%s\n' "$STATUS_OUT" | grep "^last=" | head -n1 | cut -d= -f2-)
         ST_CONFLICTS=$(printf '%s\n' "$STATUS_OUT" | grep "^conflicts=" | head -n1 | cut -d= -f2-)
         
-        [ -z "$ST_STATE" ] && ST_STATE="ok"
+        if [ "$_RS_RC" -ne 0 ] || [ -z "$ST_STATE" ]; then
+            ST_STATE="unknown"
+        fi
         
         printf '{"status":"ok","state":"%s","current":"%s","stored":"%s","active":"%s","last":"%s","conflicts":"%s"}\n' \
             "$(json_escape "$ST_STATE")" "$(json_escape "$ST_CUR")" "$(json_escape "$ST_STORED")" \
@@ -996,35 +1159,60 @@ case "$ACTION" in
         ;;
 
     test_push)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        TARGET_PKG=$(echo "$BODY" | grep -o '"package":"[^"]*"' | cut -d: -f2 | tr -d '"')
-        
+        read_json_payload "$2"
+        TARGET_PKG=$(json_get_str "package")
+
         # Strictly validate package name pattern
         if [ -z "$TARGET_PKG" ] || ! echo "$TARGET_PKG" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
             echo '{"status":"error","message":"Valid target package required"}'
             exit 0
         fi
 
-        # 1. Force-stop the target package first to measure wake from stopped state
-        am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
+        # 1. Force-stop only User 0 so Dual Apps (User 999) are not killed or miscounted
+        am force-stop --user 0 "$TARGET_PKG" >/dev/null 2>&1 || am force-stop "$TARGET_PKG" >/dev/null 2>&1 || true
         sleep 0.2 2>/dev/null || sleep 1
 
-        # 2. Fire broadcast WITHOUT --include-stopped-packages flag
+        # 2. Fire broadcast to User 0 WITHOUT --include-stopped-packages flag
         T_START=$(now_ms)
-        OUTPUT=$(am broadcast -a com.google.android.c2dm.intent.RECEIVE -p "$TARGET_PKG" 2>&1)
+        OUTPUT=$(am broadcast --user 0 -a com.google.android.c2dm.intent.RECEIVE -p "$TARGET_PKG" 2>&1)
         T_END=$(now_ms)
         DIFF=$((T_END - T_START))
         [ "$DIFF" -lt 0 ] && DIFF=0
 
-        # 3. Check if target process was woken up
+        # 3. Check if User 0 target process was woken up (avoid false positives from User 999 Dual Apps)
         sleep 0.3 2>/dev/null || sleep 1
         IS_RUNNING=false
-        PID=$(pidof "$TARGET_PKG" 2>/dev/null)
-        [ -n "$PID" ] && IS_RUNNING=true
+        _U0_UID=$(pm list packages -U --user 0 "$TARGET_PKG" 2>/dev/null | awk -v p="$TARGET_PKG" '
+            {
+                sub(/^package:/, "");
+                split($0, a, " ");
+                if (a[1] == p) {
+                    for (i = 2; i <= length(a); i++) {
+                        if (a[i] ~ /^uid:/) {
+                            u = a[i]; sub(/^uid:/, "", u); sub(/,.*/, "", u);
+                            if (u ~ /^[0-9]+$/) { print u; exit; }
+                        }
+                    }
+                }
+            }
+        ')
+        if [ -n "$_U0_UID" ]; then
+            _PS_MATCH=$(ps -A -o UID,NAME 2>/dev/null | awk -v u="$_U0_UID" -v p="$TARGET_PKG" '$1 == u && $2 == p { print $1; exit }')
+            if [ -n "$_PS_MATCH" ]; then
+                IS_RUNNING=true
+            else
+                # Fallback when Toybox ps formats USER as u0_aNNN instead of numeric UID
+                _APP_ID=$((_U0_UID % 100000))
+                if [ "$_APP_ID" -ge 10000 ]; then
+                    _U0_USER="u0_a$((_APP_ID - 10000))"
+                    _PS_MATCH=$(ps -A -o USER,NAME 2>/dev/null | awk -v u="$_U0_USER" -v p="$TARGET_PKG" '$1 == u && $2 == p { print $1; exit }')
+                    [ -n "$_PS_MATCH" ] && IS_RUNNING=true
+                fi
+            fi
+        else
+            PID=$(pidof "$TARGET_PKG" 2>/dev/null)
+            [ -n "$PID" ] && IS_RUNNING=true
+        fi
 
         printf '{"status":"ok","package":"%s","latency_ms":%d,"running":%s,"woke_from_stopped":%s,"output":"%s"}\n' \
             "$(json_escape "$TARGET_PKG")" "$DIFF" "$IS_RUNNING" "$IS_RUNNING" "$(json_escape "$OUTPUT")"
@@ -1042,13 +1230,9 @@ case "$ACTION" in
         ;;
 
     set_sound_feature)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        FEAT=$(echo "$BODY" | grep -o '"feature":"[^"]*"' | cut -d: -f2 | tr -d '"')
-        VAL=$(echo "$BODY" | grep -o '"enabled":[^,}]*' | cut -d: -f2 | tr -d ' "')
+        read_json_payload "$2"
+        FEAT=$(json_get_str "feature")
+        VAL=$(json_get_bool "enabled")
 
         case "$FEAT" in
             miui_cooldown|android15_cooldown|offbody_mute) ;;
@@ -1168,11 +1352,8 @@ case "$ACTION" in
         ;;
 
     sync_channels|run_channel_sync)
-        _CS_BODY=""
-        if [ -n "$2" ]; then
-            _CS_BODY="$2"
-        fi
-        _CS_FORCE=$(printf '%s' "$_CS_BODY" | grep -o '"force":[a-z]*' | cut -d: -f2 | tr -d ' \r\n')
+        read_json_payload "$2"
+        _CS_FORCE=$(json_get_bool "force")
         # Clear synced cache on explicit force or legacy no-arg manual sync; preserve cache when force=false
         if [ "$_CS_FORCE" != "false" ]; then
             rm -f "$SYNCED_CACHE_FILE" 2>/dev/null || true
@@ -1184,7 +1365,7 @@ case "$ACTION" in
     set_pk_gms|toggle_pk_gms)
         _target="$2"
         if [ -z "$_target" ] || [ "$_target" = "toggle" ]; then
-            _curr=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+            _curr=$(read_pk_gms_control)
             if [ "$_curr" = "false" ]; then
                 _target="true"
             else
@@ -1194,8 +1375,7 @@ case "$ACTION" in
         if [ "$_target" = "false" ]; then
             _pk_rc=0
             disarm_powerkeeper_gms "$STOCK_CONF" >/dev/null 2>&1 || _pk_rc=$?
-            _live_pk=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-              --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+            _live_pk=$(read_pk_gms_control)
             if [ "$_pk_rc" -ne 0 ] && [ "$_live_pk" != "false" ]; then
                 printf '{"status":"error","message":"Failed to disarm PowerKeeper GMS control","powerkeeper_gms_control":"%s"}\n' "$(json_escape "${_live_pk:-unknown}")"
                 exit 1
@@ -1203,8 +1383,7 @@ case "$ACTION" in
             [ -n "$_live_pk" ] && _target="$_live_pk"
         else
             if command -v restore_powerkeeper_state >/dev/null 2>&1 && restore_powerkeeper_state "$STOCK_CONF" >/dev/null 2>&1; then
-                _target=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-                  --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+                _target=$(read_pk_gms_control)
                 [ -z "$_target" ] && _target="true"
             else
                 content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
@@ -1239,13 +1418,13 @@ case "$ACTION" in
         chcon u:object_r:system_data_file:s0 "$PK_BOOT_CONF" 2>/dev/null || true
 
         if [ "$_target" = "true" ]; then
-            _curr=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+            _curr=$(read_pk_gms_control)
             if [ "$_curr" != "false" ]; then
                 disarm_powerkeeper_gms "$STOCK_CONF" >/dev/null 2>&1
             fi
         fi
 
-        _curr_pk=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+        _curr_pk=$(read_pk_gms_control)
         [ -z "$_curr_pk" ] && _curr_pk="unknown"
         printf '{"status":"ok","boot_apply":%s,"powerkeeper_gms_control":"%s"}\n' "$_target" "$(json_escape "$_curr_pk")"
         ;;
@@ -1257,20 +1436,16 @@ case "$ACTION" in
         ;;
 
     save_channel_sync_config)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        _boot=$(echo "$BODY" | grep -o '"auto_sync_boot":[^,}]*' | cut -d: -f2 | tr -d ' "')
+        read_json_payload "$2"
+        _boot=$(json_get_bool "auto_sync_boot")
         [ "$_boot" = "false" ] || _boot="true"
-        _sound=$(echo "$BODY" | grep -o '"sync_sound":[^,}]*' | cut -d: -f2 | tr -d ' "')
+        _sound=$(json_get_bool "sync_sound")
         [ "$_sound" = "false" ] || _sound="true"
-        _vib=$(echo "$BODY" | grep -o '"sync_vibration":[^,}]*' | cut -d: -f2 | tr -d ' "')
+        _vib=$(json_get_bool "sync_vibration")
         [ "$_vib" = "false" ] || _vib="true"
-        _lock=$(echo "$BODY" | grep -o '"sync_lockscreen":[^,}]*' | cut -d: -f2 | tr -d ' "')
+        _lock=$(json_get_bool "sync_lockscreen")
         [ "$_lock" = "false" ] || _lock="true"
-        _float=$(echo "$BODY" | grep -o '"sync_float":[^,}]*' | cut -d: -f2 | tr -d ' "')
+        _float=$(json_get_bool "sync_float")
         [ "$_float" = "false" ] || _float="true"
 
         TMP_SYNC="$DATA_DIR/fcm_channel_sync.json.tmp.$$"
@@ -1360,7 +1535,10 @@ case "$ACTION" in
             [ -n "$_u0_scan" ] && printf '%s\n' "$_u0_scan" | notif_update_description "$MODDIR" >/dev/null 2>&1 || true
         fi
         printf '%s\n' "$SCAN" | awk '
-            NF == 2 { if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\""; else off = off (off ? "," : "") "\"" $1 "\"" }
+            NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") {
+                if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\"";
+                else off = off (off ? "," : "") "\"" $1 "\"";
+            }
             END { printf "{\"status\":\"ok\",\"on\":[%s],\"off\":[%s]}\n", on, off }'
         ;;
 
@@ -1370,24 +1548,24 @@ case "$ACTION" in
             exit 1
         fi
         # Payload: {"state":"on"|"off","scope":"all"} or {"state":...,"packages":[...]} (supports both pkg and uid:pkg)
-        if [ -n "$2" ]; then BODY="$2"; else BODY="$(cat 2>/dev/null)"; fi
-        STATE=$(echo "$BODY" | grep -o '"state":"[a-z]*"' | cut -d'"' -f4)
+        read_json_payload "$2"
+        STATE=$(json_get_str "state")
         case "$STATE" in
             on|off) ;;
             *) echo '{"status":"error","message":"Invalid state"}'; exit 1 ;;
         esac
-        if echo "$BODY" | grep -q '"scope":"all"'; then
+        if [ "$(json_get_str "scope")" = "all" ]; then
             # Only apps that are not already in the wanted state.
             if command -v notif_scan_all >/dev/null 2>&1; then
                 SCAN=$(notif_scan_all)
             else
                 SCAN=$(notif_scan)
             fi
-            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $2 != s { print $1 }')
+            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") && $2 != s { print $1 }')
         else
             # Only listed third-party apps that can post notifications, each
             # checked on its own: a full scan takes seconds.
-            LISTED=$(echo "$BODY" | sed -n 's/.*"packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^([0-9]+:)?[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$')
+            LISTED=$(json_get_pkg_array "packages" 1)
             SCAN=$(for _entry in $LISTED; do
                 case "$_entry" in
                     *:*)
@@ -1400,7 +1578,7 @@ case "$ACTION" in
                         ;;
                 esac
             done)
-            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $2 != s { print $1 }')
+            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") && $2 != s { print $1 }')
         fi
         DONE=0
         FAILED=0
@@ -1414,13 +1592,16 @@ case "$ACTION" in
             fi
         done
         # The new state of the apps checked above, without scanning again.
-        RESULT=$(printf '%s\n' "$SCAN" | XNF_OK="$OK" awk -v s="$STATE" 'NF == 2 { print $1, (index(ENVIRON["XNF_OK"], " " $1 " ") ? s : $2) }')
+        RESULT=$(printf '%s\n' "$SCAN" | XNF_OK="$OK" awk -v s="$STATE" 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") { print $1, (index(ENVIRON["XNF_OK"], " " $1 " ") ? s : $2) }')
         # The counts on the module card are refreshed in the background (User 0 only, matching service.sh & action.sh).
         if command -v notif_scan >/dev/null 2>&1 && command -v notif_update_description >/dev/null 2>&1; then
             ( notif_scan | notif_update_description "$MODDIR" ) </dev/null >/dev/null 2>&1 &
         fi
         printf '%s\n' "$RESULT" | awk -v done="$DONE" -v failed="$FAILED" '
-            NF == 2 { if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\""; else off = off (off ? "," : "") "\"" $1 "\"" }
+            NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") {
+                if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\"";
+                else off = off (off ? "," : "") "\"" $1 "\"";
+            }
             END { printf "{\"status\":\"ok\",\"changed\":%d,\"failed\":%d,\"on\":[%s],\"off\":[%s]}\n", done, failed, on, off }'
         ;;
 
@@ -1428,6 +1609,7 @@ case "$ACTION" in
         # On-demand telemetry flush (0 background threads/timers)
         am broadcast -a com.google.android.c2dm.intent.XNF_DUMP_STATS >/dev/null 2>&1 || true
         sleep 0.15 2>/dev/null || true
+        [ -s "$STATS_FILE" ] || sleep 0.15 2>/dev/null || true
 
         if command -v collect_diagnostics >/dev/null 2>&1; then
             _DIAG_RAW=$(collect_diagnostics "$MODDIR" 2>/dev/null)
@@ -1442,7 +1624,7 @@ case "$ACTION" in
                     break
                 fi
             done
-            _d_pk=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=[a-z]*' | cut -d= -f2 | head -n1)
+            _d_pk=$(read_pk_gms_control)
             [ -z "$_d_pk" ] && _d_pk="unknown"
             _d_ba=$(cat "$MODDIR/boot_attempts" 2>/dev/null | tr -cd '0-9')
             [ -z "$_d_ba" ] && _d_ba="0"
@@ -1462,16 +1644,16 @@ dual_users=
 boot_attempts=$_d_ba"
         fi
 
-        _DIAG_JSON=$(printf '%s\n' "$_DIAG_RAW" | tr -d '\001-\010\013\014\016-\037' | awk '
+        _DIAG_JSON=$(printf '%s\n' "$_DIAG_RAW" | awk '
             BEGIN { printf "{"; first = 1 }
             /^[a-zA-Z0-9_]+=/ {
                 eq = index($0, "=");
                 k = substr($0, 1, eq - 1);
                 v = substr($0, eq + 1);
-                gsub(/\r/, "", v);
+                gsub(/\t/, " ", v);
+                gsub(/[[:cntrl:]]/, "", v);
                 gsub(/\\/, "\\\\", v);
                 gsub(/"/, "\\\"", v);
-                gsub(/\t/, " ", v);
                 if (!first) printf ",";
                 printf "\"%s\":\"%s\"", k, v;
                 first = 0;
@@ -1485,14 +1667,14 @@ boot_attempts=$_d_ba"
 
         _LOGS_JSON="[]"
         if [ -f "$MODDIR/repatch.log" ]; then
-            _LOGS_JSON=$(tail -n 30 "$MODDIR/repatch.log" 2>/dev/null | tr -d '\001-\010\013\014\016-\037' | awk '
+            _LOGS_JSON=$(tail -n 30 "$MODDIR/repatch.log" 2>/dev/null | awk '
                 BEGIN { printf "["; first = 1 }
                 {
                     s = $0;
-                    gsub(/\r/, "", s);
+                    gsub(/\t/, " ", s);
+                    gsub(/[[:cntrl:]]/, "", s);
                     gsub(/\\/, "\\\\", s);
                     gsub(/"/, "\\\"", s);
-                    gsub(/\t/, " ", s);
                     if (!first) printf ",";
                     printf "\"%s\"", s;
                     first = 0;
@@ -1534,19 +1716,12 @@ boot_attempts=$_d_ba"
         ;;
 
     import_profile)
-        if [ -n "$2" ]; then
-            BODY="$2"
-        else
-            BODY="$(cat 2>/dev/null)"
-        fi
-        # Normalize whitespace/newlines for POSIX sed/grep extraction
-        BODY=$(printf '%s' "$BODY" | tr '\r\n' '  ')
-        if ! printf '%s' "$BODY" | grep -Eq '"(version|mode|packages|channel_sync)"[[:space:]]*:'; then
+        read_json_payload "$2"
+        if ! printf '%s' "$NORM_BODY" | grep -Eq '"(version|mode|packages|channel_sync)":'; then
             echo '{"status":"error","message":"Invalid profile JSON"}'
             exit 1
         fi
-        # Collapse spaces around colons after keys for consistent parsing
-        _NORM=$(printf '%s' "$BODY" | sed 's/"[[:space:]]*:[[:space:]]*/":/g')
+        _NORM="$NORM_BODY"
 
         _imp_locked=0
         acquire_conf_lock && _imp_locked=1
@@ -1568,53 +1743,53 @@ boot_attempts=$_d_ba"
         read_channel_sync_config
         read_pk_boot_config
 
-        NEW_MODE=$(printf '%s' "$_NORM" | grep -o '"mode":"[^"]*"' | head -n1 | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        NEW_MODE=$(json_get_str "mode" | tr '[:lower:]' '[:upper:]')
         case "$NEW_MODE" in
             ALL|WHITELIST|BLACKLIST) ;;
             *) NEW_MODE="$_CUR_MODE" ;;
         esac
-        if printf '%s' "$_NORM" | grep -q '"packages":\['; then
-            PKGS=$(printf '%s' "$_NORM" | sed -n 's/.*"packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "packages"; then
+            PKGS=$(json_get_pkg_array "packages")
         else
             PKGS="$_CUR_PKGS"
         fi
 
-        if printf '%s' "$_NORM" | grep -q '"fsi_packages":\['; then
-            FSI_NEW=$(printf '%s' "$_NORM" | sed -n 's/.*"fsi_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "fsi_packages"; then
+            FSI_NEW=$(json_get_pkg_array "fsi_packages")
         else
             FSI_NEW="$FSI_PKGS"
         fi
 
-        NEW_KEEP_MODE=$(printf '%s' "$_NORM" | grep -o '"keep_mode":"[^"]*"' | head -n1 | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        NEW_KEEP_MODE=$(json_get_str "keep_mode" | tr '[:lower:]' '[:upper:]')
         case "$NEW_KEEP_MODE" in
             OFF|SELECTED|ALL) ;;
             *) NEW_KEEP_MODE="$KEEP_MODE" ;;
         esac
-        if printf '%s' "$_NORM" | grep -q '"keep_packages":\['; then
-            KEEP_NEW=$(printf '%s' "$_NORM" | sed -n 's/.*"keep_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "keep_packages"; then
+            KEEP_NEW=$(json_get_pkg_array "keep_packages")
         else
             KEEP_NEW="$KEEP_PKGS"
         fi
 
-        _SET_WG=$(printf '%s' "$_NORM" | grep -o '"wake_grace":[a-z]*' | head -n1 | cut -d: -f2)
+        _SET_WG=$(json_get_bool "wake_grace")
         NEW_WAKE_GRACE="$WAKE_GRACE"
         [ "$_SET_WG" = "true" ] && NEW_WAKE_GRACE="true"
         [ "$_SET_WG" = "false" ] && NEW_WAKE_GRACE="false"
 
-        NEW_UNFOLD_MODE=$(printf '%s' "$_NORM" | grep -o '"unfold_mode":"[^"]*"' | head -n1 | cut -d: -f2 | tr -d '"' | tr '[:lower:]' '[:upper:]')
+        NEW_UNFOLD_MODE=$(json_get_str "unfold_mode" | tr '[:lower:]' '[:upper:]')
         case "$NEW_UNFOLD_MODE" in
             OFF|SELECTED|ALL) ;;
             *) NEW_UNFOLD_MODE="$UNFOLD_MODE" ;;
         esac
-        if printf '%s' "$_NORM" | grep -q '"unfold_packages":\['; then
-            UNFOLD_NEW=$(printf '%s' "$_NORM" | sed -n 's/.*"unfold_packages":\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | tr -d '" ' | grep -E '^[a-zA-Z0-9._-]+$')
+        if json_has_array "unfold_packages"; then
+            UNFOLD_NEW=$(json_get_pkg_array "unfold_packages")
         else
             UNFOLD_NEW="$UNFOLD_PKGS"
         fi
 
-        _SET_GRP=$(printf '%s' "$_NORM" | grep -o '"group_alert_fix":[a-z]*' | head -n1 | cut -d: -f2)
-        _SET_MUTE=$(printf '%s' "$_NORM" | grep -o '"anti_mute_update":[a-z]*' | head -n1 | cut -d: -f2)
-        _SET_UALT=$(printf '%s' "$_NORM" | grep -o '"unthrottle_alert":[a-z]*' | head -n1 | cut -d: -f2)
+        _SET_GRP=$(json_get_bool "group_alert_fix")
+        _SET_MUTE=$(json_get_bool "anti_mute_update")
+        _SET_UALT=$(json_get_bool "unthrottle_alert")
         [ "$_SET_GRP" = "true" ] && ALERT_GROUP_FIX=true
         [ "$_SET_GRP" = "false" ] && ALERT_GROUP_FIX=false
         [ "$_SET_MUTE" = "true" ] && ALERT_ANTI_MUTE_UPDATE=true
@@ -1664,12 +1839,29 @@ boot_attempts=$_d_ba"
         fi
         [ "$_imp_locked" -eq 1 ] && release_conf_lock
 
-        # Best-effort MIUI fold preference update for imported SELECTED unfold packages
-        if [ "$NEW_UNFOLD_MODE" = "SELECTED" ] && [ -n "$UNFOLD_NEW" ]; then
-            echo "$UNFOLD_NEW" | while read -r _upkg; do
+        # Best-effort MIUI fold preference update for imported/removed unfold packages
+        if [ "$NEW_UNFOLD_MODE" = "SELECTED" ]; then
+            if [ -n "$UNFOLD_NEW" ]; then
+                echo "$UNFOLD_NEW" | while read -r _upkg; do
+                    [ -z "$_upkg" ] && continue
+                    content call --uri content://statusbar.notification --method setFold \
+                        --extra package:s:"$_upkg" --extra canFold:b:false >/dev/null 2>&1 || true
+                done
+            fi
+            if [ -n "$UNFOLD_PKGS" ]; then
+                echo "$UNFOLD_PKGS" | while read -r _upkg; do
+                    [ -z "$_upkg" ] && continue
+                    if [ -z "$UNFOLD_NEW" ] || ! printf '%s\n' "$UNFOLD_NEW" | grep -Fqx -- "$_upkg"; then
+                        content call --uri content://statusbar.notification --method setFold \
+                            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
+                    fi
+                done
+            fi
+        elif [ "$NEW_UNFOLD_MODE" = "OFF" ] && [ -n "$UNFOLD_PKGS" ]; then
+            echo "$UNFOLD_PKGS" | while read -r _upkg; do
                 [ -z "$_upkg" ] && continue
                 content call --uri content://statusbar.notification --method setFold \
-                    --extra package:s:"$_upkg" --extra canFold:b:false >/dev/null 2>&1 || true
+                    --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
             done
         fi
 
@@ -1693,15 +1885,15 @@ boot_attempts=$_d_ba"
 
         # 2. Atomically restore channel sync config if present (POSIX ERE alternation)
         if printf '%s' "$_NORM" | grep -Eq '"(auto_sync_boot|sync_sound|sync_vibration|sync_lockscreen|sync_float)":'; then
-            _boot=$(printf '%s' "$_NORM" | grep -o '"auto_sync_boot":[a-z]*' | head -n1 | cut -d: -f2)
+            _boot=$(json_get_bool "auto_sync_boot")
             case "$_boot" in true|false) ;; *) _boot="$SYNC_BOOT" ;; esac
-            _sound=$(printf '%s' "$_NORM" | grep -o '"sync_sound":[a-z]*' | head -n1 | cut -d: -f2)
+            _sound=$(json_get_bool "sync_sound")
             case "$_sound" in true|false) ;; *) _sound="$SYNC_SOUND" ;; esac
-            _vib=$(printf '%s' "$_NORM" | grep -o '"sync_vibration":[a-z]*' | head -n1 | cut -d: -f2)
+            _vib=$(json_get_bool "sync_vibration")
             case "$_vib" in true|false) ;; *) _vib="$SYNC_VIB" ;; esac
-            _lock=$(printf '%s' "$_NORM" | grep -o '"sync_lockscreen":[a-z]*' | head -n1 | cut -d: -f2)
+            _lock=$(json_get_bool "sync_lockscreen")
             case "$_lock" in true|false) ;; *) _lock="$SYNC_LOCK" ;; esac
-            _float=$(printf '%s' "$_NORM" | grep -o '"sync_float":[a-z]*' | head -n1 | cut -d: -f2)
+            _float=$(json_get_bool "sync_float")
             case "$_float" in true|false) ;; *) _float="$SYNC_FLOAT" ;; esac
 
             TMP_SYNC="$DATA_DIR/fcm_channel_sync.json.tmp.$$"
@@ -1715,7 +1907,7 @@ boot_attempts=$_d_ba"
         fi
 
         # 3. Atomically restore PowerKeeper boot apply config if present
-        _pkb=$(printf '%s' "$_NORM" | grep -o '"pk_boot":[a-z]*' | head -n1 | cut -d: -f2)
+        _pkb=$(json_get_bool "pk_boot")
         if [ "$_pkb" = "true" ] || [ "$_pkb" = "false" ]; then
             _tmp_boot="${PK_BOOT_CONF}.tmp.$$"
             printf '%s\n' "$_pkb" > "$_tmp_boot"
@@ -1726,9 +1918,9 @@ boot_attempts=$_d_ba"
         fi
 
         # 4. Best-effort restore sound feature toggles if present
-        _sf_miui=$(printf '%s' "$_NORM" | grep -o '"miui_cooldown":[a-z]*' | head -n1 | cut -d: -f2)
-        _sf_a15=$(printf '%s' "$_NORM" | grep -o '"android15_cooldown":[a-z]*' | head -n1 | cut -d: -f2)
-        _sf_off=$(printf '%s' "$_NORM" | grep -o '"offbody_mute":[a-z]*' | head -n1 | cut -d: -f2)
+        _sf_miui=$(json_get_bool "miui_cooldown")
+        _sf_a15=$(json_get_bool "android15_cooldown")
+        _sf_off=$(json_get_bool "offbody_mute")
         if [ "$_sf_miui" = "true" ] || [ "$_sf_a15" = "true" ] || [ "$_sf_off" = "true" ]; then
             create_sound_backup_if_needed
         fi

@@ -237,6 +237,13 @@
   "diag.val.connected": "कनेक्टेड",
   "diag.val.disconnected": "डिस्कनेक्टेड",
   "diag.val.none": "कोई नहीं",
+  "diag.val.whitelisted": "श्वेतसूचीबद्ध",
+  "diag.val.exempt": "छूट प्राप्त",
+  "diag.val.restricted": "प्रतिबंधित",
+  "diag.val.monitored": "निगरानी में",
+  "diag.val.metamodule": "मेटामॉड्यूल",
+  "diag.val.stealth": "स्टेल्थ माउंट",
+  "diag.val.stock": "स्टॉक",
   "diag.vectors.empty": "अभी कोई patch_report.json नहीं है (इंस्टॉल/पुनः पैच पर बनता है)।",
   "diag.stats.empty": "अभी कोई लाइव काउंटर नहीं है (पुश टेस्ट करें या पैच किए गए सिस्टम में रीबूट करें)।",
   "diag.stat.c2dm": "C2DM बचाए गए",
@@ -254,5 +261,11 @@
   "diag.push.error": "पुश टेस्ट विफल:",
   "diag.logs.empty": "अभी कोई लॉग प्रविष्टि नहीं है।",
   "diag.copy": "रिपोर्ट कॉपी करें",
-  "diag.toast.copied": "निदान रिपोर्ट क्लिपबोर्ड पर कॉपी की गई"
+  "diag.toast.copied": "निदान रिपोर्ट क्लिपबोर्ड पर कॉपी की गई",
+  "rom.state.unknown": "अज्ञात",
+  "rom.hint.unknown": "फ़्रेमवर्क पैच की स्थिति पढ़ी नहीं जा सकी। पुनः प्रयास करने के लिए रिफ्रेश पर टैप करें।",
+  "diag.val.partial": "आंशिक",
+  "err.unknown": "अज्ञात त्रुटि",
+  "err.rebootFail": "रीबूट विफल रहा",
+  "err.clipboardFail": "क्लिपबोर्ड उपलब्ध नहीं है"
 }

@@ -95,6 +95,28 @@ for _target in \
     fi
 done
 
+# Also detach any remaining stealth bind-mounts originating from our fcm_stage
+# tmpfs (including system-trusted AOT .odex/.vdex/.art bind-mounts).
+if [ -r /proc/self/mountinfo ]; then
+    _fcm_mounts=$(awk '
+        {
+            for (i = 6; i <= NF; i++) {
+                if ($i == "-") {
+                    if ($(i+2) == "fcm_stage") m[++n] = $5
+                    break
+                }
+            }
+        }
+        END {
+            for (j = n; j >= 1; j--) print m[j]
+        }
+    ' /proc/self/mountinfo 2>/dev/null)
+    for _mp in $_fcm_mounts; do
+        [ -n "$_mp" ] || continue
+        umount -l "$_mp" 2>/dev/null || umount "$_mp" 2>/dev/null || true
+    done
+fi
+
 # Clean up any transient staging mounts in /dev
 for _stg in /dev/.fcm_stage_*; do
     if [ -d "$_stg" ]; then
@@ -131,14 +153,16 @@ if command -v forget_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
         forget_aot_cache "$MODDIR/cache" "$_isa"
     done
 fi
-rm -rf "$MODDIR/cache" 2>/dev/null
+rm -rf "$MODDIR/cache" "$MODDIR/system" 2>/dev/null
 
 # ==============================================================================
 # 3. Remove FCM Wake Filter Configuration and Staging Artifacts
 # ==============================================================================
 FSI_UNINSTALL_PKGS=""
+UNFOLD_UNINSTALL_PKGS=""
 if [ -f "/data/system/fcm_wake.conf" ]; then
     FSI_UNINSTALL_PKGS=$(grep -i "^FSI_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
+    UNFOLD_UNINSTALL_PKGS=$(grep -i "^UNFOLD_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
 fi
 
 # Give the FSI AppOps back to the modes recorded before the module granted them,
@@ -150,6 +174,16 @@ if [ -n "$FSI_UNINSTALL_PKGS" ] && command -v restore_fsi_appops >/dev/null 2>&1
     echo "$FSI_UNINSTALL_PKGS" | while read -r _pkg; do
         [ -z "$_pkg" ] && continue
         restore_fsi_appops "$MODDIR/stock_settings.conf" "$_pkg" keep
+    done
+fi
+
+# Re-enable stock HyperOS notification folding for any UNFOLD_PKG entries
+# immediately (best-effort) and also stage them for restore-on-boot.sh below.
+if [ -n "$UNFOLD_UNINSTALL_PKGS" ] && command -v content >/dev/null 2>&1; then
+    echo "$UNFOLD_UNINSTALL_PKGS" | while read -r _upkg; do
+        [ -z "$_upkg" ] && continue
+        content call --uri content://statusbar.notification --method setFold \
+            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
     done
 fi
 
@@ -168,7 +202,7 @@ rm -f /data/system/fcm_pk_boot.conf 2>/dev/null
 rm -f /data/system/fcm_pk_boot.conf.tmp.* 2>/dev/null
 rm -f /data/system/fcm_stats.json 2>/dev/null
 rm -f /data/system/fcm_stats.json.tmp 2>/dev/null
-rm -f /data/system/fcm_stats.json.tmp.* 2>/dev/null
+rm -f /data/system/fcm_stats.json.tmp.* /data/system/fcm_stats.json.*.tmp 2>/dev/null
 rm -f /data/system/fcm_sound_backup.json 2>/dev/null
 rm -f /data/system/fcm_sound_backup.json.tmp.* 2>/dev/null
 rm -f /data/system/fcm_sound_state.json 2>/dev/null
@@ -181,7 +215,7 @@ rm -f /data/system/fcm_sync_stats.tmp.* 2>/dev/null
 rm -rf /data/local/tmp/fcm_* 2>/dev/null
 rm -rf /data/local/tmp/fcm_patch_stage_* 2>/dev/null
 rm -rf /data/local/tmp/fcm_repatch_* 2>/dev/null
-rm -f /data/local/tmp/xnf_pkgs.* 2>/dev/null
+rm -f /data/local/tmp/xnf_pkgs* 2>/dev/null
 
 # ── Restore PowerKeeper GmsObserver and userTable rows to stock behavior ──
 # Only touch PowerKeeper if we actually recorded PowerKeeper state in stock_settings.conf
@@ -216,6 +250,12 @@ if [ -n "$FSI_UNINSTALL_PKGS" ]; then
     done
     chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
 fi
+if [ -n "$UNFOLD_UNINSTALL_PKGS" ]; then
+    echo "$UNFOLD_UNINSTALL_PKGS" | while read -r _upkg; do
+        [ -n "$_upkg" ] && echo "unfold_pkg:$_upkg" >> "$RESTORE_CONF" 2>/dev/null || true
+    done
+    chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
+fi
 if [ -f "$MODDIR/restore-on-boot.sh" ]; then
     cp -f "$MODDIR/restore-on-boot.sh" "$RESTORE_SCRIPT.tmp.$$" 2>/dev/null && \
         chmod 0755 "$RESTORE_SCRIPT.tmp.$$" 2>/dev/null && \
@@ -227,8 +267,9 @@ fi
 # 5. Clean Up Module Runtime Flags and Transient Files
 # ==============================================================================
 rm -rf "$MODDIR/repatch_pending" "$MODDIR/repatch_running" "$MODDIR/repatch_failed" "$MODDIR/repatch_reboot" \
-    "$MODDIR/wipe_cache_once" "$MODDIR/.defaults_applied" "$MODDIR/.gms_aot_compiled" "$MODDIR/skip_mount" \
+    "$MODDIR/wipe_cache_once" "$MODDIR/replace_cache_once" "$MODDIR/.defaults_applied" "$MODDIR/.gms_aot_compiled" "$MODDIR/skip_mount" \
     "$MODDIR/boot_attempts" "$MODDIR/.repatch.lock" "$MODDIR/repatch.log" \
+    "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* \
     "$MODDIR/patch_report.json" "$MODDIR"/patch_report.json.tmp.* \
     "$MODDIR/stock_settings.conf" "$MODDIR"/stock_settings.conf.tmp.* "$MODDIR"/*.lock 2>/dev/null || true
 

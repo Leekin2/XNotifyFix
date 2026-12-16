@@ -112,36 +112,16 @@ public class Main {
             (miuiResult.v3_note.isEmpty() ? "" : "  (" + miuiResult.v3_note + ")"));
         System.out.println("  [Vector 4] AutoStart C2DM Permission Bypass:   " + (miuiResult.v4_autostart_bypass ? "PASS ✓" : "FAIL ✗") +
             (miuiResult.v4_note.isEmpty() ? "" : "  (" + miuiResult.v4_note + ")"));
-        if (v1Result.v5_group_alert_fix) {
-            System.out.println("  [Vector 5] Group & Rate-Limit Alert Filter:    PASS ✓  (" + v1Result.v5_note + ")");
-        }
-        if (v1Result.v7_anti_mute_update) {
-            System.out.println("  [Vector 7] Anti-Mute On Update Engine:        PASS ✓  (" + v1Result.v7_note + ")");
-        }
-        if (miuiResult.v8_policy_intl) {
-            System.out.println("  [Vector 8] International Policy Mode:         PASS ✓  (" + miuiResult.v8_note + ")");
-        }
-        if (miuiResult.v9_aurogon_filter) {
-            System.out.println("  [Vector 9] Aurogon GMS Freeze Shield:         PASS ✓  (" + miuiResult.v9_note + ")");
-        }
-        if (v1Result.v14_playsound_unthrottle) {
-            System.out.println("  [Vector 14] Unthrottled PlaySound Bypass:      PASS ✓  (" + v1Result.v14_note + ")");
-        }
-        if (miuiResult.v17_running_compat) {
-            System.out.println("  [Vector 17] Running Compatibility Filter:      PASS ✓  (" + miuiResult.v17_note + ")");
-        }
-        if (miuiResult.v18_fullscreen_intent) {
-            System.out.println("  [Vector 18] FullScreenIntent VoIP Filter:      PASS ✓  (" + miuiResult.v18_note + ")");
-        }
-        if (miuiResult.v19_alarm_whitelist) {
-            System.out.println("  [Vector 19] AlarmManager Global Whitelist:     PASS ✓  (" + miuiResult.v19_note + ")");
-        }
-        if (miuiResult.v20_keep_notifications) {
-            System.out.println("  [Vector 20] Keep Notifications On Clean:       PASS ✓  (" + miuiResult.v20_note + ")");
-        }
-        if (miuiResult.v21_unfold_notif) {
-            System.out.println("  [Vector 21] Unimportant Notif Fold Shield:     PASS ✓  (" + miuiResult.v21_note + ")");
-        }
+        printOptionalVector("Vector 5",  "Group & Rate-Limit Alert Filter",  v1Result.v5_group_alert_fix,       v1Result.v5_note);
+        printOptionalVector("Vector 7",  "Anti-Mute On Update Engine",       v1Result.v7_anti_mute_update,      v1Result.v7_note);
+        System.out.println("  [Vector 8] International Policy Mode:         " + (miuiResult.v8_policy_intl ? "PASS ✓  (" + miuiResult.v8_note + ")" : "DISABLED (Preserved CN_MODEL)"));
+        printOptionalVector("Vector 9",  "Aurogon GMS Freeze Shield",        miuiResult.v9_aurogon_filter,      miuiResult.v9_note);
+        printOptionalVector("Vector 14", "Unthrottled PlaySound Bypass",     v1Result.v14_playsound_unthrottle, v1Result.v14_note);
+        printOptionalVector("Vector 17", "Running Compatibility Filter",     miuiResult.v17_running_compat,     miuiResult.v17_note);
+        printOptionalVector("Vector 18", "FullScreenIntent VoIP Filter",     miuiResult.v18_fullscreen_intent,  miuiResult.v18_note);
+        printOptionalVector("Vector 19", "AlarmManager Global Whitelist",    miuiResult.v19_alarm_whitelist,    miuiResult.v19_note);
+        printOptionalVector("Vector 20", "Keep Notifications On Clean",      miuiResult.v20_keep_notifications, miuiResult.v20_note);
+        printOptionalVector("Vector 21", "Unimportant Notif Fold Shield",    miuiResult.v21_unfold_notif,       miuiResult.v21_note);
         System.out.println("-------------------------------------------------");
 
         boolean allPassed = v1Result.success && miuiResult.success &&
@@ -196,6 +176,16 @@ public class Main {
         }
         System.out.println("=================================================");
         System.exit(0);
+    }
+
+    private static void printOptionalVector(String id, String title, boolean passed, String note) {
+        String label = String.format(Locale.ROOT, "  [%s] %-35s ", id, title + ":");
+        String suffix = (note != null && !note.isEmpty()) ? "  (" + note + ")" : "";
+        if (passed) {
+            System.out.println(label + "PASS ✓" + suffix);
+        } else {
+            System.out.println(label + "SKIP" + suffix);
+        }
     }
 
     private static int parseSdk(String sdkArg) {
@@ -291,7 +281,8 @@ public class Main {
     private static PatcherStrategy resolveStrategy(File servicesJar, File miuiServicesJar, String sdkArg, String osArg, String regionArg) {
         int sdk = parseSdk(sdkArg);
 
-        boolean isExplicitHyperOS = "hyperos".equalsIgnoreCase(osArg) || (sdk >= 34);
+        boolean isExplicitHyperOSArg = osArg != null && osArg.toLowerCase(Locale.ROOT).startsWith("hyperos");
+        boolean isExplicitHyperOS = isExplicitHyperOSArg || (sdk >= 34);
         boolean isExplicitMIUI14Arg = "miui14".equalsIgnoreCase(osArg);
         boolean isExplicitMIUI14 = isExplicitMIUI14Arg || (sdk == 33);
         boolean isChina = "cn".equalsIgnoreCase(regionArg) || "china".equalsIgnoreCase(regionArg);
@@ -302,8 +293,8 @@ public class Main {
         boolean hasDomesticPolicy = DexUtils.containerHasClass(miuiServicesJar, "Lcom/miui/server/greeze/DomesticPolicyManager;");
         boolean hasAms = DexUtils.containerHasClass(servicesJar, "Lcom/android/server/am/ActivityManagerService;");
 
-        // 0. Honor explicit --os miui14 (or --sdk 33 without --os hyperos) before bytecode heuristics
-        if (isExplicitMIUI14Arg || (sdk == 33 && !"hyperos".equalsIgnoreCase(osArg) && !hasBroadcastController)) {
+        // 0. Honor explicit --os miui14 (or --sdk 33 without --os hyperos*) before bytecode heuristics
+        if (isExplicitMIUI14Arg || (sdk == 33 && !isExplicitHyperOSArg && !hasBroadcastController)) {
             return new Miui14A13GlobalPatcherStrategy();
         }
 

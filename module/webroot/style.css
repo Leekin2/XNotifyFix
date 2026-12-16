@@ -1521,6 +1521,11 @@ input:checked + .slider:before {
     color: var(--text-secondary);
 }
 
+.diag-row .status-pill {
+    text-transform: none;
+    letter-spacing: 0.1px;
+}
+
 .diag-vectors {
     display: flex;
     flex-wrap: wrap;
@@ -1533,6 +1538,7 @@ input:checked + .slider:before {
     font-family: var(--font-mono);
     padding: 3px 8px;
     border-radius: var(--radius-full);
+    cursor: pointer;
 }
 
 .diag-vec-pill.pass {
@@ -1543,6 +1549,11 @@ input:checked + .slider:before {
 .diag-vec-pill.skip {
     background: var(--accent-amber-soft);
     color: var(--accent-amber-text);
+}
+
+.diag-vec-pill.fail {
+    background: var(--accent-rose-soft);
+    color: var(--accent-rose-text);
 }
 
 .diag-vec-pill.disabled {

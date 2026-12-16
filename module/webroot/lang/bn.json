@@ -237,6 +237,13 @@
   "diag.val.connected": "সংযুক্ত",
   "diag.val.disconnected": "বিচ্ছিন্ন",
   "diag.val.none": "নেই",
+  "diag.val.whitelisted": "হোয়াইটলিস্ট",
+  "diag.val.exempt": "অব্যাহতিপ্রাপ্ত",
+  "diag.val.restricted": "সীমাবদ্ধ",
+  "diag.val.monitored": "নজরদারিতে",
+  "diag.val.metamodule": "মেটামডিউল",
+  "diag.val.stealth": "স্টেলথ মাউন্ট",
+  "diag.val.stock": "স্টক",
   "diag.vectors.empty": "এখনও কোনো patch_report.json নেই (ইনস্টল/রি-প্যাচে তৈরি হয়)।",
   "diag.stats.empty": "এখনও কোনো লাইভ কাউন্টার নেই (পুশ টেস্ট করুন বা প্যাচড সিস্টেমে রিবুট করুন)।",
   "diag.stat.c2dm": "C2DM উদ্ধার",
@@ -254,5 +261,11 @@
   "diag.push.error": "পুশ টেস্ট ব্যর্থ:",
   "diag.logs.empty": "এখনও কোনো লগ নেই।",
   "diag.copy": "রিপোর্ট কপি করুন",
-  "diag.toast.copied": "ডায়াগনস্টিক রিপোর্ট ক্লিপবোর্ডে কপি হয়েছে"
+  "diag.toast.copied": "ডায়াগনস্টিক রিপোর্ট ক্লিপবোর্ডে কপি হয়েছে",
+  "rom.state.unknown": "অজানা",
+  "rom.hint.unknown": "ফ্রেমওয়ার্ক প্যাচের অবস্থা পড়া যায়নি। আবার চেষ্টা করতে রিফ্রেশে ট্যাপ করুন।",
+  "diag.val.partial": "আংশিক",
+  "err.unknown": "অজানা ত্রুটি",
+  "err.rebootFail": "রিবুট ব্যর্থ হয়েছে",
+  "err.clipboardFail": "ক্লিপবোর্ড উপলব্ধ নয়"
 }

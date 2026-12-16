@@ -237,6 +237,13 @@
   "diag.val.connected": "Conectado",
   "diag.val.disconnected": "Desconectado",
   "diag.val.none": "Nenhum",
+  "diag.val.whitelisted": "Liberado",
+  "diag.val.exempt": "Isento",
+  "diag.val.restricted": "Restrito",
+  "diag.val.monitored": "Monitorado",
+  "diag.val.metamodule": "Metamódulo",
+  "diag.val.stealth": "Montagem Oculta",
+  "diag.val.stock": "Original",
   "diag.vectors.empty": "Nenhum patch_report.json ainda (gerado na instalação/reaplicação).",
   "diag.stats.empty": "Sem contadores ainda (dispare um push ou reinicie no framework modificado).",
   "diag.stat.c2dm": "C2DM Resgatados",
@@ -254,5 +261,11 @@
   "diag.push.error": "Falha no teste de push:",
   "diag.logs.empty": "Nenhuma entrada de log ainda.",
   "diag.copy": "Copiar Relatório",
-  "diag.toast.copied": "Relatório de diagnóstico copiado"
+  "diag.toast.copied": "Relatório de diagnóstico copiado",
+  "rom.state.unknown": "Desconhecido",
+  "rom.hint.unknown": "Não foi possível ler o estado do patch do framework. Toque em Atualizar para tentar novamente.",
+  "diag.val.partial": "Parcial",
+  "err.unknown": "Erro desconhecido",
+  "err.rebootFail": "Falha ao reiniciar",
+  "err.clipboardFail": "Área de transferência indisponível"
 }

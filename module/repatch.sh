@@ -18,7 +18,16 @@
 # Usage: repatch.sh status | run
 # ==============================================================================
 
-MODDIR=${0%/*}
+MODDIR="${0%/*}"
+if [ -z "$MODDIR" ] || [ "$MODDIR" = "." ] || [ "$MODDIR" = "$0" ] || [ ! -d "$MODDIR" ]; then
+    if [ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ]; then
+        MODDIR="$MODPATH"
+    elif [ -d "/data/adb/modules/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules/fcm_notification_fix"
+    elif [ -d "/data/adb/modules_update/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules_update/fcm_notification_fix"
+    fi
+fi
 LOG="$MODDIR/repatch.log"
 
 # shellcheck source=common.sh
@@ -185,6 +194,7 @@ cmd_run() {
     _repatch_cleanup() {
         [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" 2>/dev/null
         [ -n "$PUB_DIR" ] && rm -rf "$PUB_DIR" 2>/dev/null
+        rm -rf "$MODDIR/cache/.build.$$" 2>/dev/null
         rm -rf "$LOCK_DIR" "$FLAG_RUNNING" 2>/dev/null
     }
     trap _repatch_cleanup EXIT INT TERM
@@ -379,21 +389,35 @@ cmd_run() {
         echo "$CUR" > "$MODDIR/stock/fingerprint"
     fi
 
-    # Pre-compile system_server AOT cache (dex2oat)
-    if compile_aot_cache "$MODDIR/framework/services.jar" "$SERVICES_LIVE" "$MODDIR/framework/miui-services.jar" "$MIUI_LIVE" "$MODDIR/cache"; then
+    # Pre-compile system_server AOT cache (dex2oat) in archive-only staging mode
+    # so live /data/dalvik-cache is NEVER overwritten while stock system_server
+    # is still running. post-fs-data.sh atomically deploys the staged cache on
+    # the next boot via replace_cache_once before zygote starts.
+    if compile_aot_cache "$MODDIR/framework/services.jar" "$SERVICES_LIVE" "$MODDIR/framework/miui-services.jar" "$MIUI_LIVE" "$MODDIR/cache" "archive-only"; then
         if [ -n "$COMPILED_DOWNSTREAM_COUNT" ] && [ "$COMPILED_DOWNSTREAM_COUNT" -gt 0 ]; then
-            log "native AOT speed compilation complete (services + $COMPILED_DOWNSTREAM_COUNT downstream components)"
+            log "native AOT speed compilation staged for next boot (services + $COMPILED_DOWNSTREAM_COUNT downstream components)"
         else
-            log "native AOT speed compilation complete"
+            log "native AOT speed compilation staged for next boot"
         fi
         if [ -n "$AOT_ARCHIVE_WARNING" ]; then
             log "WARNING: AOT cache archive incomplete ($AOT_ARCHIVE_WARNING): the compiled cache will not survive ART's nightly cleanup"
         fi
+        if [ -d "$MODDIR/cache" ]; then
+            for _aot_f in "$MODDIR"/cache/*/*; do
+                [ -f "$_aot_f" ] || continue
+                case "${_aot_f##*/}" in .*) continue ;; esac
+                chmod 0644 "$_aot_f" 2>/dev/null || true
+                chown 0:0 "$_aot_f" 2>/dev/null || true
+                chcon u:object_r:system_file:s0 "$_aot_f" 2>/dev/null || true
+            done
+        fi
+        touch "$MODDIR/replace_cache_once"
         rm -f "$MODDIR/wipe_cache_once"
     else
         # Fallback: signal post-fs-data to purge stale dalvik-cache on first boot.
         # No archive either - a half-built cache must not be restored at boot.
-        rm -rf "$MODDIR/cache" 2>/dev/null
+        log "WARNING: native AOT compilation failed (${AOT_COMPILE_ERROR:-unknown}); stale dalvik-cache will be purged on next boot"
+        rm -rf "$MODDIR/cache" "$MODDIR/replace_cache_once" 2>/dev/null
         touch "$MODDIR/wipe_cache_once"
     fi
 

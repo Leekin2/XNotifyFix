@@ -1,5 +1,14 @@
 #!/system/bin/sh
-MODDIR=${0%/*}
+MODDIR="${0%/*}"
+if [ -z "$MODDIR" ] || [ "$MODDIR" = "." ] || [ "$MODDIR" = "$0" ] || [ ! -d "$MODDIR" ]; then
+    if [ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ]; then
+        MODDIR="$MODPATH"
+    elif [ -d "/data/adb/modules/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules/fcm_notification_fix"
+    elif [ -d "/data/adb/modules_update/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules_update/fcm_notification_fix"
+    fi
+fi
 
 # 1. Purge stale dalvik-cache artifacts ONCE on first boot after install/update
 #
@@ -17,17 +26,29 @@ if [ -f "$MODDIR/wipe_cache_once" ]; then
     rm -rf /data/dalvik-cache/*/*@framework@miui-services.jar@classes.* 2>/dev/null
     rm -rf /data/dalvik-cache/*/*apprecovery* 2>/dev/null
     rm -rf /data/dalvik-cache/*/apex@*@javalib@service-* 2>/dev/null
-    rm -rf "$MODDIR/cache" 2>/dev/null
+    rm -rf "$MODDIR/cache" "$MODDIR/replace_cache_once" 2>/dev/null
     rm -f "$MODDIR/wipe_cache_once"
 fi
 
-# A re-patch cannot survive a reboot, so a running flag found this early was
-# left behind by one that was killed. Drop it, or the module would report
-# "re-patching" forever and refuse to start a new attempt.
+# A re-patch cannot survive a reboot, so a running flag or temp staging dir
+# found this early was left behind by one that was killed (LMKD/reboot).
+# Recover framework/ if killed mid-rotation, then drop all stale leftovers.
 if [ -f "$MODDIR/repatch_running" ] || [ -d "$MODDIR/.repatch.lock" ]; then
     rm -rf "$MODDIR/repatch_running" "$MODDIR/.repatch.lock" 2>/dev/null
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] previous re-patch was interrupted by a reboot" >> "$MODDIR/repatch.log"
 fi
+if [ ! -d "$MODDIR/framework" ]; then
+    for _old_fw in "$MODDIR"/framework.old.*; do
+        if [ -f "$_old_fw/services.jar" ] && [ -f "$_old_fw/miui-services.jar" ]; then
+            if mv "$_old_fw" "$MODDIR/framework" 2>/dev/null; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] recovered framework directory from interrupted re-patch ($_old_fw)" >> "$MODDIR/repatch.log"
+            fi
+            break
+        fi
+    done
+fi
+rm -rf "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* "$MODDIR"/cache/.build.* \
+       /data/local/tmp/fcm_repatch_* /data/local/tmp/fcm_verify.* /data/local/tmp/xnf_pkgs* 2>/dev/null
 
 # Keep repatch.log bounded (last 500 lines) so it never grows unboundedly across reboots.
 if [ -f "$MODDIR/repatch.log" ]; then
@@ -55,7 +76,8 @@ cleanup_staged_system_dir() {
 }
 
 # Helper to purge archived AOT cache and patched dalvik-cache artifacts when
-# falling back to stock framework (boot-loop guard trip or post-OTA mismatch).
+# falling back to stock framework (boot-loop guard trip, OTA mismatch, or
+# mount rollback).
 cleanup_aot_leftovers() {
     if command -v forget_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
         for _aot_isa_dir in "$MODDIR"/cache/*/; do
@@ -63,8 +85,38 @@ cleanup_aot_leftovers() {
             forget_aot_cache "$MODDIR/cache" "$(basename "$_aot_isa_dir")"
         done
     fi
+    rm -f "$MODDIR/replace_cache_once" 2>/dev/null
     rm -f /data/dalvik-cache/*/*@framework@services.jar@classes.* 2>/dev/null
     rm -f /data/dalvik-cache/*/*@framework@miui-services.jar@classes.* 2>/dev/null
+    rm -f /data/dalvik-cache/*/*apprecovery* 2>/dev/null
+    rm -f /data/dalvik-cache/*/apex@*@javalib@service-* 2>/dev/null
+}
+
+# Helper to deploy or restore archived AOT cache into /data/dalvik-cache right
+# after patched framework jars are validated and committed (never on fallback).
+deploy_aot_cache() {
+    if command -v restore_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
+        _isa="$(resolve_isa 2>/dev/null)"
+        if [ -n "$_isa" ]; then
+            if [ -f "$MODDIR/replace_cache_once" ]; then
+                _restored="$(restore_aot_cache "$MODDIR/cache" "$_isa" force)"
+                rm -f "$MODDIR/replace_cache_once" 2>/dev/null
+                if [ "${_restored:-0}" -gt 0 ] 2>/dev/null; then
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] deployed $_restored staged OTA AOT artifact(s) to /data/dalvik-cache/$_isa" >> "$MODDIR/repatch.log"
+                fi
+            else
+                _restored="$(restore_aot_cache "$MODDIR/cache" "$_isa")"
+                if [ "${_restored:-0}" -gt 0 ] 2>/dev/null; then
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] restored $_restored AOT artifact(s) removed from /data/dalvik-cache/$_isa" >> "$MODDIR/repatch.log"
+                fi
+            fi
+        fi
+    fi
+}
+
+record_boot_attempt() {
+    echo $((_attempts + 1)) > "$MODDIR/boot_attempts" 2>/dev/null
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR/boot_attempts" "$MODDIR"
 }
 
 # Boot-loop guard. service.sh deletes boot_attempts once sys.boot_completed=1, so
@@ -118,20 +170,6 @@ fi
 
 # Clear transient state flags
 rm -f "$MODDIR/repatch_pending" "$MODDIR/repatch_reboot" "$MODDIR/repatch_failed"
-
-# 2.5 Put the AOT cache back if ART's nightly cleanup took it
-# BackgroundDexoptJob unlinks every /data/dalvik-cache artifact ART did not
-# produce, ours included; the archive under $MODDIR/cache keeps the inodes and
-# this restores the names before zygote starts (see restore_aot_cache).
-if command -v restore_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
-    _isa="$(resolve_isa 2>/dev/null)"
-    if [ -n "$_isa" ]; then
-        _restored="$(restore_aot_cache "$MODDIR/cache" "$_isa")"
-        if [ "${_restored:-0}" -gt 0 ] 2>/dev/null; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] restored $_restored AOT artifact(s) removed from /data/dalvik-cache/$_isa" >> "$MODDIR/repatch.log"
-        fi
-    fi
-fi
 
 # 3. Anonymous In-Memory tmpfs Stealth Mounts
 # Files are staged in a transient private tmpfs in RAM, verified, bind-mounted
@@ -273,15 +311,11 @@ fi
 # Both source JARs and target destinations must be present and valid
 if [ -z "$SERVICES_SRC" ] || [ ! -f "$SERVICES_SRC" ] || [ ! -e "$SERVICES_DST" ] || \
    [ -z "$MIUI_SRC" ] || [ ! -f "$MIUI_SRC" ] || [ -z "$MIUI_DST" ] || [ ! -e "$MIUI_DST" ]; then
+    cleanup_staged_system_dir
+    cleanup_aot_leftovers
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: framework source or destination missing (services: $SERVICES_SRC -> $SERVICES_DST, miui: $MIUI_SRC -> $MIUI_DST)" >> "$MODDIR/repatch.log"
     exit 0
 fi
-
-# Only count this boot against the boot-loop guard now that firmware matched and
-# valid patched jars are about to be served; flush to disk so a sudden crash
-# still records the attempt.
-echo $((_attempts + 1)) > "$MODDIR/boot_attempts" 2>/dev/null
-command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR/boot_attempts" "$MODDIR"
 
 # 3a. Prefer handing the mount to a skip_mount-respecting metamodule (mountify,
 #     or NoMount, which redirects the paths in the VFS without any mount).
@@ -313,6 +347,7 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
     _srv_rel="$(target_to_module_rel "$SERVICES_DST")"
     _miui_rel="$(target_to_module_rel "$MIUI_DST")"
     _staged=0
+    _oat_staged=0
     if [ -n "$_srv_rel" ] && [ -n "$_miui_rel" ]; then
         if [ "$_src_in_system" -eq 1 ]; then
             # Sources already sit in the system/ tree: keep it as published and
@@ -323,12 +358,19 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
             if mkdir -p "$MODDIR/system/${_srv_rel%/*}" "$MODDIR/system/${_miui_rel%/*}" 2>/dev/null && \
                ln -f "$SERVICES_SRC" "$MODDIR/system/$_srv_rel" 2>/dev/null && \
                ln -f "$MIUI_SRC" "$MODDIR/system/$_miui_rel" 2>/dev/null; then
-                # Ensure staged directories and hardlinked jars carry clean system_file
+                _isa="$(resolve_isa 2>/dev/null)"
+                if [ -n "$_isa" ] && command -v stage_system_aot_overlay >/dev/null 2>&1; then
+                    _oat_staged="$(stage_system_aot_overlay "$MODDIR" "$_isa" "${METAMODULE_ID:-}")"
+                fi
+                # Ensure staged directories and hardlinked files carry clean system_file
                 # permissions & SELinux contexts for OverlayFS / NoMount consumers.
-                find "$MODDIR/system" -type d -exec chmod 0755 {} + 2>/dev/null || true
-                find "$MODDIR/system" -type d -exec chcon u:object_r:system_file:s0 {} + 2>/dev/null || true
-                chmod 0644 "$MODDIR/system/$_srv_rel" "$MODDIR/system/$_miui_rel" 2>/dev/null || true
-                chcon u:object_r:system_file:s0 "$MODDIR/system/$_srv_rel" "$MODDIR/system/$_miui_rel" 2>/dev/null || true
+                # Use BusyBox-compatible `\;` instead of `+`.
+                find "$MODDIR/system" -type d -exec chmod 0755 {} \; 2>/dev/null || true
+                find "$MODDIR/system" -type d -exec chown 0:0 {} \; 2>/dev/null || true
+                find "$MODDIR/system" -type d -exec chcon u:object_r:system_file:s0 {} \; 2>/dev/null || true
+                find "$MODDIR/system" -type f -exec chmod 0644 {} \; 2>/dev/null || true
+                find "$MODDIR/system" -type f -exec chown 0:0 {} \; 2>/dev/null || true
+                find "$MODDIR/system" -type f -exec chcon u:object_r:system_file:s0 {} \; 2>/dev/null || true
                 _staged=1
             else
                 rm -rf "$MODDIR/system"
@@ -336,6 +378,14 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
         fi
     fi
     if [ "$_staged" -eq 1 ]; then
+        record_boot_attempt
+        if [ "${_oat_staged:-0}" -gt 0 ] 2>/dev/null; then
+            command -v purge_legacy_dalvik_cache >/dev/null 2>&1 && purge_legacy_dalvik_cache
+            rm -f "$MODDIR/replace_cache_once" 2>/dev/null
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] staged $_oat_staged system-trusted AOT artifact(s) into system/ overlay for ${METAMODULE_ID:-?}" >> "$MODDIR/repatch.log"
+        else
+            deploy_aot_cache
+        fi
         rm -f "$MODDIR/skip_mount"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] framework mount delegated to metamodule ${METAMODULE_ID:-?} via system/ (skip_mount cleared): $_srv_rel $(wc -c < "$MODDIR/system/$_srv_rel" 2>/dev/null) bytes, $_miui_rel $(wc -c < "$MODDIR/system/$_miui_rel" 2>/dev/null) bytes" >> "$MODDIR/repatch.log"
         exit 0
@@ -360,6 +410,233 @@ rollback_mounts() {
     for _tgt in $MOUNTED_TARGETS; do
         umount -l "$_tgt" 2>/dev/null || umount "$_tgt" 2>/dev/null || true
     done
+    cleanup_aot_leftovers
+}
+
+# Checks whether an existing mount at $1 is foreign (neither absent nor ours).
+# Returns 0 if safe to mount (unmounting our own previous mount if present), 1 if foreign.
+_prepare_stealth_target() {
+    _pst_dst="$1"
+    _pst_info=$(awk -v tgt="$_pst_dst" '
+        $5 == tgt {
+            r = $4;
+            for (i = 6; i <= NF; i++) {
+                if ($i == "-") { src = $(i+2); break; }
+            }
+        }
+        END { if (src != "") print src, r; }
+    ' /proc/self/mountinfo 2>/dev/null)
+    [ -z "$_pst_info" ] && return 0
+    _pst_src="${_pst_info%% *}"
+    _pst_root="${_pst_info#* }"
+    _pst_owned=0
+    case "$_pst_src" in
+        fcm_stage|"$MODDIR"/*|/data/adb/modules/fcm_notification_fix/*|/data/adb/modules_update/fcm_notification_fix/*)
+            _pst_owned=1 ;;
+    esac
+    case "$_pst_root" in
+        /adb/modules/fcm_notification_fix/*|/adb/modules_update/fcm_notification_fix/*)
+            _pst_owned=1 ;;
+    esac
+    if [ "$_pst_owned" -eq 1 ]; then
+        umount "$_pst_dst" 2>/dev/null || umount -l "$_pst_dst" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+# Mounts archived system-trusted AOT artifacts (.odex/.vdex/optional .art) over
+# existing stock /system/.../oat/<isa>/ targets via a single transient tmpfs
+# (no noexec, u:object_r:system_file:s0) so system_server gets real r-xp AOT
+# without a metamodule. Never aborts boot on individual artifact failures.
+mount_stealth_system_aot() {
+    _msa_mod="$1"
+    _msa_isa="$2"
+    STEALTH_AOT_MOUNTED=0
+    STEALTH_AOT_CORE_OK=0
+
+    [ -n "$_msa_mod" ] && [ -n "$_msa_isa" ] || return 1
+    command -v recover_aot_cache_dir >/dev/null 2>&1 || return 1
+    recover_aot_cache_dir "$_msa_mod/cache" "$_msa_isa" || return 1
+
+    _msa_cdir="$_msa_mod/cache/$_msa_isa"
+    _msa_map="$_msa_cdir/${AOT_SYS_MAP:-.sysmap}"
+    [ -s "$_msa_map" ] || return 1
+
+    # RAM budget guard: skip under severe memory pressure; core-only below 1 GB.
+    _msa_mem="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null | tr -cd '0-9')"
+    _msa_core_only=0
+    if [ -n "$_msa_mem" ]; then
+        if [ "$_msa_mem" -lt 384000 ]; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth AOT skipped (low MemAvailable=${_msa_mem} kB)" >> "$MODDIR/repatch.log"
+            return 1
+        elif [ "$_msa_mem" -lt 1048576 ]; then
+            _msa_core_only=1
+        fi
+    fi
+
+    _msa_groups="$(awk -F'|' '
+        NF < 2 { next }
+        {
+            name = $1; tgt = $2
+            if (name == "" || name ~ /\// || name ~ /^\./) next
+            if (tgt == "" || index(tgt, "..") > 0) next
+            if (tgt ~ /^\/system\/(system_ext|product)\//) next
+            if (tgt !~ /^\/(system|system_ext|product)\//) next
+            if (tgt ~ /\.odex$/) {
+                base = substr(tgt, 1, length(tgt) - 5)
+                if (!(base in seen)) { seen[base] = 1; order[++nb] = base }
+                on[base] = name; ot[base] = tgt
+            } else if (tgt ~ /\.vdex$/) {
+                base = substr(tgt, 1, length(tgt) - 5)
+                if (!(base in seen)) { seen[base] = 1; order[++nb] = base }
+                vn[base] = name; vt[base] = tgt
+            } else if (tgt ~ /\.art$/) {
+                base = substr(tgt, 1, length(tgt) - 4)
+                if (!(base in seen)) { seen[base] = 1; order[++nb] = base }
+                an[base] = name; at[base] = tgt
+            }
+        }
+        END {
+            for (i = 1; i <= nb; i++) {
+                b = order[i]
+                if (on[b] != "" && vn[b] != "") {
+                    print on[b] "|" ot[b] "|" vn[b] "|" vt[b] "|" an[b] "|" at[b]
+                }
+            }
+        }
+    ' "$_msa_map" 2>/dev/null)"
+    [ -n "$_msa_groups" ] || return 1
+
+    _msa_tmp="/dev/.fcm_stage_aot_$$"
+    mkdir -p "$_msa_tmp" || return 1
+    if ! mount -t tmpfs -o mode=0755,size=180M fcm_stage "$_msa_tmp" 2>/dev/null; then
+        rm -rf "$_msa_tmp" 2>/dev/null
+        return 1
+    fi
+
+    _msa_srv_ok=0
+    _msa_miui_ok=0
+    _msa_old_ifs="$IFS"
+    IFS='
+'
+    for _msa_row in $_msa_groups; do
+        IFS="$_msa_old_ifs"
+        [ -n "$_msa_row" ] || continue
+        _on=""; _ot=""; _vn=""; _vt=""; _an=""; _at=""
+        IFS='|' read -r _on _ot _vn _vt _an _at <<EOF
+$_msa_row
+EOF
+        IFS="$_msa_old_ifs"
+
+        if [ "$_msa_core_only" -eq 1 ]; then
+            case "$_ot" in
+                */services.odex|*/miui-services.odex) ;;
+                *) continue ;;
+            esac
+        fi
+
+        # Require both archive files and existing stock target files
+        [ -s "$_msa_cdir/$_on" ] && [ -s "$_msa_cdir/$_vn" ] || continue
+        [ -f "$_ot" ] && [ -f "$_vt" ] || continue
+
+        _use_art=0
+        if [ -n "$_an" ] && [ -n "$_at" ] && [ -s "$_msa_cdir/$_an" ] && [ -f "$_at" ]; then
+            _use_art=1
+        fi
+
+        # Validate no foreign mount owns any target in this JAR's OAT set
+        _prepare_stealth_target "$_ot" || continue
+        _prepare_stealth_target "$_vt" || continue
+        if [ "$_use_art" -eq 1 ] && ! _prepare_stealth_target "$_at"; then
+            _use_art=0
+        fi
+
+        # Stage copy + size check + 0644/0:0/system_file
+        _st_o="$_msa_tmp/$_on"
+        _st_v="$_msa_tmp/$_vn"
+        _sz_o=$(wc -c < "$_msa_cdir/$_on" 2>/dev/null || echo 0)
+        _sz_v=$(wc -c < "$_msa_cdir/$_vn" 2>/dev/null || echo 0)
+        if ! cp -f "$_msa_cdir/$_on" "$_st_o" 2>/dev/null || ! cp -f "$_msa_cdir/$_vn" "$_st_v" 2>/dev/null; then
+            rm -f "$_st_o" "$_st_v" 2>/dev/null
+            continue
+        fi
+        if [ "$(wc -c < "$_st_o" 2>/dev/null || echo 0)" -ne "$_sz_o" ] || \
+           [ "$(wc -c < "$_st_v" 2>/dev/null || echo 0)" -ne "$_sz_v" ]; then
+            rm -f "$_st_o" "$_st_v" 2>/dev/null
+            continue
+        fi
+        chmod 0644 "$_st_o" "$_st_v" 2>/dev/null || true
+        chown 0:0 "$_st_o" "$_st_v" 2>/dev/null || true
+        if ! chcon u:object_r:system_file:s0 "$_st_o" 2>/dev/null || \
+           ! chcon u:object_r:system_file:s0 "$_st_v" 2>/dev/null; then
+            rm -f "$_st_o" "$_st_v" 2>/dev/null
+            continue
+        fi
+
+        _st_a=""
+        if [ "$_use_art" -eq 1 ]; then
+            _st_a="$_msa_tmp/$_an"
+            _sz_a=$(wc -c < "$_msa_cdir/$_an" 2>/dev/null || echo 0)
+            if cp -f "$_msa_cdir/$_an" "$_st_a" 2>/dev/null && \
+               [ "$(wc -c < "$_st_a" 2>/dev/null || echo 0)" -eq "$_sz_a" ]; then
+                chmod 0644 "$_st_a" 2>/dev/null || true
+                chown 0:0 "$_st_a" 2>/dev/null || true
+                chcon u:object_r:system_file:s0 "$_st_a" 2>/dev/null || _use_art=0
+            else
+                _use_art=0
+            fi
+            [ "$_use_art" -eq 0 ] && rm -f "$_st_a" 2>/dev/null
+        fi
+
+        # Atomic per-JAR bind + remount,ro,bind (rollback this JAR's set on partial failure)
+        _jar_mounted=""
+        _jar_ok=1
+        if mount -o bind "$_st_o" "$_ot" 2>/dev/null && mount -o remount,ro,bind "$_ot" 2>/dev/null; then
+            _jar_mounted="$_ot"
+        else
+            umount -l "$_ot" 2>/dev/null || true
+            _jar_ok=0
+        fi
+        if [ "$_jar_ok" -eq 1 ]; then
+            if mount -o bind "$_st_v" "$_vt" 2>/dev/null && mount -o remount,ro,bind "$_vt" 2>/dev/null; then
+                _jar_mounted="$_jar_mounted $_vt"
+            else
+                umount -l "$_vt" 2>/dev/null || true
+                _jar_ok=0
+            fi
+        fi
+        if [ "$_jar_ok" -eq 1 ] && [ "$_use_art" -eq 1 ]; then
+            if mount -o bind "$_st_a" "$_at" 2>/dev/null && mount -o remount,ro,bind "$_at" 2>/dev/null; then
+                _jar_mounted="$_jar_mounted $_at"
+            else
+                umount -l "$_at" 2>/dev/null || true
+                _jar_ok=0
+            fi
+        fi
+
+        if [ "$_jar_ok" -eq 1 ]; then
+            MOUNTED_TARGETS="$MOUNTED_TARGETS $_jar_mounted"
+            STEALTH_AOT_MOUNTED=$((STEALTH_AOT_MOUNTED + 2 + _use_art))
+            case "$_ot" in
+                */services.odex) _msa_srv_ok=1 ;;
+                */miui-services.odex) _msa_miui_ok=1 ;;
+            esac
+        else
+            for _rb in $_jar_mounted; do
+                umount -l "$_rb" 2>/dev/null || umount "$_rb" 2>/dev/null || true
+            done
+        fi
+    done
+    IFS="$_msa_old_ifs"
+
+    umount -l "$_msa_tmp" 2>/dev/null || true
+    rm -rf "$_msa_tmp" 2>/dev/null || true
+
+    if [ "$_msa_srv_ok" -eq 1 ] && [ "$_msa_miui_ok" -eq 1 ]; then
+        STEALTH_AOT_CORE_OK=1
+    fi
+    [ "$STEALTH_AOT_MOUNTED" -gt 0 ]
 }
 
 if mount_stealth_jar "$SERVICES_SRC" "$SERVICES_DST" "services.jar"; then
@@ -376,6 +653,18 @@ else
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: failed to stealth-mount miui-services.jar to $MIUI_DST, rolling back" >> "$MODDIR/repatch.log"
     rollback_mounts
     exit 0
+fi
+
+record_boot_attempt
+_isa="$(resolve_isa 2>/dev/null)"
+if [ -n "$_isa" ] && mount_stealth_system_aot "$MODDIR" "$_isa"; then
+    if [ "$STEALTH_AOT_CORE_OK" -eq 1 ]; then
+        command -v purge_legacy_dalvik_cache >/dev/null 2>&1 && purge_legacy_dalvik_cache
+        rm -f "$MODDIR/replace_cache_once" 2>/dev/null
+    fi
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth-mounted $STEALTH_AOT_MOUNTED system-trusted AOT artifact(s) (core_ok=$STEALTH_AOT_CORE_OK)" >> "$MODDIR/repatch.log"
+else
+    deploy_aot_cache
 fi
 
 _ok_srv=no; grep -aqm1 FcmWakeFilter "$SERVICES_DST" 2>/dev/null && _ok_srv=yes

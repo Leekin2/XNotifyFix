@@ -114,22 +114,38 @@ public class Miui14A13GlobalServicesPatcher {
                                     continue;
                                 }
 
-                                System.out.println("  -> Injecting FcmWakeFilter hook into ActivityManagerService." + m.getName() + 
-                                    " (" + m.getParameters().size() + " params, Intent reg: v" + intentReg + ")");
+                                int callingUidParamIdx = DexUtils.findCallingUidParamIndex(m, intentParamIdx);
+                                int callingUidReg = (callingUidParamIdx >= 0 && ownLocals >= 2)
+                                    ? DexUtils.paramRegister(m, totalRegs, callingUidParamIdx)
+                                    : -1;
 
                                 Label endLabel = mut.newLabelForIndex(0);
-
-                                ImmutableMethodReference applyFlagsRef = new ImmutableMethodReference(
-                                    "Lcom/android/server/am/FcmWakeFilter;", "applyFlags",
-                                    Collections.singletonList("Landroid/content/Intent;"), "V");
 
                                 int cur = 0;
                                 // 1. move-object/from16 v0, intentReg
                                 mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, intentReg));
                                 // 2. if-eqz v0, :endLabel
                                 mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, endLabel));
-                                // 3. invoke-static {v0}, FcmWakeFilter->applyFlags(Intent)V
-                                mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, applyFlagsRef));
+                                if (callingUidReg >= 0) {
+                                    System.out.println("  -> Injecting FcmWakeFilter hook into ActivityManagerService." + m.getName()
+                                        + " (" + m.getParameters().size() + " params, Intent reg: v" + intentReg
+                                        + ", callingUid reg: v" + callingUidReg + ")");
+                                    ImmutableMethodReference applyFlagsRef = new ImmutableMethodReference(
+                                        "Lcom/android/server/am/FcmWakeFilter;", "applyFlags",
+                                        Arrays.asList("Landroid/content/Intent;", "I"), "V");
+                                    // 3. move/from16 v1, callingUidReg
+                                    mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_FROM16, 1, callingUidReg));
+                                    // 4. invoke-static {v0, v1}, FcmWakeFilter->applyFlags(Intent, int)V
+                                    mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0, applyFlagsRef));
+                                } else {
+                                    System.out.println("  -> Injecting FcmWakeFilter hook into ActivityManagerService." + m.getName()
+                                        + " (" + m.getParameters().size() + " params, Intent reg: v" + intentReg + ", 1-arg fallback)");
+                                    ImmutableMethodReference applyFlagsRef = new ImmutableMethodReference(
+                                        "Lcom/android/server/am/FcmWakeFilter;", "applyFlags",
+                                        Collections.singletonList("Landroid/content/Intent;"), "V");
+                                    // 3. invoke-static {v0}, FcmWakeFilter->applyFlags(Intent)V
+                                    mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, applyFlagsRef));
+                                }
 
                                 methods.add(new ImmutableMethod(
                                     m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
@@ -174,32 +190,30 @@ public class Miui14A13GlobalServicesPatcher {
                 }
             }
 
-            // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it
+            // Synthesize newly allocated carrier/overflow DEX entry (or entries if > 64K spilled)
             if (!replacementDexMap.containsKey(carrierEntryName) && (!fcmFilterClassDefs.isEmpty() || !spilledClasses.isEmpty())) {
                 List<ClassDef> carrierClasses = new ArrayList<>();
                 carrierClasses.addAll(fcmFilterClassDefs);
                 carrierClasses.addAll(spilledClasses);
-                int spillCount = spilledClasses.size();
                 spilledClasses.clear();
-                byte[] patchedBytes = DexUtils.writeDexBytes(
-                    workDir, "patched_miui14_a13_global_services_" + carrierEntryName, carrierClasses, detectedOpcodes);
-                replacementDexMap.put(carrierEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef (" + spillCount + " spilled classes) into newly allocated carrier entry " + carrierEntryName);
+                DexUtils.writeOverflowDexes(
+                    workDir, "patched_miui14_a13_global_services_", entryNames, replacementDexMap,
+                    carrierClasses, carrierEntryName, detectedOpcodes, Miui14A13GlobalServicesPatcher::isProtectedClass);
             }
 
             if (!spilledClasses.isEmpty()) {
-                String overflowEntryName = DexUtils.nextOverflowDexName(entryNames, replacementDexMap.keySet());
-                byte[] patchedBytes = DexUtils.writeDexBytes(
-                    workDir, "patched_miui14_a13_global_services_" + overflowEntryName, spilledClasses, detectedOpcodes);
-                replacementDexMap.put(overflowEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into overflow entry " + overflowEntryName);
-                spilledClasses.clear();
+                DexUtils.writeOverflowDexes(
+                    workDir, "patched_miui14_a13_global_services_", entryNames, replacementDexMap,
+                    spilledClasses, null, detectedOpcodes, Miui14A13GlobalServicesPatcher::isProtectedClass);
             }
 
             if (!targetFound || hookedMethodsCount == 0 || replacementDexMap.isEmpty()) {
                 result.details = "Target class " + TARGET_CLASS + " not found or no broadcastIntentLocked methods hooked in services.jar";
                 return result;
             }
+
+            // Release MultiDexContainer backing buffers before repacking to minimize peak heap under -Xmx512m.
+            container = null;
 
             System.out.println("[MIUI 14 / A13 Global services.jar] Repacking with 4-byte DEX alignment...");
             AlignedJarRepacker.repackJar(sourceJar, replacementDexMap, destJar);

@@ -195,11 +195,57 @@ rm -f "$FINAL_ZIP" "$OUT_DIR/${ZIP_NAME}.sha256"
 
 echo "[3/4] Packaging flashable KernelSU/Magisk module zip into out/$ZIP_NAME..."
 cd "$DIR/module"
-zip -r9 "$FINAL_ZIP" . -x "*.DS_Store" "*__MACOSX*"
+zip -r9 "$FINAL_ZIP" . \
+    -x "*.DS_Store" "*__MACOSX*" "*.tmp" "*.tmp.*" "*.bak" "*.log" \
+       "stock_settings.conf" "patch_report.json" "cache/*" "framework/*"
 cd "$DIR"
 
 ZIP_SIZE=$(ls -lh "$FINAL_ZIP" | awk '{print $5}')
 echo "  -> Created: $FINAL_ZIP ($ZIP_SIZE)"
+
+# 6b. Verify packaged ZIP integrity, Unix 0755 permissions, LF endings, and no stray artifacts
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$FINAL_ZIP" <<'PY'
+import sys, zipfile
+zp = sys.argv[1]
+exec_scripts = {
+    "customize.sh", "post-fs-data.sh", "service.sh", "uninstall.sh",
+    "restore-on-boot.sh", "common.sh", "repatch.sh", "action.sh",
+    "tools/patcher", "webroot/cgi-bin/exec",
+}
+lf_files = exec_scripts | {"module.prop"}
+forbidden = {"stock_settings.conf", "patch_report.json"}
+errs = []
+with zipfile.ZipFile(zp, "r") as zf:
+    bad_crc = zf.testzip()
+    if bad_crc is not None:
+        errs.append(f"CRC check failed on {bad_crc}")
+    names = set()
+    for info in zf.infolist():
+        name = info.filename
+        if name.endswith("/"):
+            continue
+        names.add(name)
+        base = name.rsplit("/", 1)[-1]
+        if base in forbidden or base.endswith((".tmp", ".bak", ".log")):
+            errs.append(f"Stray artifact packaged: {name}")
+        if name in exec_scripts:
+            mode = (info.external_attr >> 16) & 0o777
+            if info.create_system != 3 or (mode & 0o111) != 0o111:
+                errs.append(f"Missing Unix +x on {name} (create_system={info.create_system}, mode={oct(mode)})")
+        if name in lf_files:
+            if b"\r\n" in zf.read(name):
+                errs.append(f"CRLF detected in packaged {name}")
+    missing = sorted(exec_scripts - names)
+    if missing:
+        errs.append(f"Missing required scripts in ZIP: {missing}")
+if errs:
+    for e in errs:
+        print(f"[!] ZIP VERIFY FAILED: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"  -> Verified ZIP integrity, Unix 0755 permissions & LF endings ({len(names)} files)")
+PY
+fi
 
 # 7. Generate SHA256 Checksum & Sidecar File
 if command -v sha256sum >/dev/null 2>&1; then

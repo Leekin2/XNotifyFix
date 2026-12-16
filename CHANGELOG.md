@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.6.5 (versionCode: 21)
+### Highlights
+- **True Native AOT (`r-xp`) for `system_server` (Android 13–17)**: Compiled `services.odex`, `miui-services.odex`, downstream system-server components, and matching `.art` app images are now delivered through system-trusted `/system/.../oat/<isa>/` paths (via metamodule overlay or RAM-budgeted stealth bind-mount fallback) instead of `/data/dalvik-cache`, enabling real executable native code (`r-xp`), surviving ART cleanups, eliminating `(deleted)` cache loss, and saving ~115 MB of `/data` storage.
+
+### Fixed
+- **HyperOS 4 / Android 17 Anti-Mute on Update (Vector 7)**: Hooked directly at the `clearSoundLocked` / `clearVibrateLocked` gates so updates no longer mute alerts and `anti_mute_saved` counts accurately.
+- **15s Freeze Grace & Runtime Efficiency**: Fixed `:persistent` process matching for GMS, added a fast-path timestamp check to eliminate idle lock/CPU overhead, streamlined `FileObserver` events (`MOVED_FROM`, `IN_Q_OVERFLOW`), enforced real `callingUid` validation on `XNF_DUMP_STATS`, and guarded all injected hooks cleanly.
+- **Dual Apps (`User 999`) & Greezer Handling**: Fixed comma-separated multi-user UID parsing across boot/service/restore scripts, corrected `cmd greezer thuid` arguments, and verified live per-UID cgroup/Greezer state for both User 0 and User 999.
+- **Honest Diagnostics & WebUI Stability**: Removed all false-positive green states (role-deduplicated `r-xp` AOT check, real `patch_report.json` vector states including honest `SKIP` for V21 on HyperOS 4, strict `repatch_status`, stopped-app status, and `gms_wall` checks), fixed Toybox `tr` stripping hyphens from logs, added dynamic WebUI action timeouts, and fixed Turkish locale (`LC_ALL=C` + dotted `İ`) issues.
+- **Boot, F2FS & OTA Safety**: Added `fsync` + atomic writes and NUL-byte self-healing for `stock_settings.conf`, moved boot-attempt counting and AOT deployment after JAR validation, tightened rollback/uninstall cleanup, capped `dex2oat` threads (`-j4` + `nice -n 10`), and reduced patcher memory usage during linkage verification.
+
 ## v1.6.4 (versionCode: 20)
 ### Added
 - **HyperOS / Miuix WebUI Redesign**: Clean, emoji-free HyperOS-inspired interface with monochrome icons, an instant **Light / OLED Dark** theme toggle, and a collapsible **Installed Apps** panel.

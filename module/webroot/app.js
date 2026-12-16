@@ -208,11 +208,18 @@
      * ====================================================================== */
     let romState = null;
 
+    function joinErr(prefix, detail) {
+        const p = String(prefix || '').trim();
+        const d = String(detail || '').trim();
+        if (!d) return p;
+        return p ? (p + ' ' + d) : d;
+    }
+
     function showRomSkeleton(force) {
         if (romState && !force) {
             const badge = document.getElementById('romBadge');
             if (badge && romState.state === 'running') {
-                badge.className = 'status-pill status-running';
+                badge.className = 'status-pill status-stopped';
                 badge.textContent = t('rom.state.checking');
             }
             return;
@@ -220,7 +227,7 @@
         const badge = document.getElementById('romBadge');
         if (romState && force) {
             if (badge) {
-                badge.className = 'status-pill status-running';
+                badge.className = 'status-pill status-stopped';
                 badge.textContent = t('rom.state.checking');
             }
             return;
@@ -230,7 +237,7 @@
         const live = document.getElementById('romLive');
         const hint = document.getElementById('romHint');
         if (badge) {
-            badge.className = 'status-pill status-running';
+            badge.className = 'status-pill status-stopped';
             badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
         }
         if (cur) cur.innerHTML = '<span class="skeleton skeleton-text" style="width: 110px;"></span>';
@@ -239,13 +246,17 @@
         if (hint) hint.innerHTML = '<span class="skeleton skeleton-text" style="width: 65%; height: 11px;"></span>';
     }
 
+    let romStatusReqId = 0;
+
     async function refreshRomStatus(isManual) {
+        const reqId = ++romStatusReqId;
         showRomSkeleton(!!isManual);
         const res = await execAction('repatch_status');
-        if (res.data && res.data.state) {
+        if (reqId !== romStatusReqId) return;
+        if (res && res.success && res.data && res.data.state) {
             romState = res.data;
             saveStateCache({ rom_state: romState });
-        } else if (!romState) {
+        } else {
             romState = null;
         }
         renderRomStatus();
@@ -268,8 +279,11 @@
         if (!badge || !hint || !btn) return;
 
         if (!romState) {
-            badge.textContent = t('rom.state.checking');
+            badge.textContent = t('rom.state.unknown');
             badge.className = 'status-pill status-stopped';
+            document.getElementById('romCurrent').textContent = '—';
+            document.getElementById('romStored').textContent = '—';
+            document.getElementById('romLive').textContent = '—';
             hint.innerHTML = escapeHtml(t('rom.hint.unavailable'));
             setRepatchVisible(false);
             return;
@@ -281,12 +295,13 @@
             romState.active === 'yes' ? t('rom.live.patched') :
             romState.active === 'partial' ? t('rom.live.partial') : t('rom.live.stock');
 
-        const knownStates = new Set(['checking', 'ok', 'pending', 'running', 'failed', 'reboot', 'inactive']);
-        const state = knownStates.has(romState.state) ? romState.state : 'failed';
+        const knownStates = new Set(['checking', 'ok', 'pending', 'running', 'failed', 'reboot', 'inactive', 'unknown']);
+        const state = knownStates.has(romState.state) ? romState.state : 'unknown';
         badge.textContent = t('rom.state.' + state);
         badge.className = 'status-pill ' + (
             state === 'ok' ? 'status-running' :
-            state === 'failed' ? 'status-stopped' : 'status-warn'
+            state === 'failed' ? 'status-fail' :
+            (state === 'unknown' || state === 'checking') ? 'status-stopped' : 'status-warn'
         );
         const safeLast = romState.last ? escapeHtml(romState.last) : '';
         const safeConflicts = romState.conflicts ? escapeHtml(romState.conflicts) : '';
@@ -307,7 +322,7 @@
                 const res = await execAction('reboot');
                 if (!res || !res.success) {
                     btn.disabled = false;
-                    showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Reboot failed'));
+                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.rebootFail')));
                 }
             };
         } else {
@@ -348,6 +363,8 @@
     let soundFixHasBackup = false;
     let soundFixActive = false;
 
+    let hasStatusData = false;
+
     function updateSoundFixUI(active, hasBackup, features) {
         if (active !== undefined) soundFixActive = !!active;
         if (hasBackup !== undefined) soundFixHasBackup = !!hasBackup;
@@ -374,7 +391,10 @@
                             (alertFixConfig.unthrottle_alert ? 1 : 0);
 
         if (badge) {
-            if (countActive === 6) {
+            if (!hasStatusData && active === undefined && !features) {
+                badge.className = 'status-pill status-stopped';
+                badge.textContent = t('sound.badge.stock');
+            } else if (countActive === 6) {
                 badge.className = 'status-pill status-running';
                 badge.textContent = t('sound.badge.active');
             } else if (countActive > 0) {
@@ -416,8 +436,13 @@
 
     let soundFeatureQueue = new Map();
     let soundFeatureSaveInProgress = false;
+    let soundCardBusy = false;
 
     async function toggleSoundFeature(featureName, isEnabled) {
+        if (soundCardBusy) {
+            updateSoundFixUI();
+            return;
+        }
         soundFeatures[featureName] = !!isEnabled;
         soundFeatureQueue.set(featureName, !!isEnabled);
         if (soundFeatureSaveInProgress) return;
@@ -444,13 +469,13 @@
                     }
                 } else {
                     soundFeatureQueue.clear();
-                    showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                     await loadSoundFixStatus();
                 }
             }
         } catch (e) {
             soundFeatureQueue.clear();
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
             await loadSoundFixStatus();
         } finally {
             soundFeatureSaveInProgress = false;
@@ -458,6 +483,8 @@
     }
 
     async function applySoundFix() {
+        if (soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
+        soundCardBusy = true;
         const btn = document.getElementById('btnApplySound');
         if (btn) {
             btn.disabled = true;
@@ -485,13 +512,14 @@
                     await loadSoundFixStatus();
                 }
             } else {
-                showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                 await loadSoundFixStatus();
             }
         } catch (e) {
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
             await loadSoundFixStatus();
         } finally {
+            soundCardBusy = false;
             if (btn) {
                 btn.disabled = false;
                 btn.textContent = stripLeadingEmoji(t('sound.btn.apply'));
@@ -501,6 +529,8 @@
     }
 
     async function restoreSoundFix() {
+        if (soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
+        soundCardBusy = true;
         const btn = document.getElementById('btnRestoreSound');
         if (btn) {
             btn.disabled = true;
@@ -528,13 +558,14 @@
                     await loadSoundFixStatus();
                 }
             } else {
-                showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                 await loadSoundFixStatus();
             }
         } catch (e) {
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
             await loadSoundFixStatus();
         } finally {
+            soundCardBusy = false;
             if (btn) {
                 btn.disabled = false;
                 btn.style.opacity = '1';
@@ -813,6 +844,10 @@
     let lastAlertFixEnabled = false;
 
     async function toggleAlertFix(feature, isEnabled) {
+        if (soundCardBusy) {
+            updateAlertFixUI();
+            return;
+        }
         alertFixConfig[feature] = isEnabled;
         lastAlertFixFeature = feature;
         lastAlertFixEnabled = isEnabled;
@@ -828,7 +863,7 @@
 
                 if (!res || !res.success) {
                     if (!alertFixSavePending) {
-                        showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                        showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                         await loadSoundFixStatus();
                     }
                     continue;
@@ -847,7 +882,7 @@
             }
         } catch (e) {
             alertFixSavePending = false;
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
             await loadSoundFixStatus();
         } finally {
             alertFixSaveInProgress = false;
@@ -886,7 +921,10 @@
         if (swFloat) swFloat.checked = !!channelSyncConfig.sync_float;
 
         if (badge) {
-            if (channelSyncConfig.auto_sync_boot) {
+            if (!hasStatusData && !config) {
+                badge.className = 'status-pill status-stopped';
+                badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+            } else if (channelSyncConfig.auto_sync_boot) {
                 badge.className = 'status-pill status-running';
                 badge.textContent = t('sync.badge.auto');
             } else {
@@ -929,7 +967,7 @@
                 if (!res || !res.success) {
                     channelSyncSavePending = false;
                     updateChannelSyncUI(channelSyncConfig);
-                    showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                     return;
                 }
 
@@ -954,13 +992,17 @@
         } catch (e) {
             channelSyncSavePending = false;
             updateChannelSyncUI(channelSyncConfig);
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             channelSyncSaveInProgress = false;
         }
     }
 
+    let channelSyncRunInProgress = false;
+
     async function triggerChannelSync(force) {
+        if (channelSyncRunInProgress) return;
+        channelSyncRunInProgress = true;
         const isForce = !!force;
         const btnRun = document.getElementById('btnRunSync');
         const btnForce = document.getElementById('btnForceSync');
@@ -983,11 +1025,12 @@
                     showToast(t('sync.toast.all_up_to_date', { total: total }));
                 }
             } else {
-                showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Error'));
+                showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
         } catch (e) {
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
+            channelSyncRunInProgress = false;
             if (btnRun) {
                 btnRun.disabled = false;
                 btnRun.style.opacity = '1';
@@ -1003,20 +1046,67 @@
 
     // KernelSU / APatch / Magisk Execution Bridge
     let cbCounter = 0;
-    async function execAction(action, payload) {
+    const EXEC_ACTION_TIMEOUTS = {
+        'repatch_run': 180000,
+        'save_config': 60000,
+        'sync_channels': 90000,
+        'run_channel_sync': 90000,
+        'notif_status': 90000,
+        'notif_set': 90000,
+        'apply_sound_fix': 90000,
+        'restore_sound_fix': 90000,
+        'import_profile': 90000
+    };
+
+    async function execAction(action, payload, opts) {
         const ksuObj = (window.ksu || (typeof ksu !== 'undefined' ? ksu : null));
         if (!ksuObj || typeof ksuObj.exec !== 'function') {
             return { success: false, stderr: 'KernelSU bridge not available', data: null };
         }
 
+        const actStr = String(action || '');
+        const timeoutMs = (opts && opts.timeoutMs) || EXEC_ACTION_TIMEOUTS[actStr] || 25000;
+
         return new Promise((resolve) => {
-            const cbName = 'fcm_cb_' + Date.now() + '_' + (cbCounter++);
-            const escapedAction = String(action || '').replace(/'/g, "'\\''");
+            const seq = cbCounter++;
+            const cbName = 'fcm_cb_' + Date.now() + '_' + seq;
+            const escapedAction = actStr.replace(/'/g, "'\\''");
             const jsonPayload = payload ? (typeof payload === 'string' ? payload : JSON.stringify(payload)) : '';
-            const escapedPayload = jsonPayload.replace(/'/g, "'\\''");
-            const cmd = `sh /data/adb/modules/fcm_notification_fix/webroot/cgi-bin/exec '${escapedAction}' '${escapedPayload}'`;
+            const execLocator = 'E=/data/adb/modules/fcm_notification_fix/webroot/cgi-bin/exec; [ -f "$E" ] || E=/data/adb/modules_update/fcm_notification_fix/webroot/cgi-bin/exec;';
+            let cmd;
+            const useStdin = !!(opts && opts.useStdin) || jsonPayload.length > 4096;
+            if (jsonPayload && useStdin) {
+                let delim = '__XNF_EOF_' + seq + '__';
+                while (jsonPayload.indexOf(delim) !== -1) {
+                    delim += '_X';
+                }
+                cmd = `${execLocator} sh "$E" '${escapedAction}' <<'${delim}'\n${jsonPayload}\n${delim}`;
+            } else if (jsonPayload) {
+                const escapedPayload = jsonPayload.replace(/'/g, "'\\''");
+                cmd = `${execLocator} sh "$E" '${escapedAction}' '${escapedPayload}'`;
+            } else {
+                cmd = `${execLocator} sh "$E" '${escapedAction}'`;
+            }
+
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                delete window[cbName];
+                resolve({
+                    errno: 124,
+                    stdout: '',
+                    stderr: 'Timeout',
+                    success: false,
+                    data: null,
+                    timedOut: true
+                });
+            }, timeoutMs);
 
             window[cbName] = function(errno, stdout, stderr) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
                 delete window[cbName];
                 const outStr = (stdout || '').trim();
                 let data = null;
@@ -1040,6 +1130,9 @@
             try {
                 ksuObj.exec(cmd, '{}', cbName);
             } catch (e) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
                 delete window[cbName];
                 resolve({ success: false, stderr: e.message, data: null });
             }
@@ -1157,14 +1250,14 @@
                 } else {
                     if (!wakeGraceSavePending) {
                         updateWakeGraceUI();
-                        showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Unknown error'));
+                        showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                     }
                 }
             }
         } catch (e) {
             wakeGraceSavePending = false;
             updateWakeGraceUI();
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             wakeGraceSaveInProgress = false;
         }
@@ -1359,6 +1452,7 @@
                 updateGmsParityUI(cache.gms_parity);
             }
 
+            hasStatusData = true;
             updateModeUI();
             updateKeepUI();
             updateUnfoldUI();
@@ -1382,14 +1476,19 @@
     let searchDebounceTimer = null;
     let sentinelObserver = null;
 
+    let statusReqId = 0;
+
     async function loadStatus() {
+        const reqId = ++statusReqId;
         try {
             const res = await execAction('load_status');
+            if (reqId !== statusReqId) return;
             if (!res.success || !res.data) {
                 throw new Error(res.stderr || (res.data && res.data.message) || 'Status fetch failed');
             }
 
             const data = res.data;
+            hasStatusData = true;
             // Preserve unsaved user edits if user interacted with cached UI before live status arrived
             const hadDirtyDraft = (savedMode !== null) && checkDraftChanges();
 
@@ -1476,6 +1575,15 @@
         } catch (e) {
             console.error('Failed to load status:', e);
             isLoadingApps = false;
+            hasStatusData = false;
+            ['modeBadge', 'keepBadge', 'unfoldBadge', 'soundBadge', 'syncBadge', 'parityBadge', 'badgePkGms', 'badgeVoipFsi'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el && el.classList.contains('status-running')) {
+                    el.className = 'status-pill status-stopped';
+                    el.textContent = t('parity.unknown');
+                }
+            });
+            showToast(joinErr(t('bridge.fail'), e.message));
             if (!installedApps.length) {
                 document.getElementById('appList').innerHTML = 
                     `<div style="text-align: center; color: var(--accent-rose-text); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('bridge.fail'))}<br><small>${escapeHtml(e.message)}</small></div>`;
@@ -1486,7 +1594,7 @@
     async function loadStoppedStatusAsync() {
         try {
             const res = await execAction('stopped');
-            if (res.success && res.data) {
+            if (res && res.success && res.data) {
                 if (Array.isArray(res.data.stopped)) {
                     stoppedApps = new Set(res.data.stopped);
                     hasLoadedStoppedStatus = true;
@@ -1499,23 +1607,30 @@
                     hasLoadedFsiCapable = true;
                 }
                 updateCounts();
-                updateStoppedBadgesInDOM();
-                updateFsiButtonsInDOM();
+                if (viewFilter === 'ACTIVE' || viewFilter === 'STOPPED' || viewFilter === 'FSI') {
+                    filterApps();
+                } else {
+                    updateStoppedBadgesInDOM();
+                    updateFsiButtonsInDOM();
+                }
                 saveStateCache();
             } else {
-                hasLoadedStoppedStatus = true;
-                hasLoadedFsiCapable = true;
-                updateCounts();
-                updateStoppedBadgesInDOM();
-                updateFsiButtonsInDOM();
+                // Keep hasLoadedStoppedStatus unchanged (never paint unverified apps green ACTIVE on failure/timeout)
+                const elActive = document.getElementById('countActive');
+                const elStopped = document.getElementById('countStopped');
+                if (!hasLoadedStoppedStatus) {
+                    if (elActive) elActive.textContent = '—';
+                    if (elStopped) elStopped.textContent = '—';
+                }
             }
         } catch (e) {
             console.warn('Background stopped state fetch skipped:', e);
-            hasLoadedStoppedStatus = true;
-            hasLoadedFsiCapable = true;
-            updateCounts();
-            updateStoppedBadgesInDOM();
-            updateFsiButtonsInDOM();
+            if (!hasLoadedStoppedStatus) {
+                const elActive = document.getElementById('countActive');
+                const elStopped = document.getElementById('countStopped');
+                if (elActive) elActive.textContent = '—';
+                if (elStopped) elStopped.textContent = '—';
+            }
         }
     }
 
@@ -1705,6 +1820,7 @@
         });
 
         renderedCount = 0;
+        removeSentinel();
         const listEl = document.getElementById('appList');
         listEl.innerHTML = '';
 
@@ -1839,6 +1955,30 @@
         }
     }
 
+    function removeFilteredItemFromDOM(pkg, el) {
+        if (el) el.remove();
+        const idx = filteredApps.indexOf(pkg);
+        if (idx !== -1) {
+            filteredApps.splice(idx, 1);
+            if (idx < renderedCount) renderedCount = Math.max(0, renderedCount - 1);
+        }
+        const sentinel = document.getElementById('scrollSentinel');
+        if (filteredApps.length === 0) {
+            removeSentinel();
+            const listEl = document.getElementById('appList');
+            if (listEl) {
+                listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 20px; font-size: 0.75rem;">${escapeHtml(t('list.noMatch'))}</div>`;
+            }
+        } else {
+            if (sentinel) {
+                sentinel.textContent = t('list.more', { a: renderedCount, b: filteredApps.length });
+            }
+            if (renderedCount < filteredApps.length) {
+                handleListScroll();
+            }
+        }
+    }
+
     function toggleApp(pkg, forceVal) {
         let val;
         if (typeof forceVal === 'boolean') {
@@ -1856,29 +1996,14 @@
         }
 
         // Fast In-Place DOM Update
-        const el = document.querySelector(`.app-item[data-pkg="${CSS.escape(pkg)}"]`);
+        const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
         if (el) {
             el.classList.toggle('selected', val);
             const chk = el.querySelector('input[type="checkbox"]');
             if (chk) chk.checked = val;
 
             if ((viewFilter === 'ENABLED' && !val) || (viewFilter === 'DISABLED' && val)) {
-                el.remove();
-                const idx = filteredApps.indexOf(pkg);
-                if (idx !== -1) {
-                    filteredApps.splice(idx, 1);
-                    if (idx < renderedCount) renderedCount = Math.max(0, renderedCount - 1);
-                }
-                const sentinel = document.getElementById('scrollSentinel');
-                if (filteredApps.length === 0) {
-                    removeSentinel();
-                    const listEl = document.getElementById('appList');
-                    if (listEl) {
-                        listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 20px; font-size: 0.75rem;">${escapeHtml(t('list.noMatch'))}</div>`;
-                    }
-                } else if (sentinel) {
-                    sentinel.textContent = t('list.more', { a: renderedCount, b: filteredApps.length });
-                }
+                removeFilteredItemFromDOM(pkg, el);
             }
         }
 
@@ -1906,10 +2031,14 @@
         const isActive = !wasActive;
 
         // Update the button in DOM
-        const btn = document.querySelector(`.fsi-btn[data-fsi-pkg="${CSS.escape(pkg)}"]`);
+        const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
+        const btn = el ? el.querySelector(`.fsi-btn[data-fsi-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
             btn.classList.toggle('fsi-active', isActive);
             btn.title = fsiTitleFor(isActive);
+        }
+        if (viewFilter === 'FSI' && !isActive && el) {
+            removeFilteredItemFromDOM(pkg, el);
         }
 
         updateCounts();
@@ -1945,7 +2074,10 @@
         if (actions) actions.style.display = keepMode === 'SELECTED' ? '' : 'none';
         const badge = document.getElementById('keepBadge');
         if (badge) {
-            if (keepHookActive === false) {
+            if (!hasStatusData) {
+                badge.className = 'status-pill status-stopped';
+                badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+            } else if (keepHookActive === false) {
                 badge.className = 'status-pill status-stopped';
                 badge.textContent = t('keep.badge.inactive');
             } else if (keepMode === 'OFF') {
@@ -1962,10 +2094,14 @@
         if (event) event.stopPropagation();
         const isActive = !keepApps.has(pkg);
         if (isActive) keepApps.add(pkg); else keepApps.delete(pkg);
-        const btn = document.querySelector(`.keep-btn[data-keep-pkg="${CSS.escape(pkg)}"]`);
+        const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
+        const btn = el ? el.querySelector(`.keep-btn[data-keep-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
             btn.classList.toggle('keep-active', isActive);
             btn.title = isActive ? t('keep.btn.active') : t('keep.btn.hint');
+        }
+        if (viewFilter === 'KEPT' && !isActive && el) {
+            removeFilteredItemFromDOM(pkg, el);
         }
         updateKeepUI();
         updateCounts();
@@ -2091,7 +2227,7 @@
         const allOn = document.getElementById('btnNotifAllOn');
         const pick = document.getElementById('btnNotifPick');
         if (!badge || !list) return;
-        if (!notifOn) {
+        if (!notifOn || (notifOn.size === 0 && notifOff.size === 0)) {
             badge.className = 'status-pill status-stopped';
             badge.textContent = t('notif.badge.unknown');
             if (allOn) allOn.disabled = true;
@@ -2163,17 +2299,31 @@
         if (notifBusy) return null;
         notifBusy = true;
         renderNotif();
-        const res = await execAction('notif_set', payload);
-        notifBusy = false;
-        if (res.success && res.data) {
-            // The reply only lists the apps it checked.
-            (res.data.on || []).forEach(pkg => { notifOff.delete(pkg); notifOn.add(pkg); });
-            (res.data.off || []).forEach(pkg => { notifOn.delete(pkg); notifOff.add(pkg); });
-        } else {
+        let res = null;
+        let failedApply = false;
+        try {
+            res = await execAction('notif_set', payload);
+            if (res && res.success && res.data) {
+                if (!notifOn) notifOn = new Set();
+                if (!notifOff) notifOff = new Set();
+                // The reply only lists the apps it checked.
+                (res.data.on || []).forEach(pkg => { notifOff.delete(pkg); notifOn.add(pkg); });
+                (res.data.off || []).forEach(pkg => { notifOn.delete(pkg); notifOff.add(pkg); });
+            } else {
+                failedApply = true;
+                showToast(t('notif.toast.failed'));
+            }
+        } catch (e) {
+            failedApply = true;
             showToast(t('notif.toast.failed'));
+        } finally {
+            notifBusy = false;
+            renderNotif();
         }
-        renderNotif();
-        return res.success ? res.data : null;
+        if (failedApply) {
+            loadNotifStatus();
+        }
+        return (res && res.success) ? res.data : null;
     }
 
     async function toggleNotif(pkg, enable) {
@@ -2194,6 +2344,8 @@
         if (data) {
             if (data.failed > 0 && !data.changed) {
                 showToast(t('notif.toast.failed'));
+            } else if (data.failed > 0) {
+                showToast(t('notif.toast.allOn', { n: data.changed }) + ' (' + t('notif.toast.failed') + ': ' + data.failed + ')');
             } else {
                 showToast(t('notif.toast.allOn', { n: data.changed }));
             }
@@ -2358,7 +2510,7 @@
         const applyBtn = document.getElementById('modalApplyBtn');
         if (applyBtn) applyBtn.disabled = true;
         try {
-            const res = await execAction('import_profile', parsed);
+            const res = await execAction('import_profile', parsed, { useStdin: true });
             if (res && res.success) {
                 closeModal();
                 showToast(t('profile.toast.imported'));
@@ -2366,10 +2518,10 @@
                 savedMode = null;
                 await loadStatus();
             } else {
-                showToast(t('alert.saveFail') + ((res && res.data && res.data.message) || (res && res.stderr) || 'Error'));
+                showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
         } catch (e) {
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             if (applyBtn) applyBtn.disabled = false;
         }
@@ -2418,7 +2570,10 @@
         }
     }
 
+    let diagReqId = 0;
+
     async function loadDiagnostics() {
+        const reqId = ++diagReqId;
         const healthGrid = document.getElementById('diagHealthGrid');
         const logsEl = document.getElementById('diagLogs');
         if (healthGrid) {
@@ -2428,6 +2583,7 @@
             logsEl.textContent = '…';
         }
         const res = await execAction('diagnose');
+        if (reqId !== diagReqId) return;
         if (res && res.success && res.data) {
             lastDiagData = res.data;
             renderDiagnostics(res.data);
@@ -2450,33 +2606,81 @@
 
         const healthGrid = document.getElementById('diagHealthGrid');
         if (healthGrid) {
+            const capFirst = (s) => {
+                if (!s) return '';
+                try { return s.charAt(0).toLocaleUpperCase(LANG || 'en') + s.slice(1); } catch (e) { return s.charAt(0).toUpperCase() + s.slice(1); }
+            };
+            const sentenceCase = (s) => {
+                if (!s) return '';
+                try {
+                    const lower = s.toLocaleLowerCase(LANG || 'en');
+                    return lower.charAt(0).toLocaleUpperCase(LANG || 'en') + lower.slice(1);
+                } catch (e) {
+                    return capFirst(s.toLowerCase());
+                }
+            };
+            const formatMetamodule = (m) => {
+                const map = {
+                    'hybrid_mount': 'Hybrid Mount',
+                    'meta-overlayfs': 'Meta OverlayFS',
+                    'mountify': 'Mountify',
+                    'nomount': 'NoMount'
+                };
+                return map[m] || m;
+            };
+            const formatMountMode = (mode) => {
+                if (mode === 'metamodule') return t('diag.val.metamodule');
+                if (mode === 'stealth') return t('diag.val.stealth');
+                if (mode === 'stock') return t('diag.val.stock');
+                return mode || sentenceCase(t('parity.unknown'));
+            };
+            const formatDoze = (val) => {
+                if (val === 'whitelisted') return t('diag.val.whitelisted');
+                if (val === 'not_whitelisted' || val === 'restricted') return t('diag.val.restricted');
+                return sentenceCase(t('parity.unknown'));
+            };
+            const formatGreezer = (val) => {
+                if (val === 'exempt') return t('diag.val.exempt');
+                if (val === 'monitored') return t('diag.val.monitored');
+                return sentenceCase(t('parity.unknown'));
+            };
+
             const fwOk = diag.live_services === 'patched' && diag.live_miui === 'patched';
             const fwPartial = !fwOk && (diag.live_services === 'patched' || diag.live_miui === 'patched');
-            const fwLabel = fwOk ? t('rom.live.patched') : (fwPartial ? t('rom.live.partial') : t('rom.live.stock'));
+            const fwLabel = capFirst(fwOk ? t('rom.live.patched') : (fwPartial ? t('rom.live.partial') : t('rom.live.stock')));
             const fwCls = fwOk ? 'status-running' : (fwPartial ? 'status-warn' : 'status-fail');
 
             const aotLabel = diag.aot_status === 'aot'
                 ? `${t('diag.val.aot')} (${diag.aot_odex_count || '0'})`
-                : (diag.aot_status === 'jit' ? t('diag.val.jit') : t('parity.unknown'));
-            const aotCls = diag.aot_status === 'aot' ? 'status-running' : (diag.aot_status === 'jit' ? 'status-warn' : 'status-stopped');
+                : (diag.aot_status === 'partial'
+                    ? `${t('diag.val.partial')} (${diag.aot_odex_count || '0'})`
+                    : (diag.aot_status === 'jit' ? t('diag.val.jit') : sentenceCase(t('parity.unknown'))));
+            const aotCls = diag.aot_status === 'aot'
+                ? 'status-running'
+                : (diag.aot_status === 'partial' ? 'status-warn' : (diag.aot_status === 'jit' ? 'status-fail' : 'status-stopped'));
 
             const mountLabel = (diag.metamodule && diag.metamodule !== 'none')
-                ? `${diag.metamodule} (${diag.mount_mode || 'metamodule'})`
-                : (diag.mount_mode || 'stock');
-            const mountCls = diag.mount_mode === 'stock' ? 'status-warn' : 'status-running';
+                ? `${formatMetamodule(diag.metamodule)} (${formatMountMode(diag.mount_mode || 'metamodule')})`
+                : formatMountMode(diag.mount_mode || 'unknown');
+            const mountCls = (diag.mount_mode === 'metamodule' || diag.mount_mode === 'stealth') ? 'status-running' : 'status-warn';
 
             const mcsLabel = diag.gms_mcs === 'connected' ? t('diag.val.connected')
-                : (diag.gms_mcs === 'disconnected' ? t('diag.val.disconnected') : t('parity.unknown'));
+                : (diag.gms_mcs === 'disconnected' ? t('diag.val.disconnected') : sentenceCase(t('parity.unknown')));
             const mcsCls = diag.gms_mcs === 'connected' ? 'status-running' : (diag.gms_mcs === 'disconnected' ? 'status-fail' : 'status-stopped');
 
-            const pkLabel = diag.pk_gms_control === 'false' ? t('parity.disarmed')
+            const pkLabel = sentenceCase(diag.pk_gms_control === 'false' ? t('parity.disarmed')
                 : (diag.pk_gms_control === 'global_na' ? t('parity.not_applicable')
-                : (diag.pk_gms_control === 'true' ? t('parity.active') : t('parity.unknown')));
-            const pkCls = (diag.pk_gms_control === 'false' || diag.pk_gms_control === 'global_na') ? 'status-running' : 'status-stopped';
+                : (diag.pk_gms_control === 'true' ? t('parity.active') : t('parity.unknown'))));
+            const wallCount = (diag.gms_wall_rules !== undefined && diag.gms_wall_rules !== '' && diag.gms_wall_rules !== 'unknown')
+                ? Number(diag.gms_wall_rules) : NaN;
+            const pkCtrlOk = (diag.pk_gms_control === 'false' || diag.pk_gms_control === 'global_na');
+            const pkCls = (pkCtrlOk && (Number.isNaN(wallCount) || wallCount === 0))
+                ? 'status-running'
+                : ((pkCtrlOk && wallCount > 0) ? 'status-warn' : 'status-stopped');
 
             const dozeOk = diag.gms_doze === 'whitelisted';
             const grzOk = diag.gms_greezer === 'exempt';
-            const gmsLabel = `${diag.gms_doze || '?'} / ${diag.gms_greezer || '?'}`;
+            const gmsLabel = `${formatDoze(diag.gms_doze)} / ${formatGreezer(diag.gms_greezer)}`;
             const gmsCls = (dozeOk && grzOk) ? 'status-running' : (dozeOk || grzOk ? 'status-warn' : 'status-stopped');
 
             const dualLabel = diag.dual_users ? diag.dual_users : t('diag.val.none');
@@ -2501,10 +2705,16 @@
                 vecSection.style.display = '';
                 vecGrid.innerHTML = Object.keys(report.vectors).map(k => {
                     const entry = report.vectors[k] || {};
-                    const st = entry.status === 'pass' ? 'pass' : (entry.status === 'disabled' ? 'disabled' : 'skip');
-                    const note = entry.note ? `${k.toUpperCase()}: ${entry.note}` : k.toUpperCase();
-                    const icon = st === 'pass' ? '' : (st === 'disabled' ? '–' : '!');
-                    return `<span class="diag-vec-pill ${st}" title="${escapeHtml(note)}">${escapeHtml(k.toUpperCase())}${icon ? ' ' + icon : ''}</span>`;
+                    const rawSt = String(entry.status || '').toLowerCase();
+                    const isNaSkip = rawSt === 'skip' && typeof entry.note === 'string' && /^N\/A\b/i.test(entry.note.trim());
+                    const st = rawSt === 'pass'
+                        ? 'pass'
+                        : ((rawSt === 'fail' || rawSt === 'error')
+                            ? 'fail'
+                            : ((rawSt === 'disabled' || isNaSkip) ? 'disabled' : 'skip'));
+                    const note = entry.note ? `${k.toUpperCase()}: ${entry.note}` : `${k.toUpperCase()}: ${rawSt || 'unknown'}`;
+                    const icon = st === 'pass' ? '' : (st === 'disabled' ? '–' : (st === 'fail' ? '×' : '!'));
+                    return `<span class="diag-vec-pill ${st}" title="${escapeHtml(note)}" data-vec-note="${escapeHtml(note)}">${escapeHtml(k.toUpperCase())}${icon ? ' ' + icon : ''}</span>`;
                 }).join('');
             } else {
                 vecSection.style.display = '';
@@ -2609,7 +2819,10 @@
             'Dual Users: ' + (diag.dual_users || 'none') + ' | Boot Attempts: ' + (diag.boot_attempts || '0')
         ];
         if (d.patch_report && d.patch_report.vectors) {
-            const vs = Object.keys(d.patch_report.vectors).map(k => k + ':' + d.patch_report.vectors[k].status).join(', ');
+            const vs = Object.keys(d.patch_report.vectors).map(k => {
+                const entry = d.patch_report.vectors[k] || {};
+                return k + ':' + (entry.status || '?') + (entry.note ? ' (' + entry.note + ')' : '');
+            }).join(', ');
             lines.push('Vectors (' + (d.patch_report.strategy || '?') + '): ' + vs);
         }
         if (d.stats) {
@@ -2622,7 +2835,7 @@
         copyText(lines.join('\n')).then(() => {
             showToast(t('diag.toast.copied'));
         }).catch(() => {
-            showToast(t('alert.saveFail') + 'Clipboard unavailable');
+            showToast(joinErr(t('alert.saveFail'), t('err.clipboardFail')));
         });
     }
 
@@ -2705,24 +2918,24 @@
                 unfold_mode: unfoldMode,
                 unfold_packages: Array.from(unfoldApps)
             };
-            const res = await execAction('save_config', payload);
+            const res = await execAction('save_config', payload, { useStdin: true });
             if (res.success) {
+                statusReqId++;
                 savedMode = payload.mode;
-                currentMode = payload.mode;
-                savedApps = new Set(selectedApps);
-                savedFsiApps = new Set(fsiApps);
-                savedKeepMode = keepMode;
-                savedKeepApps = new Set(keepApps);
-                savedUnfoldMode = unfoldMode;
-                savedUnfoldApps = new Set(unfoldApps);
+                savedApps = new Set(payload.packages);
+                savedFsiApps = new Set(payload.fsi_packages);
+                savedKeepMode = payload.keep_mode;
+                savedKeepApps = new Set(payload.keep_packages);
+                savedUnfoldMode = payload.unfold_mode;
+                savedUnfoldApps = new Set(payload.unfold_packages);
                 checkDraftChanges();
                 saveStateCache();
                 showToast(t('toast.saved'));
             } else {
-                showToast(t('alert.saveFail') + ((res.data && res.data.message) || res.stderr || 'Unknown error'));
+                showToast(joinErr(t('alert.saveFail'), (res.data && res.data.message) || res.stderr || t('err.unknown')));
             }
         } catch (e) {
-            showToast(t('alert.saveError') + e.message);
+            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             saveConfigInProgress = false;
             if (saveBtn) {
@@ -2805,6 +3018,16 @@
                 const input = e.target.closest('input[data-notif-toggle]');
                 if (input) {
                     toggleNotif(input.getAttribute('data-notif-toggle'), input.checked);
+                }
+            });
+        }
+
+        const diagVecGrid = document.getElementById('diagVectorsGrid');
+        if (diagVecGrid) {
+            diagVecGrid.addEventListener('click', (e) => {
+                const pill = e.target.closest('.diag-vec-pill[data-vec-note]');
+                if (pill) {
+                    showToast(pill.getAttribute('data-vec-note'));
                 }
             });
         }

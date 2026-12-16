@@ -237,6 +237,13 @@
   "diag.val.connected": "接続済み",
   "diag.val.disconnected": "未接続",
   "diag.val.none": "なし",
+  "diag.val.whitelisted": "ホワイトリスト",
+  "diag.val.exempt": "免除",
+  "diag.val.restricted": "制限中",
+  "diag.val.monitored": "監視中",
+  "diag.val.metamodule": "メタモジュール",
+  "diag.val.stealth": "ステルスマウント",
+  "diag.val.stock": "純正",
   "diag.vectors.empty": "patch_report.json はまだありません（インストール/再パッチ時に生成されます）。",
   "diag.stats.empty": "カウンターはまだありません（プッシュをテストするかパッチ済み環境で再起動してください）。",
   "diag.stat.c2dm": "C2DM 救済",
@@ -254,5 +261,11 @@
   "diag.push.error": "プッシュテスト失敗:",
   "diag.logs.empty": "ログはまだありません。",
   "diag.copy": "レポートをコピー",
-  "diag.toast.copied": "診断レポートをコピーしました"
+  "diag.toast.copied": "診断レポートをコピーしました",
+  "rom.state.unknown": "不明",
+  "rom.hint.unknown": "フレームワークのパッチ状態を読み取れません。「更新」をタップして再試行してください。",
+  "diag.val.partial": "一部",
+  "err.unknown": "不明なエラー",
+  "err.rebootFail": "再起動に失敗しました",
+  "err.clipboardFail": "クリップボードを利用できません"
 }

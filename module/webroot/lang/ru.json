@@ -237,6 +237,13 @@
   "diag.val.connected": "Подключён",
   "diag.val.disconnected": "Отключён",
   "diag.val.none": "Нет",
+  "diag.val.whitelisted": "В белом списке",
+  "diag.val.exempt": "Исключён",
+  "diag.val.restricted": "Ограничен",
+  "diag.val.monitored": "Отслеживается",
+  "diag.val.metamodule": "Метамодуль",
+  "diag.val.stealth": "Скрытый монтаж",
+  "diag.val.stock": "Сток",
   "diag.vectors.empty": "Файл patch_report.json ещё не создан (генерируется при установке/перепатче).",
   "diag.stats.empty": "Счётчиков пока нет (выполните тест push или перезагрузитесь с патчем).",
   "diag.stat.c2dm": "Спасено C2DM",
@@ -254,5 +261,11 @@
   "diag.push.error": "Ошибка теста push:",
   "diag.logs.empty": "Записей в логе пока нет.",
   "diag.copy": "Скопировать отчёт",
-  "diag.toast.copied": "Диагностический отчёт скопирован"
+  "diag.toast.copied": "Диагностический отчёт скопирован",
+  "rom.state.unknown": "Неизвестно",
+  "rom.hint.unknown": "Не удалось получить статус патча фреймворка. Нажмите «Обновить» для повтора.",
+  "diag.val.partial": "Частично",
+  "err.unknown": "Неизвестная ошибка",
+  "err.rebootFail": "Не удалось перезагрузить",
+  "err.clipboardFail": "Буфер обмена недоступен"
 }

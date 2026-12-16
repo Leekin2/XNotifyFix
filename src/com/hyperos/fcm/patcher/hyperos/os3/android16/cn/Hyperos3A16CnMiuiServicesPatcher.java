@@ -56,6 +56,14 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             Map<String, byte[]> replacementDexMap = new HashMap<>();
             List<ClassDef> spilledClasses = new ArrayList<>();
             Opcodes detectedOpcodes = null;
+            int greezeOccurrences = 0;
+            int firstGreezeDexIdx = Integer.MAX_VALUE;
+            boolean firstGreezeV2 = false;
+            boolean firstGreezeV3 = false;
+            int bqOccurrences = 0;
+            int firstBqDexIdx = Integer.MAX_VALUE;
+            boolean firstBqV4 = false;
+            boolean sawFoldCandidate = false;
 
             // Ensure carrierEntryName is processed last among existing DEX entries so that any
             // classes spilled from earlier entries are ready to be injected into carrierEntryName.
@@ -86,7 +94,16 @@ public class Hyperos3A16CnMiuiServicesPatcher {
 
                     // Vector 2 & 3: GreezeManagerService (Vector 2: Screen-OFF C2DM Thaw, Vector 3: GMS Quick-Freeze Neutralizer)
                     if (type.equals("Lcom/miui/server/greeze/GreezeManagerService;")) {
-                        System.out.println("  -> Located GreezeManagerService in " + entryName);
+                        greezeOccurrences++;
+                        int curDexIdx = DexUtils.parseDexIndex(entryName);
+                        if (greezeOccurrences > 1) {
+                            System.out.println("  -> [WARNING] Duplicate GreezeManagerService found in " + entryName
+                                + " (ported ROM shadowing risk; ART loads lowest-index DEX first)");
+                        } else {
+                            System.out.println("  -> Located GreezeManagerService in " + entryName);
+                        }
+                        boolean classV2 = false;
+                        boolean classV3 = false;
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
                             if (m.getName().equals("triggerGMSLimitAction") && m.getReturnType().equals("V") && m.getImplementation() != null) {
@@ -107,6 +124,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                     m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), newImpl));
                                 result.v3_gms_quickfreeze = true;
+                                classV3 = true;
                                 result.v3_note = "GreezeManagerService.triggerGMSLimitAction -> return-void";
                                 dexModified = true;
                             } else if (m.getName().equals("isAllowBroadcast") && m.getImplementation() != null) {
@@ -144,12 +162,24 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0, checkGreezeRef));
                                     mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
                                     mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_LTZ, 0, continueLabel));
-                                    mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+                                    if (m.getReturnType().equals("Z")) {
+                                        // Explicitly normalize int result (0/1) into boolean constants for strict ART verification.
+                                        int falseIdx = cur;
+                                        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 0));
+                                        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+                                        Label retFalse = mut.newLabelForIndex(falseIdx);
+                                        mut.addInstruction(falseIdx, new BuilderInstruction21t(Opcode.IF_EQZ, 0, retFalse));
+                                        mut.addInstruction(falseIdx + 1, new BuilderInstruction11n(Opcode.CONST_4, 0, 1));
+                                        mut.addInstruction(falseIdx + 2, new BuilderInstruction11x(Opcode.RETURN, 0));
+                                    } else {
+                                        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+                                    }
 
                                     methods.add(new ImmutableMethod(
                                         m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                         m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                     result.v2_screenoff_thaw = true;
+                                    classV2 = true;
                                     result.v2_note = "GreezeManagerService.isAllowBroadcast (Screen-OFF C2DM Thaw)";
                                     dexModified = true;
                                     System.out.println("    -> [PASS] Dynamic Screen-OFF Greezer check injected into GreezeManagerService.isAllowBroadcast");
@@ -173,6 +203,11 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             } else {
                                 methods.add(m);
                             }
+                        }
+                        if (curDexIdx < firstGreezeDexIdx) {
+                            firstGreezeDexIdx = curDexIdx;
+                            firstGreezeV2 = classV2;
+                            firstGreezeV3 = classV3;
                         }
                         classesList.add(new ImmutableClassDef(
                             cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
@@ -261,7 +296,15 @@ public class Hyperos3A16CnMiuiServicesPatcher {
 
                     // Vector 4: BroadcastQueueModernStubImpl.checkApplicationAutoStart -> IS_INTERNATIONAL_BUILD = 1
                     } else if (type.equals("Lcom/android/server/am/BroadcastQueueModernStubImpl;")) {
-                        System.out.println("  -> Located BroadcastQueueModernStubImpl in " + entryName);
+                        bqOccurrences++;
+                        int curDexIdx = DexUtils.parseDexIndex(entryName);
+                        if (bqOccurrences > 1) {
+                            System.out.println("  -> [WARNING] Duplicate BroadcastQueueModernStubImpl found in " + entryName
+                                + " (ported ROM shadowing risk; ART loads lowest-index DEX first)");
+                        } else {
+                            System.out.println("  -> Located BroadcastQueueModernStubImpl in " + entryName);
+                        }
+                        boolean classV4 = false;
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
                             if (m.getName().equals("checkApplicationAutoStart") && m.getImplementation() != null) {
@@ -293,16 +336,18 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                         : new BuilderInstruction21s(Opcode.CONST_16, targetReg, 1));
                                     System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const v" + targetReg + ", 1 at index " + replaceIdx);
                                     result.v4_autostart_bypass = true;
+                                    classV4 = true;
                                     result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const 1)";
                                     dexModified = true;
                                     methods.add(new ImmutableMethod(
                                         m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                         m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
-                                } else if (hasC2dmAutoStartBypass(mut)) {
+                                } else if (DexUtils.hasC2dmAutoStartBypass(mut)) {
                                     // Ported ROMs often ship this gate already forced open (the IS_INTERNATIONAL_BUILD
                                     // read is gone, the C2DM action check remains). Nothing to patch, same result.
                                     System.out.println("    -> [PASS] C2DM auto-start gate is already open in this ROM (no IS_INTERNATIONAL_BUILD read)");
                                     result.v4_autostart_bypass = true;
+                                    classV4 = true;
                                     result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (already bypassed by ROM)";
                                     methods.add(m);
                                 } else {
@@ -312,6 +357,10 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             } else {
                                 methods.add(m);
                             }
+                        }
+                        if (curDexIdx < firstBqDexIdx) {
+                            firstBqDexIdx = curDexIdx;
+                            firstBqV4 = classV4;
                         }
                         classesList.add(new ImmutableClassDef(
                             cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
@@ -436,6 +485,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     methods.add(m);
                                 }
                             } else if (isUnfoldTarget(m)) {
+                                sawFoldCandidate = true;
                                 Method patchedFold = hookUnfoldPredicate(m);
                                 if (patchedFold != null) {
                                     methods.add(patchedFold);
@@ -460,7 +510,9 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                         List<Method> methods = new ArrayList<>();
                         boolean filterModified = false;
                         for (Method m : cd.getMethods()) {
-                            Method patchedFold = isUnfoldTarget(m) ? hookUnfoldPredicate(m) : null;
+                            boolean isFold = isUnfoldTarget(m);
+                            if (isFold) sawFoldCandidate = true;
+                            Method patchedFold = isFold ? hookUnfoldPredicate(m) : null;
                             if (patchedFold != null) {
                                 methods.add(patchedFold);
                                 result.v21_unfold_notif = true;
@@ -577,27 +629,30 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                 }
             }
 
-            // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it
+            // If carrierEntryName was a newly allocated DEX entry (not present in original JAR), synthesize it safely
             if (!replacementDexMap.containsKey(carrierEntryName) && (!fcmFilterClassDefs.isEmpty() || !spilledClasses.isEmpty())) {
                 List<ClassDef> carrierClasses = new ArrayList<>();
                 carrierClasses.addAll(fcmFilterClassDefs);
                 carrierClasses.addAll(spilledClasses);
-                int count = spilledClasses.size();
                 spilledClasses.clear();
-                byte[] patchedBytes = DexUtils.writeDexBytes(
-                    workDir, "patched_hyperos3_a16_cn_miui_" + carrierEntryName, carrierClasses, detectedOpcodes);
-                replacementDexMap.put(carrierEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected FcmWakeFilter ClassDef (" + count + " spilled classes) into carrier entry " + carrierEntryName);
+                DexUtils.writeOverflowDexes(
+                    workDir, "patched_hyperos3_a16_cn_miui_", entryNames, replacementDexMap,
+                    carrierClasses, carrierEntryName, detectedOpcodes, Hyperos3A16CnMiuiServicesPatcher::isProtectedClass);
             }
 
-            // If there are still spilled classes (e.g. carrier entry itself had to spill), allocate classes(N+1).dex
+            // If there are still spilled classes (e.g. carrier entry itself had to spill), split across overflow DEXs safely
             if (!spilledClasses.isEmpty()) {
-                String overflowEntryName = DexUtils.nextOverflowDexName(entryNames, replacementDexMap.keySet());
-                byte[] patchedBytes = DexUtils.writeDexBytes(
-                    workDir, "patched_hyperos3_a16_cn_miui_" + overflowEntryName, spilledClasses, detectedOpcodes);
-                replacementDexMap.put(overflowEntryName, patchedBytes);
-                System.out.println("  -> [PASS] Injected " + spilledClasses.size() + " spilled classes into newly allocated overflow entry " + overflowEntryName);
-                spilledClasses.clear();
+                DexUtils.writeOverflowDexes(
+                    workDir, "patched_hyperos3_a16_cn_miui_", entryNames, replacementDexMap,
+                    spilledClasses, null, detectedOpcodes, Hyperos3A16CnMiuiServicesPatcher::isProtectedClass);
+            }
+
+            if (firstGreezeDexIdx != Integer.MAX_VALUE) {
+                if (!firstGreezeV2) result.v2_screenoff_thaw = false;
+                if (!firstGreezeV3) result.v3_gms_quickfreeze = false;
+            }
+            if (firstBqDexIdx != Integer.MAX_VALUE && !firstBqV4) {
+                result.v4_autostart_bypass = false;
             }
 
             if (!result.v2_screenoff_thaw) {
@@ -615,6 +670,9 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                 return result;
             }
 
+            // Release MultiDexContainer backing buffers before repacking to minimize peak heap under -Xmx512m.
+            container = null;
+
             System.out.println("[HyperOS 3.0 / A16 CN miui-services.jar] Repacking with 4-byte DEX alignment...");
             AlignedJarRepacker.repackJar(sourceJar, replacementDexMap, destJar);
 
@@ -628,6 +686,12 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             if (result.v19_alarm_whitelist) applied.add("19");
             if (result.v20_keep_notifications) applied.add("20");
             if (result.v21_unfold_notif) applied.add("21");
+
+            if (!result.v21_unfold_notif && (result.v21_note == null || result.v21_note.isEmpty())) {
+                result.v21_note = sawFoldCandidate
+                    ? "Fold method signature unsupported"
+                    : "N/A in framework (managed via com.miui.notification provider)";
+            }
 
             result.success = true;
             result.details = "Vectors " + String.join(", ", applied) + " successfully applied to HyperOS CN miui-services.jar";
@@ -692,12 +756,14 @@ public class Hyperos3A16CnMiuiServicesPatcher {
 
         List<? extends CharSequence> params = m.getParameterTypes();
         int strIdx = -1;
+        int strCount = 0;
         int sbnIdx = -1;
         int recIdx = -1;
         for (int i = 0; i < params.size(); i++) {
             String pt = params.get(i).toString();
-            if (strIdx == -1 && pt.equals("Ljava/lang/String;")) {
-                strIdx = i;
+            if (pt.equals("Ljava/lang/String;")) {
+                if (strIdx == -1) strIdx = i;
+                strCount++;
             } else if (sbnIdx == -1 && pt.equals("Landroid/service/notification/StatusBarNotification;")) {
                 sbnIdx = i;
             } else if (recIdx == -1 && pt.equals("Lcom/android/server/notification/NotificationRecord;")) {
@@ -738,7 +804,8 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
             mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, s, 0, 0, 0, 0, getPkgRef));
             mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, s));
-        } else if (strIdx >= 0) {
+        } else if (strIdx >= 0 && strCount == 1) {
+            // Only use raw String fallback when there is unambiguously a single String param (never pick channelId/key).
             int pkgReg = DexUtils.paramRegister(m, totalRegs, strIdx);
             if (pkgReg < 0) return null;
             mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, s, pkgReg));
@@ -825,23 +892,5 @@ public class Hyperos3A16CnMiuiServicesPatcher {
         return new ImmutableMethod(
             m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
             m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
-    }
-
-    /** True when checkApplicationAutoStart still special-cases C2DM but no longer reads IS_INTERNATIONAL_BUILD. */
-    private static boolean hasC2dmAutoStartBypass(MutableMethodImplementation mut) {
-        boolean c2dm = false;
-        for (BuilderInstruction ins : mut.getInstructions()) {
-            if (!(ins instanceof com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction)) continue;
-            Object ref = ((com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) ins).getReference();
-            if (ref instanceof FieldReference && ((FieldReference) ref).getName().equals("IS_INTERNATIONAL_BUILD")) {
-                return false;
-            }
-            if (ref instanceof com.android.tools.smali.dexlib2.iface.reference.StringReference
-                    && "com.google.android.c2dm.intent.RECEIVE".equals(
-                        ((com.android.tools.smali.dexlib2.iface.reference.StringReference) ref).getString())) {
-                c2dm = true;
-            }
-        }
-        return c2dm;
     }
 }

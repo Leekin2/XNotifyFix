@@ -3,7 +3,16 @@
 # system diagnostics summary (framework patch, AOT speed vs JIT, metamodule &
 # conflicts, GMS/PowerKeeper health, app notifications including Dual Apps) and
 # refreshes the notification counts on the module card.
-MODDIR=${0%/*}
+MODDIR="${0%/*}"
+if [ -z "$MODDIR" ] || [ "$MODDIR" = "." ] || [ "$MODDIR" = "$0" ] || [ ! -d "$MODDIR" ]; then
+    if [ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ]; then
+        MODDIR="$MODPATH"
+    elif [ -d "/data/adb/modules/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules/fcm_notification_fix"
+    elif [ -d "/data/adb/modules_update/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules_update/fcm_notification_fix"
+    fi
+fi
 . "$MODDIR/common.sh"
 
 DIAG=$(collect_diagnostics "$MODDIR")

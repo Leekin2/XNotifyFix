@@ -26,12 +26,17 @@ export TEST_LOCALE="en-US"
 export TEST_SDK="36"
 export TEST_INC="OS3.0.307.0.WOKCNXM"
 export TEST_REGION="cn"
+export TEST_BUILD_REGION=""
+export TEST_PK_GMS_VAL="true"
+export TEST_GREEZER_DUMP=""
 export TEST_DEX2OAT_RC="0"
 export TEST_PM_LOG="$WORK/pm.log"
+export TEST_AM_LOG="$WORK/am.log"
 export TEST_FSYNC_LOG="$WORK/fsync.log"
 export TEST_CONTENT_LOG="$WORK/content.log"
 export TEST_SETTINGS_DB="$WORK/settings.db"
 : > "$TEST_PM_LOG"
+: > "$TEST_AM_LOG"
 : > "$TEST_FSYNC_LOG"
 : > "$TEST_CONTENT_LOG"
 : > "$TEST_SETTINGS_DB"
@@ -45,7 +50,10 @@ case "${1:-}" in
   ro.bionic.arch) echo "arm64" ;;
   ro.build.version.sdk) echo "${TEST_SDK:-36}" ;;
   ro.build.version.incremental) echo "${TEST_INC:-OS3.0.307.0.WOKCNXM}" ;;
+  ro.miui.build.region) echo "${TEST_BUILD_REGION:-}" ;;
+  ro.vendor.miui.region) echo "" ;;
   ro.miui.region) echo "${TEST_REGION:-cn}" ;;
+  ro.product.mod_device) echo "" ;;
   ro.build.fingerprint) echo "Xiaomi/zorn/zorn:16/AQ3A/OS3.0.307.0.WOKCNXM:user/release-keys" ;;
   *) echo "" ;;
 esac
@@ -77,12 +85,16 @@ case "${1:-}" in
       echo "Users:"
       echo "	UserInfo{0:Owner:c13} running"
       echo "	UserInfo{999:XSpace:800010} running"
+    elif printf '%s' "$*" | grep -Fq -- " -U "; then
+      echo "package:com.example.chat uid:10123"
+      echo "package:com.google.android.gms uid:${TEST_GMS_UIDS:-10099}"
     elif printf '%s' "$*" | grep -Fq -- "--user 999"; then
       echo "package:com.example.chat"
     else
       echo "package:com.example.chat"
       echo "package:com.example.silent"
       echo "package:com.example.noperm"
+      [ "${TEST_HYPHEN_PKG:-0}" = "1" ] && echo "package:com.my-app.chat"
     fi
     ;;
   grant|revoke|set-permission-flags|clear-permission-flags)
@@ -117,6 +129,14 @@ Packages:
       runtime permissions:
         android.permission.POST_NOTIFICATIONS: granted=false
 EOF
+  if [ "${TEST_HYPHEN_PKG:-0}" = "1" ]; then
+    cat <<'EOF'
+  Package [com.my-app.chat] (45678):
+    User 0: ceDataInode=6 installed=true stopped=true
+      runtime permissions:
+        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ ]
+EOF
+  fi
 elif [ "${1:-}" = "activity" ] && [ "${2:-}" = "service" ]; then
   cat <<'EOF'
   Connected: true (mcs.android.com:5228)
@@ -128,6 +148,8 @@ elif [ "${1:-}" = "notification" ]; then
   AppSettings: com.example.chat (10001)
     NotificationChannel{mId='msg_default', mImportance=4}
 EOF
+elif [ "${1:-}" = "greezer" ] && [ -n "${TEST_GREEZER_DUMP:-}" ]; then
+  printf '%s\n' "$TEST_GREEZER_DUMP"
 fi
 exit 0
 STUB
@@ -161,11 +183,36 @@ cat > "$WORK/bin/content" <<'STUB'
 printf '%s\n' "$*" >> "$TEST_CONTENT_LOG"
 if [ "${1:-}" = "query" ]; then
   case "$*" in
-    *gms_control*) echo "Row: 0 name=gms_control, value=true" ;;
+    *gms_control*) echo "Row: 0 name=gms_control, value=${TEST_PK_GMS_VAL:-true}" ;;
     *userTable*) echo "No result found." ;;
   esac
 fi
 exit 0
+STUB
+
+cat > "$WORK/bin/am" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_AM_LOG"
+echo "Broadcast completed: result=0"
+exit 0
+STUB
+
+cat > "$WORK/bin/ps" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${TEST_PS_OUTPUT:-}" ]; then
+  printf '%s\n' "$TEST_PS_OUTPUT"
+  exit 0
+fi
+exit 0
+STUB
+
+cat > "$WORK/bin/pidof" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${TEST_PIDOF_OUTPUT:-}" ]; then
+  printf '%s\n' "$TEST_PIDOF_OUTPUT"
+  exit 0
+fi
+exit 1
 STUB
 
 cat > "$WORK/bin/cmd" <<'STUB'
@@ -184,7 +231,7 @@ fi
 exit 0
 STUB
 
-for t in chcon chown restorecon ip6tables am; do
+for t in chcon chown restorecon ip6tables; do
   printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/$t"
 done
 chmod 0755 "$WORK/bin"/*
@@ -240,6 +287,22 @@ check "HyperOS CN supported" 0 "$(rom_profile_supported >/dev/null; echo $?)"
 TEST_SDK=36; TEST_INC="OS3.0.1.0.WOKMIXM"; TEST_REGION="global"
 detect_rom_profile
 check "HyperOS Global rejected" 1 "$(rom_profile_supported >/dev/null; echo $?)"
+
+# Explicit Global *MIXM* build must stay global even if user set Settings->Region=CN
+TEST_SDK=36; TEST_INC="OS3.0.1.0.WOKMIXM"; TEST_REGION="CN"; TEST_BUILD_REGION=""
+detect_rom_profile
+check "explicit Global *MIXM* with ro.miui.region=CN stays global" "global" "$ROM_REGION"
+TEST_REGION="cn"
+
+# acquire_file_lock atomic stale dead-PID lock reclamation
+STALE_LOCK="$WORK/data/test_stale.lock"
+mkdir -p "$STALE_LOCK"
+echo "999999" > "$STALE_LOCK/pid"
+acquire_file_lock "$STALE_LOCK" 5
+check "acquire_file_lock reclaims dead-PID stale lock" 0 "$?"
+check "acquire_file_lock leaves no .stale.* residue" 0 "$(ls -d "$WORK/data"/test_stale.lock.stale.* 2>/dev/null | wc -l)"
+release_file_lock "$STALE_LOCK"
+check "release_file_lock removes lock dir" 0 "$([ -d "$STALE_LOCK" ] && echo 1 || echo 0)"
 
 TEST_SDK=33; TEST_INC="V14.0.7.0.TKUMIXM"; TEST_REGION="global"
 detect_rom_profile
@@ -378,6 +441,157 @@ check "collect_diagnostics detects GMS Doze whitelist" "whitelisted" "$(printf '
 check "collect_diagnostics detects dual_users=999" "999" "$(printf '%s\n' "$DIAG_OUT" | grep '^dual_users=' | cut -d= -f2)"
 check "collect_diagnostics reports gms_wall_rules=0" "0" "$(printf '%s\n' "$DIAG_OUT" | grep '^gms_wall_rules=' | cut -d= -f2)"
 
+# HyperOS 4 dumpsys greezer global feature flag must NOT cause false "monitored" warning
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  IM mGmsLimitEnabled : true\n  Frozen Uids:\n    uid=10555 com.some.other\n')"
+DIAG_GZ="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics ignores HyperOS 4 mGmsLimitEnabled false positive" "unknown" "$(printf '%s\n' "$DIAG_GZ" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# HyperOS 4 live GMS block: frozen=0s + NO_RESTRICT_APP / block:whiteapp -> exempt (even with frozen neighbor)
+export TEST_GMS_UIDS="10259,99910259"
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  bg=449s  live=512s  rate=0,00\n    latestNoControl: duration=167s reason=NO_RESTRICT_APP\n    noControl=[{"reason":"block:whiteapp+NO_RESTRICT_APP|end:visible"}]\n  [com.other.app] uid=10888\n    frozen=300s  bg=500s\n')"
+DIAG_GZ_EX="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics HyperOS 4 GMS frozen=0s + NO_RESTRICT_APP/whiteapp -> exempt" "exempt" "$(printf '%s\n' "$DIAG_GZ_EX" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# HyperOS 4 live GMS block: frozen=142s -> monitored
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=142s  bg=449s  live=512s\n')"
+DIAG_GZ_MON="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics HyperOS 4 GMS frozen=142s -> monitored" "monitored" "$(printf '%s\n' "$DIAG_GZ_MON" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# Comma-separated uid:10259,99910259 must inspect BOTH UIDs (Dual Apps uid=99910259 frozen=45s -> monitored)
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  reason=NO_RESTRICT_APP\n  [com.google.android.gms.dual] uid=99910259\n    frozen=45s  bg=200s\n')"
+DIAG_GZ_DUAL="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics parses comma-separated uid:10259,99910259 (Dual Apps frozen -> monitored)" "monitored" "$(printf '%s\n' "$DIAG_GZ_DUAL" | grep '^gms_greezer=' | cut -d= -f2)"
+PARSED_UIDS="$(pm list packages -U com.google.android.gms | grep -E '^package:com\.google\.android\.gms ' | grep -o 'uid:[0-9,]*' | cut -d: -f2 | tr ',' '\n' | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+check "comma-separated pm -U extracts both 10259 and 99910259" "10259 99910259" "$PARSED_UIDS"
+
+# Red-Team gms_greezer negative & positive cases (#155)
+# (a) Greezer History THAW line must NEVER be treated as exempt -> unknown
+TEST_GREEZER_DUMP="$(printf 'Greezer History:\n  02:10:00 THAW uid=10259 com.google.android.gms reason=binder\n')"
+DIAG_GZ_HIST="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "gms_greezer ignores Greezer History THAW (returns unknown, not exempt)" "unknown" "$(printf '%s\n' "$DIAG_GZ_HIST" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# (b) Frozen processes line listing live GMS PID -> monitored
+export TEST_PS_OUTPUT="$(printf 'PID NAME\n4242 com.google.android.gms:persistent\n')"
+TEST_GREEZER_DUMP="$(printf 'Frozen processes: [4242, 5555]\n')"
+DIAG_GZ_FPID="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+unset TEST_PS_OUTPUT
+check "gms_greezer detects live GMS PID in Frozen processes -> monitored" "monitored" "$(printf '%s\n' "$DIAG_GZ_FPID" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# (c) User 0 exempt but User 999 Dual Apps GMS block unprotected -> unknown
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  latestNoControl: reason=NO_RESTRICT_APP\n  [com.google.android.gms] uid=99910259\n    frozen=0s  bg=100s\n')"
+DIAG_GZ_U999="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "gms_greezer returns unknown when User 999 GMS lacks exemption" "unknown" "$(printf '%s\n' "$DIAG_GZ_U999" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# (d) Historical |end: in noControl without active latestNoControl -> unknown
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  bg=100s\n    noControl=[{"reason":"block:whiteapp|end:visible"}]\n')"
+DIAG_GZ_END="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "gms_greezer ignores historical |end: noControl without active exemption -> unknown" "unknown" "$(printf '%s\n' "$DIAG_GZ_END" | grep '^gms_greezer=' | cut -d= -f2)"
+
+# (e) brightwhite_app + NO_RESTRICT_APP -> exempt
+export TEST_GMS_UIDS="10259"
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  latestNoControl: reason=NO_RESTRICT_APP\n    noControl=[{"reason":"brightwhite_app+NO_RESTRICT_APP"}]\n')"
+DIAG_GZ_BW="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "gms_greezer accepts brightwhite_app + NO_RESTRICT_APP -> exempt" "exempt" "$(printf '%s\n' "$DIAG_GZ_BW" | grep '^gms_greezer=' | cut -d= -f2)"
+unset TEST_GMS_UIDS
+TEST_GREEZER_DUMP=""
+
+# Red-Team strict aot_status / aot_odex_count tests (#155)
+cat > "$WORK/ss_jit.maps" <<'MAPS'
+70000000-70100000 r--p 00000000 00:00 1 /data/dalvik-cache/arm64/system@framework@services.jar@classes.odex
+70200000-70300000 r-xp 00000000 00:00 2 /data/dalvik-cache/arm64/apex@com.android.adservices@javalib@service-adservices.jar@classes.odex
+MAPS
+DIAG_JIT="$(DIAG_SS_MAPS="$WORK/ss_jit.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics r--p + service-adservices.jar -> aot_status=jit" "jit" "$(printf '%s\n' "$DIAG_JIT" | grep '^aot_status=' | cut -d= -f2)"
+check "collect_diagnostics r--p + service-adservices.jar -> aot_odex_count=0" "0" "$(printf '%s\n' "$DIAG_JIT" | grep '^aot_odex_count=' | cut -d= -f2)"
+
+cat > "$WORK/ss_partial.maps" <<'MAPS'
+70000000-70100000 r-xp 00000000 00:00 1 /data/dalvik-cache/arm64/system@framework@services.jar@classes.odex (deleted)
+MAPS
+DIAG_PART="$(DIAG_SS_MAPS="$WORK/ss_partial.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics single r-xp (deleted) -> aot_status=partial" "partial" "$(printf '%s\n' "$DIAG_PART" | grep '^aot_status=' | cut -d= -f2)"
+check "collect_diagnostics single r-xp (deleted) -> aot_odex_count=1" "1" "$(printf '%s\n' "$DIAG_PART" | grep '^aot_odex_count=' | cut -d= -f2)"
+
+# Role-based deduplication (#169/#170): two services.jar r-xp mappings without miui-services MUST stay partial/1
+cat > "$WORK/ss_dup_svc.maps" <<'MAPS'
+70000000-70100000 r-xp 00000000 00:00 1 /system/framework/oat/arm64/services.odex
+70200000-70300000 r-xp 00000000 00:00 2 /data/dalvik-cache/arm64/system@framework@services.jar@classes.odex
+MAPS
+DIAG_DUP="$(DIAG_SS_MAPS="$WORK/ss_dup_svc.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics deduplicates duplicate services r-xp -> aot_status=partial" "partial" "$(printf '%s\n' "$DIAG_DUP" | grep '^aot_status=' | cut -d= -f2)"
+check "collect_diagnostics deduplicates duplicate services r-xp -> aot_odex_count=1" "1" "$(printf '%s\n' "$DIAG_DUP" | grep '^aot_odex_count=' | cut -d= -f2)"
+
+# System-trusted /system/.../services.odex + /system_ext/.../miui-services.odex -> aot/2
+cat > "$WORK/ss_sys_oat.maps" <<'MAPS'
+70000000-70100000 r-xp 00000000 00:00 1 /system/framework/oat/arm64/services.odex
+70200000-70300000 r-xp 00000000 00:00 2 /system_ext/framework/oat/arm64/miui-services.odex
+MAPS
+DIAG_SYSOAT="$(DIAG_SS_MAPS="$WORK/ss_sys_oat.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics system-trusted services.odex + miui-services.odex -> aot_status=aot" "aot" "$(printf '%s\n' "$DIAG_SYSOAT" | grep '^aot_status=' | cut -d= -f2)"
+check "collect_diagnostics system-trusted services.odex + miui-services.odex -> aot_odex_count=2" "2" "$(printf '%s\n' "$DIAG_SYSOAT" | grep '^aot_odex_count=' | cut -d= -f2)"
+
+# Red-Team F2FS NUL (\0) byte repair in stock_settings.conf (#155)
+NUL_CONF="$WORK/data/nul_stock_settings.conf"
+printf 'custom_key=keep_me\0\0\nanother_key=ok\n' > "$NUL_CONF"
+check "ensure_powerkeeper_backup succeeds on NUL-corrupted stock_settings.conf" 0 "$(ensure_powerkeeper_backup "$NUL_CONF"; echo $?)"
+check "stock_settings.conf has zero NUL bytes after repair" 0 "$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); print(d.count(b"\x00"))' "$NUL_CONF")"
+check "stock_settings.conf preserved existing keys after NUL repair" 1 "$(grep -Fqx 'custom_key=keep_me' "$NUL_CONF" && grep -Fqx 'another_key=ok' "$NUL_CONF" && grep -q '^powerkeeper_gms_control=' "$NUL_CONF" && echo 1 || echo 0)"
+
+# post-fs-data.sh rollback_mounts (HONEST test: rom.fingerprint matches, >1MB jars, services.jar mounts, miui fails -> rollback_mounts!)
+PFD_MOD="$WORK/pfd_mod"
+PFD_SYS="$WORK/pfd_sys"
+PFD_DC="$WORK/pfd_dc"
+PFD_DEV="$WORK/pfd_dev"
+PFD_MOUNT_LOG="$WORK/pfd_mount.log"
+PFD_UMOUNT_LOG="$WORK/pfd_umount.log"
+mkdir -p "$PFD_MOD/framework" "$PFD_SYS/system/framework" "$PFD_SYS/system_ext/framework" "$PFD_DC/arm64" "$PFD_DEV" "$WORK/pfd_bin"
+: > "$PFD_MOUNT_LOG"
+: > "$PFD_UMOUNT_LOG"
+sed -e "s|/system_ext/framework/miui-services.jar|$PFD_SYS/system_ext/framework/miui-services.jar|g" \
+    -e "s|/data/adb|$WORK/pfd_adb|g" \
+    "$DIR/module/common.sh" > "$PFD_MOD/common.sh"
+python3 - "$PFD_MOD/framework/services.jar" "$PFD_MOD/framework/miui-services.jar" <<'PY'
+import sys
+for p in sys.argv[1:]:
+    with open(p, "wb") as f:
+        f.write(b"X" * 1050000)
+PY
+printf 'stock-svc' > "$PFD_SYS/system/framework/services.jar"
+printf 'stock-miui' > "$PFD_SYS/system_ext/framework/miui-services.jar"
+printf 'stale-oat' > "$PFD_DC/arm64/system@framework@services.jar@classes.odex"
+printf 'stale-vdex' > "$PFD_DC/arm64/system@framework@services.jar@classes.vdex"
+get_rom_fingerprint > "$PFD_MOD/rom.fingerprint"
+sed -e "s|/data/dalvik-cache|$PFD_DC|g" \
+    -e "s|/system/framework/services.jar|$PFD_SYS/system/framework/services.jar|g" \
+    -e "s|/system_ext/framework/miui-services.jar|$PFD_SYS/system_ext/framework/miui-services.jar|g" \
+    -e "s|/dev/\.fcm_stage_|$PFD_DEV/.fcm_stage_|g" \
+    -e "s|/data/adb|$WORK/pfd_adb|g" \
+    "$DIR/module/post-fs-data.sh" > "$PFD_MOD/post-fs-data.sh"
+cat > "$WORK/pfd_bin/mount" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$PFD_MOUNT_LOG"
+case "$*" in
+  *miui-services.jar*) exit 1 ;;
+  *) exit 0 ;;
+esac
+STUB
+cat > "$WORK/pfd_bin/umount" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$PFD_UMOUNT_LOG"
+exit 0
+STUB
+chmod 0755 "$WORK/pfd_bin/mount" "$WORK/pfd_bin/umount" "$PFD_MOD/post-fs-data.sh"
+(
+    PATH="$WORK/pfd_bin:$PATH"
+    DALVIK_CACHE_ROOT="$PFD_DC"
+    export PATH DALVIK_CACHE_ROOT PFD_MOUNT_LOG PFD_UMOUNT_LOG
+    sh "$PFD_MOD/post-fs-data.sh" >/dev/null 2>&1
+)
+check "post-fs-data actually entered mount_stealth_jar for services.jar and miui-services.jar" 1 "$(grep -Fq 'services.jar' "$PFD_MOUNT_LOG" && grep -Fq 'miui-services.jar' "$PFD_MOUNT_LOG" && echo 1 || echo 0)"
+check "post-fs-data rollback_mounts unmounted previously mounted services.jar" 1 "$(grep -Fq "$PFD_SYS/system/framework/services.jar" "$PFD_UMOUNT_LOG" && echo 1 || echo 0)"
+check "post-fs-data logged rolling back on miui-services.jar failure" 1 "$(grep -Fq 'rolling back' "$PFD_MOD/repatch.log" 2>/dev/null && echo 1 || echo 0)"
+check "post-fs-data rollback_mounts cleans AOT leftovers on mount failure" 0 "$(ls "$PFD_DC/arm64" 2>/dev/null | wc -l)"
+check "post-fs-data does not increment boot_attempts on mount failure" 0 "$([ -f "$PFD_MOD/boot_attempts" ] && cat "$PFD_MOD/boot_attempts" || echo 0)"
+
 # ── 6. verify_patched_jars ───────────────────────────────────────────────────
 printf 'fakejar' > "$WORK/mod/s.jar"
 printf 'fakejar' > "$WORK/mod/m.jar"
@@ -497,6 +711,100 @@ printf 'com.example.chat:msg_default\n' > "$WORK/data/fcm_synced_channels.txt"
 SYNC_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
 check "exec run_channel_sync force=true returns valid ok JSON" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok"' "$SYNC_JSON" 2>/dev/null; echo $?)"
 
+# ── 7c. Stability regressions (#116): stdin 250+ pkgs, PK uppercase, hyphenated pkg, test_push U0, setFold restore ─
+BIG_PAYLOAD="$(python3 -c 'import json; pkgs=[f"com.bulk.app{i}" for i in range(255)]; print(json.dumps({"mode": "WHITELIST", "packages": pkgs, "unfold_mode": "SELECTED", "unfold_packages": ["com.unfold.one", "com.unfold.two"]}))')"
+BIG_RES="$(printf '%s' "$BIG_PAYLOAD" | sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config)"
+check "exec save_config handles 255 packages via stdin with spaced JSON" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$BIG_RES" 2>/dev/null; echo $?)"
+check "exec save_config persisted all 255 bulk packages" 255 "$(grep -Ec '^com\.bulk\.app[0-9]+$' "$WORK/data/fcm_wake.conf")"
+
+# Removing com.unfold.two from unfold_packages must call setFold canFold:b:true for it
+: > "$TEST_CONTENT_LOG"
+UNFOLD_REM="$(printf '%s' '{"mode":"WHITELIST","packages":["com.bulk.app0"],"unfold_mode":"SELECTED","unfold_packages":["com.unfold.one"]}' | sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config)"
+check "exec save_config removing unfold pkg returns ok" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$UNFOLD_REM" 2>/dev/null; echo $?)"
+check "exec save_config restores setFold canFold:b:true for removed pkg" 1 "$(grep -F 'setFold' "$TEST_CONTENT_LOG" | grep -F 'com.unfold.two' | grep -Fq 'canFold:b:true' && echo 1 || echo 0)"
+
+# Uppercase PowerKeeper value=FALSE must be normalized to lowercase "false"
+TEST_PK_GMS_VAL="FALSE"
+PK_UP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "exec status normalizes uppercase PowerKeeper value=FALSE" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["gms_parity"]["powerkeeper_gms_control"]=="false"' "$PK_UP_JSON" 2>/dev/null; echo $?)"
+TEST_PK_GMS_VAL="TRUE"
+PK_UP_JSON2="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "exec status normalizes uppercase PowerKeeper value=TRUE" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["gms_parity"]["powerkeeper_gms_control"]=="true"' "$PK_UP_JSON2" 2>/dev/null; echo $?)"
+TEST_PK_GMS_VAL="true"
+
+# Hyphenated package name accepted by notif_set
+: > "$TEST_PM_LOG"
+export TEST_HYPHEN_PKG=1
+HYPH_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" notif_set '{"state":"on","packages":["com.my-app.chat"]}')"
+unset TEST_HYPHEN_PKG
+check "exec notif_set accepts hyphenated package name" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["changed"]==1' "$HYPH_JSON" 2>/dev/null; echo $?)"
+check "exec notif_set invoked pm grant for hyphenated package" 1 "$(grep -Fq 'grant --user 0 com.my-app.chat android.permission.POST_NOTIFICATIONS' "$TEST_PM_LOG" && echo 1 || echo 0)"
+
+# test_push isolates User 0 (User 999 Dual App running must NOT cause false woke_from_stopped=true)
+: > "$TEST_AM_LOG"
+export TEST_PS_OUTPUT="$(printf 'UID NAME\n99910123 com.example.chat\n')"
+TP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" test_push '{"package":"com.example.chat"}')"
+unset TEST_PS_OUTPUT
+check "exec test_push ignores User 999 process (woke_from_stopped=false)" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["woke_from_stopped"] is False' "$TP_JSON" 2>/dev/null; echo $?)"
+check "exec test_push uses am force-stop --user 0" 1 "$(grep -Fq 'force-stop --user 0 com.example.chat' "$TEST_AM_LOG" && echo 1 || echo 0)"
+check "exec test_push uses am broadcast --user 0" 1 "$(grep -Fq 'broadcast --user 0 -a com.google.android.c2dm.intent.RECEIVE -p com.example.chat' "$TEST_AM_LOG" && echo 1 || echo 0)"
+
+# Live device regression (#131): diagnose must preserve hyphens (-) while stripping control chars (\r, \x01)
+printf '{"strategy":"hyperos-cn","sdk":37,"os":"hyperos","region":"cn","vectors":{"v2":{"status":"pass","note":"Screen-OFF miui-services.jar"},"v3":{"status":"pass","note":"return-void\001"}}}\r\n' > "$EXEC_MOD/patch_report.json"
+printf '[2026-12-16 01:55:00] patched miui-services.jar (Screen-OFF return-void)\001\r\n' > "$EXEC_MOD/repatch.log"
+DIAG_HYPH="$(DIAG_SS_MAPS="$WORK/ss.maps" sh "$EXEC_MOD/webroot/cgi-bin/exec" diagnose)"
+check "exec diagnose preserves hyphens (-) and strips \\r/\\x01 in patch_report & logs" 0 "$(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "ok"
+pr = d["patch_report"]
+assert pr["strategy"] == "hyperos-cn"
+assert "Screen-OFF" in pr["vectors"]["v2"]["note"] and "miui-services.jar" in pr["vectors"]["v2"]["note"]
+assert pr["vectors"]["v3"]["note"] == "return-void"
+assert len(d["logs"]) == 1
+line = d["logs"][0]
+for tok in ("2026-12-16", "miui-services.jar", "Screen-OFF", "return-void"):
+    assert tok in line, f"missing {tok} in {line!r}"
+assert "\r" not in line and "\x01" not in line
+' "$DIAG_HYPH" 2>/dev/null; echo $?)"
+
+# Red-Team v21_active honesty (patch_report.json skip -> false, pass -> true, fallback >=2) (#154)
+EXEC_V21="$WORK/exec_v21"
+FAKE_MIUI_JAR="$WORK/fake_miui_services.jar"
+mkdir -p "$EXEC_V21/webroot/cgi-bin"
+sed "s|/system_ext/framework/miui-services.jar|$FAKE_MIUI_JAR|g" "$DIR/module/common.sh" > "$EXEC_V21/common.sh"
+cp "$DIR/module/webroot/cgi-bin/exec" "$EXEC_V21/webroot/cgi-bin/exec"
+chmod 0755 "$EXEC_V21/webroot/cgi-bin/exec"
+# Simulate patched jar that defines FcmWakeFilter.shouldPreventFold once (no hook call site)
+printf 'FcmWakeFilter shouldBypassFullScreenIntent shouldKeepNotificationsOnClean shouldPreventFold\n' > "$FAKE_MIUI_JAR"
+printf '{"strategy":"HyperOS4","sdk":37,"vectors":{"v18":{"status":"pass","note":"ok"},"v20":{"status":"pass","note":"ok"},"v21":{"status":"skip","note":"N/A in framework"}}}\n' > "$EXEC_V21/patch_report.json"
+V21_SKIP_JSON="$(sh "$EXEC_V21/webroot/cgi-bin/exec" status)"
+check "exec status reports v21_active=false when patch_report v21 is skip" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["v21_active"] is False and d["v20_active"] is True and d["gms_parity"]["v18_active"] is True' "$V21_SKIP_JSON" 2>/dev/null; echo $?)"
+
+printf '{"strategy":"HyperOS3","sdk":36,"vectors":{"v18":{"status":"pass","note":"ok"},"v20":{"status":"pass","note":"ok"},"v21":{"status":"pass","note":"ok"}}}\n' > "$EXEC_V21/patch_report.json"
+V21_PASS_JSON="$(sh "$EXEC_V21/webroot/cgi-bin/exec" status)"
+check "exec status reports v21_active=true when patch_report v21 is pass" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["v21_active"] is True' "$V21_PASS_JSON" 2>/dev/null; echo $?)"
+
+# Fallback without patch_report.json: 1 occurrence (definition only) -> false; 2 occurrences -> true
+rm -f "$EXEC_V21/patch_report.json"
+V21_FB1_JSON="$(sh "$EXEC_V21/webroot/cgi-bin/exec" status)"
+check "exec status fallback reports v21_active=false on single FcmWakeFilter definition" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["v21_active"] is False' "$V21_FB1_JSON" 2>/dev/null; echo $?)"
+printf 'FcmWakeFilter shouldPreventFold shouldPreventFold\n' > "$FAKE_MIUI_JAR"
+V21_FB2_JSON="$(sh "$EXEC_V21/webroot/cgi-bin/exec" status)"
+check "exec status fallback reports v21_active=true when symbol called (>=2)" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["v21_active"] is True' "$V21_FB2_JSON" 2>/dev/null; echo $?)"
+
+# Red-Team repatch_status fail-closed when repatch.sh is missing -> state=unknown (never ok) (#154)
+EXEC_NOREPATCH="$WORK/exec_norepatch"
+mkdir -p "$EXEC_NOREPATCH/webroot/cgi-bin"
+cp "$DIR/module/common.sh" "$EXEC_NOREPATCH/common.sh"
+cp "$DIR/module/webroot/cgi-bin/exec" "$EXEC_NOREPATCH/webroot/cgi-bin/exec"
+chmod 0755 "$EXEC_NOREPATCH/webroot/cgi-bin/exec"
+NOREPATCH_JSON="$(sh "$EXEC_NOREPATCH/webroot/cgi-bin/exec" repatch_status)"
+check "exec repatch_status returns state=unknown (never ok) when repatch.sh missing" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["state"]=="unknown"' "$NOREPATCH_JSON" 2>/dev/null; echo $?)"
+
+# Verify tests never leaked stock_settings.conf or temp files into repo module/
+check "no test artifact leaked into repo module/stock_settings.conf" 0 "$([ -e "$DIR/module/stock_settings.conf" ] && echo 1 || echo 0)"
+
 # ── 8. Static checks: i18n parity, shell syntax, LF endings, JS check ────────
 I18N_ERR="$(python3 - "$DIR/module/webroot/lang" <<'PY'
 import glob, json, os, sys
@@ -535,6 +843,20 @@ for shf in "$DIR"/module/*.sh "$DIR"/module/webroot/cgi-bin/exec "$DIR"/module/t
     fi
 done
 check "all shell scripts pass bash -n syntax check" "" "${SYNTAX_ERR# }"
+
+POSIX_SYNTAX_ERR=""
+for shf in "$DIR"/module/*.sh "$DIR"/module/webroot/cgi-bin/exec "$DIR"/module/tools/patcher; do
+    [ -f "$shf" ] || continue
+    if ! sh -n "$shf" 2>/dev/null; then
+        POSIX_SYNTAX_ERR="$POSIX_SYNTAX_ERR sh:$(basename "$shf")"
+    fi
+    if command -v dash >/dev/null 2>&1; then
+        if ! dash -n "$shf" 2>/dev/null; then
+            POSIX_SYNTAX_ERR="$POSIX_SYNTAX_ERR dash:$(basename "$shf")"
+        fi
+    fi
+done
+check "all device scripts pass POSIX sh -n / dash -n syntax check" "" "${POSIX_SYNTAX_ERR# }"
 
 CRLF_ERR="$(python3 - "$DIR" <<'PY'
 import glob, os, sys

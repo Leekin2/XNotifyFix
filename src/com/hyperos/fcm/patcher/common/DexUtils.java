@@ -3,11 +3,17 @@ package com.hyperos.fcm.patcher.common;
 import com.android.tools.smali.dexlib2.AccessFlags;
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcodes;
+import com.android.tools.smali.dexlib2.builder.BuilderInstruction;
+import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.DexFile;
 import com.android.tools.smali.dexlib2.iface.Method;
+import com.android.tools.smali.dexlib2.iface.MethodParameter;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
+import com.android.tools.smali.dexlib2.iface.reference.StringReference;
 import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 
 import java.io.File;
@@ -18,6 +24,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -179,7 +186,33 @@ public class DexUtils {
         return params.get(paramIndex).toString().equals(type);
     }
 
-    public static final int MAX_SAFE_METHOD_COUNT = 65000;
+    /**
+     * Resolves the real callingUid int parameter index of broadcastIntentLocked / broadcastIntentLockedTraced.
+     * Checks debug parameter name ("callingUid") first, then falls back to AOSP's invariant
+     * (Z ordered, Z sticky, I callingPid, I callingUid) tuple after intentParamIdx.
+     */
+    public static int findCallingUidParamIndex(Method m, int intentParamIdx) {
+        if (m == null) return -1;
+        List<? extends MethodParameter> params = m.getParameters();
+        int start = Math.max(0, intentParamIdx + 1);
+        for (int i = start; i < params.size(); i++) {
+            MethodParameter p = params.get(i);
+            if ("I".equals(p.getType()) && "callingUid".equals(p.getName())) {
+                return i;
+            }
+        }
+        for (int i = start; i + 3 < params.size(); i++) {
+            if ("Z".equals(params.get(i).getType())
+                    && "Z".equals(params.get(i + 1).getType())
+                    && "I".equals(params.get(i + 2).getType())
+                    && "I".equals(params.get(i + 3).getType())) {
+                return i + 3;
+            }
+        }
+        return -1;
+    }
+
+    public static final int MAX_SAFE_METHOD_COUNT = 64000;
 
     /**
      * Selects the most optimal carrier DEX entry for injecting auxiliary classes (e.g. FcmWakeFilter).
@@ -273,7 +306,7 @@ public class DexUtils {
         return "classes" + (maxDexIndex + 1) + ".dex";
     }
 
-    private static int parseDexIndex(String entryName) {
+    public static int parseDexIndex(String entryName) {
         if (entryName == null) return 1;
         if (entryName.equals("classes.dex")) return 1;
         if (entryName.startsWith("classes") && entryName.endsWith(".dex")) {
@@ -282,6 +315,23 @@ public class DexUtils {
             } catch (NumberFormatException ignored) {}
         }
         return 1;
+    }
+
+    /** True when checkApplicationAutoStart still special-cases C2DM but no longer reads IS_INTERNATIONAL_BUILD. */
+    public static boolean hasC2dmAutoStartBypass(MutableMethodImplementation mut) {
+        boolean c2dm = false;
+        for (BuilderInstruction ins : mut.getInstructions()) {
+            if (!(ins instanceof ReferenceInstruction)) continue;
+            Object ref = ((ReferenceInstruction) ins).getReference();
+            if (ref instanceof FieldReference && ((FieldReference) ref).getName().equals("IS_INTERNATIONAL_BUILD")) {
+                return false;
+            }
+            if (ref instanceof StringReference
+                    && "com.google.android.c2dm.intent.RECEIVE".equals(((StringReference) ref).getString())) {
+                c2dm = true;
+            }
+        }
+        return c2dm;
     }
 
     public static byte[] writeDexBytes(File workDir, String tempName, Collection<ClassDef> classes, final Opcodes opcodes)
@@ -353,6 +403,42 @@ public class DexUtils {
                     throw new IOException("Failed to write DEX " + entryName + ": " + e.getMessage(), e);
                 }
             }
+        }
+    }
+
+    /**
+     * Safely writes spilled/carrier classes into one or more newly allocated DEX entries
+     * (classes(N+1).dex, classes(N+2).dex, ...) so a large multi-DEX spill can never exceed 64K.
+     */
+    public static void writeOverflowDexes(File workDir,
+                                          String tempPrefix,
+                                          Collection<String> existingEntryNames,
+                                          Map<String, byte[]> replacementDexMap,
+                                          List<ClassDef> pendingClasses,
+                                          String preferredFirstEntryName,
+                                          final Opcodes opcodes,
+                                          Predicate<String> isProtected) throws IOException {
+        List<ClassDef> remaining = new ArrayList<>(pendingClasses);
+        pendingClasses.clear();
+        String nextName = preferredFirstEntryName;
+        int rounds = 0;
+        while (!remaining.isEmpty() && rounds < 10) {
+            rounds++;
+            String entryName = (nextName != null && !replacementDexMap.containsKey(nextName))
+                ? nextName
+                : nextOverflowDexName(existingEntryNames, replacementDexMap.keySet());
+            nextName = null;
+            List<ClassDef> chunk = new ArrayList<>(remaining);
+            List<ClassDef> nextSpill = new ArrayList<>();
+            byte[] bytes = writeDexWithSpill(
+                workDir, tempPrefix, entryName, entryName, chunk, nextSpill, opcodes, isProtected);
+            replacementDexMap.put(entryName, bytes);
+            System.out.println("  -> [PASS] Synthesized overflow/carrier entry " + entryName
+                + " (" + chunk.size() + " classes, " + bytes.length + " bytes)");
+            remaining = nextSpill;
+        }
+        if (!remaining.isEmpty()) {
+            throw new IOException("Unable to fit " + remaining.size() + " spilled classes after " + rounds + " overflow DEXs");
         }
     }
 }

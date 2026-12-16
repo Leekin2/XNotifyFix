@@ -1,5 +1,14 @@
 #!/system/bin/sh
-MODDIR=${0%/*}
+MODDIR="${0%/*}"
+if [ -z "$MODDIR" ] || [ "$MODDIR" = "." ] || [ "$MODDIR" = "$0" ] || [ ! -d "$MODDIR" ]; then
+    if [ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ]; then
+        MODDIR="$MODPATH"
+    elif [ -d "/data/adb/modules/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules/fcm_notification_fix"
+    elif [ -d "/data/adb/modules_update/fcm_notification_fix" ]; then
+        MODDIR="/data/adb/modules_update/fcm_notification_fix"
+    fi
+fi
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 
 # Wait for Android boot completion (bounded at 300s so the script never hangs forever)
@@ -8,9 +17,29 @@ until [ "$(getprop sys.boot_completed)" = "1" ] || [ "$_boot_wait" -ge 150 ]; do
   sleep 2
   _boot_wait=$((_boot_wait + 1))
 done
-[ "$(getprop sys.boot_completed)" = "1" ] || exit 0
-# Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
-rm -f "$MODDIR/boot_attempts" 2>/dev/null
+if [ "$(getprop sys.boot_completed)" != "1" ]; then
+  # On slow first boots (e.g. post-odrefresh), system_server / PackageManager may
+  # already be alive even if sys.boot_completed lagged past 300s. Clear boot_attempts
+  # if pm responds so the boot-loop guard does not false-disable the module.
+  if pm path android >/dev/null 2>&1; then
+    rm -f "$MODDIR/boot_attempts" 2>/dev/null
+  else
+    exit 0
+  fi
+else
+  # Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
+  rm -f "$MODDIR/boot_attempts" 2>/dev/null
+fi
+
+# Wait briefly for PackageManager & SettingsProvider binder readiness (bounded at 10s)
+_svc_wait=0
+while [ "$_svc_wait" -lt 10 ]; do
+  if pm path android >/dev/null 2>&1 && settings get global device_provisioned >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+  _svc_wait=$((_svc_wait + 1))
+done
 
 # Record what system_server really runs: the jars at the live paths, whoever
 # mounted them. A "mounted" log line alone proved nothing when another layer
@@ -62,6 +91,27 @@ RUN_ANY_IN_BACKGROUND
 WAKE_LOCK
 "
 
+# Self-heal any F2FS NUL (\0) byte corruption in stock_settings.conf before reading
+if [ -f "$STOCK_CONF" ]; then
+    _sc_raw_sz=$(wc -c < "$STOCK_CONF" 2>/dev/null | tr -cd '0-9')
+    _sc_clean_sz=$(tr -d '\000' < "$STOCK_CONF" 2>/dev/null | wc -c | tr -cd '0-9')
+    if [ "${_sc_raw_sz:-0}" -ne "${_sc_clean_sz:-0}" ]; then
+        _sc_locked=0
+        if command -v acquire_file_lock >/dev/null 2>&1 && acquire_file_lock "${STOCK_CONF}.lock" 30; then
+            _sc_locked=1
+        fi
+        if tr -d '\000' < "$STOCK_CONF" > "${STOCK_CONF}.clean.$$" 2>/dev/null; then
+            chmod 0600 "${STOCK_CONF}.clean.$$" 2>/dev/null || true
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "${STOCK_CONF}.clean.$$"
+            mv -f "${STOCK_CONF}.clean.$$" "$STOCK_CONF" 2>/dev/null || rm -f "${STOCK_CONF}.clean.$$" 2>/dev/null
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+        else
+            rm -f "${STOCK_CONF}.clean.$$" 2>/dev/null
+        fi
+        [ "$_sc_locked" -eq 1 ] && release_file_lock "${STOCK_CONF}.lock"
+    fi
+fi
+
 # First boot: backup stock settings and GMS state if not already recorded. The
 # key check also lets service.sh complete a PowerKeeper-only backup created by
 # an early WebUI request without overwriting it.
@@ -74,38 +124,59 @@ if [ ! -f "$STOCK_CONF" ] || ! grep -q '^secure:notification_animation_style=' "
         STOCK_TMP="$MODDIR/stock_settings.conf.tmp.$$"
         rm -f "$STOCK_TMP" 2>/dev/null
         if [ -f "$STOCK_CONF" ]; then
-            cp -f "$STOCK_CONF" "$STOCK_TMP" 2>/dev/null || : > "$STOCK_TMP"
+            tr -d '\000' < "$STOCK_CONF" > "$STOCK_TMP" 2>/dev/null || : > "$STOCK_TMP"
         else
             : > "$STOCK_TMP"
         fi
 
+        _stock_backup_ok=1
         for entry in $SETTINGS_LIST; do
             [ -z "$entry" ] && continue
             ns="${entry%%:*}"
             k="${entry#*:}"
-            val=$(settings get "$ns" "$k" 2>/dev/null | tr -d '\r')
+            _sg_rc=0
+            val=$(settings get "$ns" "$k" 2>/dev/null) || _sg_rc=$?
+            if [ "$_sg_rc" -ne 0 ]; then
+                # SettingsProvider failed/unavailable: never record a corrupt "null"
+                # that would later delete stock settings on uninstall; retry next boot.
+                _stock_backup_ok=0
+                break
+            fi
+            val=$(printf '%s' "$val" | tr -d '\r')
             [ -z "$val" ] && val="null"
             echo "${ns}:${k}=${val}" >> "$STOCK_TMP"
         done
 
-        # Backup initial GMS Doze user-whitelist state (anchor on ^user, so system/system-exemption lines do not match)
-        if cmd deviceidle whitelist 2>/dev/null | grep -Eq '^user,com\.google\.android\.gms(,|$)'; then
-            echo "gms_user_whitelisted=1" >> "$STOCK_TMP"
+        if [ "$_stock_backup_ok" -eq 1 ]; then
+            # Backup initial GMS Doze user-whitelist state (only if cmd deviceidle responded)
+            _wl_out="$(cmd deviceidle whitelist 2>/dev/null || true)"
+            if [ -n "$_wl_out" ]; then
+                if printf '%s\n' "$_wl_out" | grep -Eq '^user,com\.google\.android\.gms(,|$)'; then
+                    echo "gms_user_whitelisted=1" >> "$STOCK_TMP"
+                else
+                    echo "gms_user_whitelisted=0" >> "$STOCK_TMP"
+                fi
+            fi
+
+            # Backup initial GMS AppOps state for surgical restoration on uninstall.
+            # read_appop_mode is the same reader the per-app FSI backup uses, so both
+            # sides record modes by identical rules.
+            for op in $GMS_APPOPS; do
+                [ -z "$op" ] && continue
+                op_mode=$(read_appop_mode com.google.android.gms "$op")
+                echo "gms_appop:${op}=${op_mode}" >> "$STOCK_TMP"
+            done
+
+            chmod 0600 "$STOCK_TMP" 2>/dev/null
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$STOCK_TMP"
+            if mv -f "$STOCK_TMP" "$STOCK_CONF" 2>/dev/null; then
+                command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+            else
+                rm -f "$STOCK_TMP" 2>/dev/null
+            fi
         else
-            echo "gms_user_whitelisted=0" >> "$STOCK_TMP"
+            rm -f "$STOCK_TMP" 2>/dev/null
         fi
-
-        # Backup initial GMS AppOps state for surgical restoration on uninstall.
-        # read_appop_mode is the same reader the per-app FSI backup uses, so both
-        # sides record modes by identical rules.
-        for op in $GMS_APPOPS; do
-            [ -z "$op" ] && continue
-            op_mode=$(read_appop_mode com.google.android.gms "$op")
-            echo "gms_appop:${op}=${op_mode}" >> "$STOCK_TMP"
-        done
-
-        chmod 0600 "$STOCK_TMP" 2>/dev/null
-        mv -f "$STOCK_TMP" "$STOCK_CONF" 2>/dev/null
     fi
     [ "$_stock_locked" -eq 1 ] && release_file_lock "${STOCK_CONF}.lock"
 fi
@@ -126,59 +197,119 @@ if command -v ensure_powerkeeper_backup >/dev/null 2>&1; then
 fi
 
 # Wake screen / Light up screen on notification and notification privacy settings
-# Applied only once on initial module setup to preserve subsequent user modifications
+# Applied only once on initial module setup to preserve subsequent user modifications.
+# Best-effort marker: if at least one key succeeded, mark applied so a single renamed
+# or unsupported ROM key never overwrites user settings on every subsequent reboot.
 if [ ! -f "$MODDIR/.defaults_applied" ]; then
-    DEFAULTS_OK=1
-    settings put secure notification_animation_style screen_on 2>/dev/null || DEFAULTS_OK=0
-    settings put system wake_up_for_notification 1 2>/dev/null || DEFAULTS_OK=0
-    settings put secure lock_screen_wake_up_for_notification 1 2>/dev/null || DEFAULTS_OK=0
-    settings put system wakeup_for_keyguard_notification 1 2>/dev/null || DEFAULTS_OK=0
-    settings put secure full_screen_aod_notification 1 2>/dev/null || DEFAULTS_OK=0
+    DEFAULTS_APPLIED=0
+    settings put secure notification_animation_style screen_on 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put system wake_up_for_notification 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put secure lock_screen_wake_up_for_notification 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put system wakeup_for_keyguard_notification 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put secure full_screen_aod_notification 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
 
     # Show all notifications and their full contents on lock screen (No hidden content):
-    settings put secure lock_screen_show_notifications 1 2>/dev/null || DEFAULTS_OK=0
-    settings put secure lock_screen_allow_private_notifications 1 2>/dev/null || DEFAULTS_OK=0
-    settings put system pref_key_enable_notification_body 1 2>/dev/null || DEFAULTS_OK=0
-    settings put secure lock_screen_show_only_unseen_notifications 0 2>/dev/null || DEFAULTS_OK=0
+    settings put secure lock_screen_show_notifications 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put secure lock_screen_allow_private_notifications 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put system pref_key_enable_notification_body 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
+    settings put secure lock_screen_show_only_unseen_notifications 0 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
 
-    [ "$DEFAULTS_OK" -eq 1 ] && touch "$MODDIR/.defaults_applied" 2>/dev/null
+    [ "$DEFAULTS_APPLIED" -gt 0 ] && touch "$MODDIR/.defaults_applied" 2>/dev/null
 fi
 
 # ==============================================================================
-# 2. Google Play Services (GMS) Surgical Exemption
+# 2. Google Play Services (GMS) Surgical Exemption (Multi-User / Dual Apps)
 # ==============================================================================
-# Dynamically resolve Google Play Services UID with exact package anchoring
-GMS_UID=$(pm list packages -U com.google.android.gms 2>/dev/null | grep -E '^package:com\.google\.android\.gms ' | grep -o 'uid:[0-9]*' | cut -d: -f2 | head -n1)
-[ -z "$GMS_UID" ] && GMS_UID=$(stat -c %u /data/data/com.google.android.gms 2>/dev/null)
+# Dynamically resolve Google Play Services UID(s) across User 0 and active extra
+# users (e.g. HyperOS Dual Apps User 999) with exact package anchoring.
+_active_users="0"
+if command -v list_active_users >/dev/null 2>&1; then
+  _active_users="$(list_active_users 2>/dev/null)"
+  [ -z "$_active_users" ] && _active_users="0"
+fi
 
-if [ -n "$GMS_UID" ]; then
-  cmd greezer thuid "$GMS_UID" 86400000 2>/dev/null
-  cmd greezer unmonitor "$GMS_UID" 2>/dev/null
+GMS_UIDS=""
+GMS_USERS=""
+_add_gms_uid() {
+  _agu_uid="$1"
+  case "$_agu_uid" in ""|*[!0-9]*) return 0 ;; esac
+  case " $GMS_UIDS " in
+    *" $_agu_uid "*) ;;
+    *) GMS_UIDS="${GMS_UIDS}${GMS_UIDS:+ }$_agu_uid" ;;
+  esac
+  _agu_u=$((_agu_uid / 100000))
+  case " $GMS_USERS " in
+    *" $_agu_u "*) ;;
+    *) GMS_USERS="${GMS_USERS}${GMS_USERS:+ }$_agu_u" ;;
+  esac
+}
+
+# Parse comma-separated UIDs returned by Android 14+/HyperOS 4
+# (e.g. `package:com.google.android.gms uid:10259,99910259`).
+_all_gms_uids=$(pm list packages -U com.google.android.gms 2>/dev/null \
+  | grep -E '^package:com\.google\.android\.gms ' \
+  | grep -o 'uid:[0-9,]*' | cut -d: -f2 | tr ',' '\n')
+for _one_uid in $_all_gms_uids; do
+  _add_gms_uid "$_one_uid"
+done
+
+for _u in $_active_users; do
+  case "$_u" in ""|*[!0-9]*) continue ;; esac
+  _u_uids=$(pm list packages -U --user "$_u" com.google.android.gms 2>/dev/null \
+    | grep -E '^package:com\.google\.android\.gms ' \
+    | grep -o 'uid:[0-9,]*' | cut -d: -f2 | tr ',' '\n')
+  if [ -z "$_u_uids" ] && [ "$_u" = "0" ] && [ -z "$GMS_UIDS" ]; then
+    _u_uids=$(stat -c %u /data/data/com.google.android.gms 2>/dev/null | tr -cd '0-9')
+  fi
+  for _one_uid in $_u_uids; do
+    _add_gms_uid "$_one_uid"
+  done
+done
+
+if [ -n "$GMS_UIDS" ]; then
   cmd deviceidle whitelist +com.google.android.gms 2>/dev/null
   cmd deviceidle sys-whitelist +com.google.android.gms 2>/dev/null
-  cmd appops set com.google.android.gms RUN_IN_BACKGROUND allow 2>/dev/null
-  cmd appops set com.google.android.gms RUN_ANY_IN_BACKGROUND allow 2>/dev/null
-  cmd appops set com.google.android.gms 10008 allow 2>/dev/null
-  cmd appops set com.google.android.gms WAKE_LOCK allow 2>/dev/null
 
-  # Unfreeze GMS cgroup freezer nodes across cgroup v1 and v2 hierarchies
-  for fz in "/sys/fs/cgroup/apps/uid_${GMS_UID}/cgroup.freeze" \
-            "/sys/fs/cgroup/uid_${GMS_UID}/cgroup.freeze" \
-            "/sys/fs/cgroup/apps/uid_${GMS_UID}"/*/cgroup.freeze \
-            "/sys/fs/cgroup/uid_${GMS_UID}"/*/cgroup.freeze \
-            "/dev/freezer/apps/uid_${GMS_UID}/freezer.state"; do
-    if [ -f "$fz" ]; then
-      case "$fz" in
-        *freezer.state) echo "THAWED" > "$fz" 2>/dev/null ;;
-        *)              echo 0 > "$fz" 2>/dev/null ;;
-      esac
+  for _u in $GMS_USERS; do
+    if [ "$_u" = "0" ]; then
+      cmd appops set com.google.android.gms RUN_IN_BACKGROUND allow 2>/dev/null
+      cmd appops set com.google.android.gms RUN_ANY_IN_BACKGROUND allow 2>/dev/null
+      cmd appops set com.google.android.gms 10008 allow 2>/dev/null
+      cmd appops set com.google.android.gms WAKE_LOCK allow 2>/dev/null
+    else
+      cmd appops set --user "$_u" com.google.android.gms RUN_IN_BACKGROUND allow 2>/dev/null
+      cmd appops set --user "$_u" com.google.android.gms RUN_ANY_IN_BACKGROUND allow 2>/dev/null
+      cmd appops set --user "$_u" com.google.android.gms 10008 allow 2>/dev/null
+      cmd appops set --user "$_u" com.google.android.gms WAKE_LOCK allow 2>/dev/null
     fi
+  done
+
+  for _gms_uid in $GMS_UIDS; do
+    # 2nd argument to `cmd greezer thuid <uid> <fromWho>` is caller UID (1000 = system), not duration
+    cmd greezer thuid "$_gms_uid" 1000 2>/dev/null
+    cmd greezer unmonitor "$_gms_uid" 2>/dev/null
+
+    # Unfreeze GMS cgroup freezer nodes across cgroup v1 and v2 hierarchies
+    for fz in "/sys/fs/cgroup/apps/uid_${_gms_uid}/cgroup.freeze" \
+              "/sys/fs/cgroup/uid_${_gms_uid}/cgroup.freeze" \
+              "/sys/fs/cgroup/apps/uid_${_gms_uid}"/*/cgroup.freeze \
+              "/sys/fs/cgroup/uid_${_gms_uid}"/*/cgroup.freeze \
+              "/dev/freezer/apps/uid_${_gms_uid}/freezer.state"; do
+      if [ -f "$fz" ]; then
+        case "$fz" in
+          *freezer.state) echo "THAWED" > "$fz" 2>/dev/null ;;
+          *)              echo 0 > "$fz" 2>/dev/null ;;
+        esac
+      fi
+    done
   done
 
   # ── Gap 1: GMS Socket Recovery ─────────────────────────────────────────────
   # Trigger GCM_RECONNECT broadcast to force immediate MCS socket establishment
-  am broadcast -a com.google.android.intent.action.GCM_RECONNECT \
-    -p com.google.android.gms >/dev/null 2>&1
+  for _u in $GMS_USERS; do
+    am broadcast --user "$_u" -a com.google.android.intent.action.GCM_RECONNECT \
+      -p com.google.android.gms >/dev/null 2>&1 || true
+  done
 fi
 
 # ==============================================================================
@@ -215,6 +346,18 @@ apply_pk_boot_disarm() {
 # We delegate startup synchronization directly to the backend exec handler.
 sync_notification_channels() {
     sleep 5
+    # Wait boundedly (max 20s) for user 0 CE storage unlock (Direct Boot) so
+    # boot_sync and MCS socket reconnect run with full user notification state.
+    _ce_wait=0
+    while [ "$_ce_wait" -lt 10 ]; do
+        [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ] && break
+        sleep 2
+        _ce_wait=$((_ce_wait + 1))
+    done
+    if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ]; then
+        am broadcast --user 0 -a com.google.android.intent.action.GCM_RECONNECT \
+            -p com.google.android.gms >/dev/null 2>&1 || true
+    fi
     if [ -f "$MODDIR/webroot/cgi-bin/exec" ]; then
         sh "$MODDIR/webroot/cgi-bin/exec" boot_sync >/dev/null 2>&1
     fi
@@ -225,15 +368,22 @@ sync_notification_channels() {
 # ==============================================================================
 CONF_FILE="/data/system/fcm_wake.conf"
 if [ ! -f "$CONF_FILE" ]; then
-    cat <<'EOF' > "$CONF_FILE"
+    CONF_TMP="${CONF_FILE}.tmp.$$"
+    cat <<'EOF' > "$CONF_TMP"
 # HyperOS FCM Dynamic Wake Filter Configuration
 # Modes: MODE=ALL | MODE=WHITELIST | MODE=BLACKLIST
 MODE=ALL
 EOF
+    chmod 0644 "$CONF_TMP" 2>/dev/null
+    chown system:system "$CONF_TMP" 2>/dev/null
+    chcon u:object_r:system_data_file:s0 "$CONF_TMP" 2>/dev/null
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$CONF_TMP"
+    mv -f "$CONF_TMP" "$CONF_FILE" 2>/dev/null || rm -f "$CONF_TMP" 2>/dev/null
+else
+    chmod 0644 "$CONF_FILE" 2>/dev/null
+    chown system:system "$CONF_FILE" 2>/dev/null
+    chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null
 fi
-chmod 0644 "$CONF_FILE" 2>/dev/null
-chown system:system "$CONF_FILE" 2>/dev/null
-chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null
 
 [ -f "$MODDIR/webroot/cgi-bin/exec" ] && chmod 0755 "$MODDIR/webroot/cgi-bin/exec" 2>/dev/null
 

@@ -90,8 +90,10 @@ public class AlignedJarRepacker {
                     // 3. Standard Non-DEX entry (e.g. META-INF)
                     ZipEntry copyEntry = new ZipEntry(entryName);
                     copyEntry.setTime(srcEntry.getTime());
-                    copyEntry.setMethod(srcEntry.getMethod() == ZipEntry.STORED ? ZipEntry.STORED : ZipEntry.DEFLATED);
-                    if (copyEntry.getMethod() == ZipEntry.STORED) {
+                    boolean canStore = srcEntry.getMethod() == ZipEntry.STORED
+                        && srcEntry.getSize() >= 0 && srcEntry.getCrc() >= 0;
+                    copyEntry.setMethod(canStore ? ZipEntry.STORED : ZipEntry.DEFLATED);
+                    if (canStore) {
                         copyEntry.setSize(srcEntry.getSize());
                         copyEntry.setCompressedSize(srcEntry.getSize());
                         copyEntry.setCrc(srcEntry.getCrc());

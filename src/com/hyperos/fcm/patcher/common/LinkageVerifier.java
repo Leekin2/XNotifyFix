@@ -94,24 +94,29 @@ public class LinkageVerifier {
                 for (ClassDef cd : df.getClasses()) {
                     String classType = cd.getType();
                     String prevDex = classToDexMap.put(classType, entryName);
-                    if (prevDex != null && !prevDex.equals(entryName) && !stockDuplicates.contains(classType)) {
+                    if (prevDex != null && !prevDex.equals(entryName)
+                            && (!stockDuplicates.contains(classType) || DexUtils.isFcmWakeFilterType(classType))) {
                         violations.add("DUPLICATE CLASS DEFINITION: " + classType
                             + " is defined in multiple DEX entries (" + prevDex + " and " + entryName + ")");
                     }
 
                     definedClasses.add(classType);
 
-                    for (Method m : cd.getMethods()) {
-                        StringBuilder sb = new StringBuilder(classType).append("->").append(m.getName()).append("(");
-                        for (CharSequence pt : m.getParameterTypes()) {
-                            sb.append(pt.toString());
+                    // Phase 3 only queries method/field definitions on targetPrefix classes (e.g. FcmWakeFilter*).
+                    // Filtering here avoids retaining ~450K framework signature Strings (~150-180MB) on 40MB+ JARs.
+                    if (matchesTarget(classType, targetPrefix)) {
+                        for (Method m : cd.getMethods()) {
+                            StringBuilder sb = new StringBuilder(classType).append("->").append(m.getName()).append("(");
+                            for (CharSequence pt : m.getParameterTypes()) {
+                                sb.append(pt.toString());
+                            }
+                            sb.append(")").append(m.getReturnType());
+                            definedMethods.add(sb.toString());
                         }
-                        sb.append(")").append(m.getReturnType());
-                        definedMethods.add(sb.toString());
-                    }
 
-                    for (Field f : cd.getFields()) {
-                        definedFields.add(classType + "->" + f.getName() + ":" + f.getType());
+                        for (Field f : cd.getFields()) {
+                            definedFields.add(classType + "->" + f.getName() + ":" + f.getType());
+                        }
                     }
                 }
             }

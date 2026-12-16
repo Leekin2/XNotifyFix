@@ -237,6 +237,13 @@
   "diag.val.connected": "Connected",
   "diag.val.disconnected": "Disconnected",
   "diag.val.none": "None",
+  "diag.val.whitelisted": "Whitelisted",
+  "diag.val.exempt": "Exempt",
+  "diag.val.restricted": "Restricted",
+  "diag.val.monitored": "Monitored",
+  "diag.val.metamodule": "Metamodule",
+  "diag.val.stealth": "Stealth Mount",
+  "diag.val.stock": "Stock",
   "diag.vectors.empty": "No patch_report.json yet (generated on install/re-patch).",
   "diag.stats.empty": "No live counters yet (trigger a push or reboot into patched framework).",
   "diag.stat.c2dm": "C2DM Rescued",
@@ -254,5 +261,11 @@
   "diag.push.error": "Push test failed:",
   "diag.logs.empty": "No log entries yet.",
   "diag.copy": "Copy Report",
-  "diag.toast.copied": "Diagnostic report copied to clipboard"
+  "diag.toast.copied": "Diagnostic report copied to clipboard",
+  "rom.state.unknown": "Unknown",
+  "rom.hint.unknown": "Unable to read framework patch state. Tap Refresh to retry.",
+  "diag.val.partial": "Partial",
+  "err.unknown": "Unknown error",
+  "err.rebootFail": "Reboot failed",
+  "err.clipboardFail": "Clipboard unavailable"
 }

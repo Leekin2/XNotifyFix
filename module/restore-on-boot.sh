@@ -19,6 +19,17 @@ until [ "$(getprop sys.boot_completed)" = "1" ] || [ "$_boot_wait" -ge 150 ]; do
 done
 [ "$(getprop sys.boot_completed)" = "1" ] || exit 0
 
+# Allow SettingsProvider, PowerKeeper, and SystemUI statusbar provider to settle
+sleep 3
+_svc_wait=0
+while [ "$_svc_wait" -lt 10 ]; do
+    if pm path android >/dev/null 2>&1 && settings get global device_provisioned >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+    _svc_wait=$((_svc_wait + 1))
+done
+
 # A reinstall before reboot supersedes the pending uninstall restoration.
 if { [ -d "$MODULE_DIR" ] && [ ! -f "$MODULE_DIR/remove" ]; } || [ -d "$MODULE_UPDATE_DIR" ]; then
     cleanup_restore
@@ -40,9 +51,69 @@ RUN_ANY_IN_BACKGROUND
 WAKE_LOCK
 "
 
-# Dynamically resolve Google Play Services UID with exact package anchoring
-GMS_UID=$(pm list packages -U com.google.android.gms 2>/dev/null | grep -E '^package:com\.google\.android\.gms ' | grep -o 'uid:[0-9]*' | cut -d: -f2 | head -n1)
-[ -z "$GMS_UID" ] && GMS_UID=$(stat -c %u /data/data/com.google.android.gms 2>/dev/null)
+# Dynamically resolve Google Play Services UID(s) across User 0 and Dual Apps
+_active_users=$(pm list users 2>/dev/null | awk '
+    BEGIN { seen["0"] = 1; print "0" }
+    /UserInfo\{[0-9]+:/ {
+        s = $0; sub(/.*UserInfo\{/, "", s); sub(/:.*/, "", s)
+        if (s ~ /^[0-9]+$/ && !(s in seen)) { seen[s] = 1; print s }
+    }
+')
+[ -z "$_active_users" ] && _active_users="0"
+
+GMS_UIDS=""
+GMS_USERS=""
+_add_gms_uid() {
+    _agu_uid="$1"
+    case "$_agu_uid" in ""|*[!0-9]*) return 0 ;; esac
+    case " $GMS_UIDS " in
+        *" $_agu_uid "*) ;;
+        *) GMS_UIDS="${GMS_UIDS}${GMS_UIDS:+ }$_agu_uid" ;;
+    esac
+    _agu_u=$((_agu_uid / 100000))
+    case " $GMS_USERS " in
+        *" $_agu_u "*) ;;
+        *) GMS_USERS="${GMS_USERS}${GMS_USERS:+ }$_agu_u" ;;
+    esac
+}
+
+# Parse comma-separated UIDs returned by Android 14+/HyperOS 4
+# (e.g. `package:com.google.android.gms uid:10259,99910259`).
+_all_gms_uids=$(pm list packages -U com.google.android.gms 2>/dev/null \
+    | grep -E '^package:com\.google\.android\.gms ' \
+    | grep -o 'uid:[0-9,]*' | cut -d: -f2 | tr ',' '\n')
+for _one_uid in $_all_gms_uids; do
+    _add_gms_uid "$_one_uid"
+done
+
+for _u in $_active_users; do
+    case "$_u" in ""|*[!0-9]*) continue ;; esac
+    _u_uids=$(pm list packages -U --user "$_u" com.google.android.gms 2>/dev/null \
+        | grep -E '^package:com\.google\.android\.gms ' \
+        | grep -o 'uid:[0-9,]*' | cut -d: -f2 | tr ',' '\n')
+    if [ -z "$_u_uids" ] && [ "$_u" = "0" ] && [ -z "$GMS_UIDS" ]; then
+        _u_uids=$(stat -c %u /data/data/com.google.android.gms 2>/dev/null | tr -cd '0-9')
+    fi
+    for _one_uid in $_u_uids; do
+        _add_gms_uid "$_one_uid"
+    done
+done
+[ -z "$GMS_USERS" ] && GMS_USERS="0"
+
+# Sanitize any F2FS NUL (\0) bytes in RESTORE_CONF before parsing keys
+if [ -f "$RESTORE_CONF" ]; then
+    _rc_raw_sz=$(wc -c < "$RESTORE_CONF" 2>/dev/null | tr -cd '0-9')
+    _rc_clean_sz=$(tr -d '\000' < "$RESTORE_CONF" 2>/dev/null | wc -c | tr -cd '0-9')
+    if [ "${_rc_raw_sz:-0}" -ne "${_rc_clean_sz:-0}" ]; then
+        if tr -d '\000' < "$RESTORE_CONF" > "${RESTORE_CONF}.clean.$$" 2>/dev/null; then
+            chmod 0600 "${RESTORE_CONF}.clean.$$" 2>/dev/null || true
+            fsync "${RESTORE_CONF}.clean.$$" 2>/dev/null || sync 2>/dev/null || true
+            mv -f "${RESTORE_CONF}.clean.$$" "$RESTORE_CONF" 2>/dev/null || rm -f "${RESTORE_CONF}.clean.$$" 2>/dev/null
+        else
+            rm -f "${RESTORE_CONF}.clean.$$" 2>/dev/null
+        fi
+    fi
+fi
 
 # Restore the Doze whitelist only when the package was not user-whitelisted
 # before installation. A missing backup retains the previous default fallback.
@@ -56,26 +127,31 @@ fi
 
 # Restore all AppOps touched by the module. Unknown, invalid, or unavailable
 # records are normalized to the operation's default rather than left allowed.
-for op in $GMS_APPOPS; do
-    [ -z "$op" ] && continue
-    mode="default"
-    if [ -f "$RESTORE_CONF" ]; then
-        saved_mode=$(awk -F= -v key="gms_appop:$op" '
-            $1 == key { print substr($0, index($0, "=") + 1); exit }
-        ' "$RESTORE_CONF" 2>/dev/null)
-        case "$saved_mode" in
-            allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
-            unknown|"") mode="default" ;;
-        esac
-    fi
-    cmd appops set com.google.android.gms "$op" "$mode" 2>/dev/null || true
+for _u in $GMS_USERS; do
+    for op in $GMS_APPOPS; do
+        [ -z "$op" ] && continue
+        mode="default"
+        if [ "$_u" = "0" ] && [ -f "$RESTORE_CONF" ]; then
+            saved_mode=$(awk -F= -v key="gms_appop:$op" '
+                $1 == key { print substr($0, index($0, "=") + 1); exit }
+            ' "$RESTORE_CONF" 2>/dev/null)
+            case "$saved_mode" in
+                allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
+                unknown|"") mode="default" ;;
+            esac
+        fi
+        if [ "$_u" = "0" ]; then
+            cmd appops set com.google.android.gms "$op" "$mode" 2>/dev/null || true
+        else
+            cmd appops set --user "$_u" com.google.android.gms "$op" "$mode" 2>/dev/null || true
+        fi
+    done
 done
 
-# Expire the module's thaw lease and return GMS to freezer monitoring.
-if [ -n "$GMS_UID" ]; then
-    cmd greezer thuid "$GMS_UID" 0 2>/dev/null || true
-    cmd greezer monitor "$GMS_UID" 2>/dev/null || true
-fi
+# Return GMS to stock freezer monitoring.
+for _gms_uid in $GMS_UIDS; do
+    cmd greezer monitor "$_gms_uid" 2>/dev/null || true
+done
 
 # Restore FSI AppOps for user packages if staged by uninstall.sh. This script is
 # copied to /data/adb/service.d and runs with no module directory to source from,
@@ -91,18 +167,41 @@ fi
 FSI_APPOPS="USE_FULL_SCREEN_INTENT 10020 10021"
 
 if [ -f "$RESTORE_CONF" ]; then
-    grep "^fsi_pkg:" "$RESTORE_CONF" 2>/dev/null | cut -d: -f2 | tr -d '\r' | while read -r _pkg; do
+    grep "^fsi_pkg:" "$RESTORE_CONF" 2>/dev/null | cut -d: -f2- | tr -d '\r' | while read -r _entry; do
+        [ -z "$_entry" ] && continue
+        _fsi_u="0"
+        _pkg="$_entry"
+        case "$_entry" in
+            *:*)
+                _fsi_u="${_entry%%:*}"
+                _pkg="${_entry#*:}"
+                ;;
+        esac
+        case "$_fsi_u" in ""|*[!0-9]*) _fsi_u="0" ;; esac
         [ -z "$_pkg" ] && continue
+        _fsi_key_pkg="$_pkg"
+        [ "$_fsi_u" != "0" ] && _fsi_key_pkg="${_fsi_u}:${_pkg}"
         for _op in $FSI_APPOPS; do
-            _mode=$(awk -F= -v key="fsi_appop:${_pkg}:${_op}" '
+            _mode=$(awk -F= -v key="fsi_appop:${_fsi_key_pkg}:${_op}" '
                 $1 == key { print substr($0, index($0, "=") + 1); exit }
             ' "$RESTORE_CONF" 2>/dev/null)
             case "$_mode" in
                 allow|ignore|deny|foreground|default) ;;
                 *) _mode="default" ;;
             esac
-            cmd appops set "$_pkg" "$_op" "$_mode" 2>/dev/null || true
+            if [ "$_fsi_u" = "0" ]; then
+                cmd appops set "$_pkg" "$_op" "$_mode" 2>/dev/null || true
+            else
+                cmd appops set --user "$_fsi_u" "$_pkg" "$_op" "$_mode" 2>/dev/null || true
+            fi
         done
+    done
+
+    # Restore stock HyperOS notification folding for any UNFOLD_PKG entries staged by uninstall.sh
+    grep "^unfold_pkg:" "$RESTORE_CONF" 2>/dev/null | cut -d: -f2- | tr -d '\r' | while read -r _upkg; do
+        [ -z "$_upkg" ] && continue
+        content call --uri content://statusbar.notification --method setFold \
+            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
     done
 fi
 
@@ -220,7 +319,7 @@ fi
 
 cmd notification cancel fcm_repatch 2>/dev/null || true
 cmd notification cancel fcm_repatch 0 2>/dev/null || true
-rm -f /data/system/fcm_stats.json /data/system/fcm_stats.json.tmp /data/system/fcm_stats.json.tmp.* 2>/dev/null || true
+rm -f /data/system/fcm_stats.json /data/system/fcm_stats.json.tmp /data/system/fcm_stats.json.tmp.* /data/system/fcm_stats.json.*.tmp 2>/dev/null || true
 
 if [ "$RESTORE_FAILED" -ne 0 ]; then
     _r_att=$(cat "$RESTORE_ATTEMPTS" 2>/dev/null | tr -cd '0-9')

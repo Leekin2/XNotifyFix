@@ -148,7 +148,7 @@
                 </span>
                 <span class="card-title-text" data-i18n="rom.title">Framework Patch</span>
             </div>
-            <span id="romBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+            <span id="romBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="rom-grid">
@@ -196,7 +196,7 @@
                 </span>
                 <span class="card-title-text" data-i18n="mode.title">Wake Mode</span>
             </div>
-            <span id="modeBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+            <span id="modeBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-segmented">
@@ -219,7 +219,7 @@
                 </span>
                 <span class="card-title-text" data-i18n="keep.title">Keep Notifications on Clear</span>
             </div>
-            <span id="keepBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+            <span id="keepBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-segmented">
@@ -287,7 +287,7 @@
                 </span>
                 <span class="card-title-text" data-i18n="notif.title">App Notifications</span>
             </div>
-            <span id="notifBadge" class="status-pill status-running"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
+            <span id="notifBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-desc" data-i18n="notif.desc">Apps with notifications switched off show nothing, even when their messages arrive.</div>
@@ -489,7 +489,7 @@
                 </span>
                 <span class="card-title-text" data-i18n="sync.title">Channel Permission Sync</span>
             </div>
-            <span id="syncBadge" class="status-pill status-running" data-i18n="sync.badge.auto">AUTO-SYNC ON</span>
+            <span id="syncBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-desc" data-i18n="sync.desc" style="margin-bottom: 6px;">
@@ -582,7 +582,7 @@
                     <div class="sound-hint" data-i18n="parity.feat.pk.hint">Disarms Netd iptables CHAIN_GMS_WALL &amp; DNS blocker</div>
                 </div>
                 <div class="row-trailing">
-                    <span class="status-pill status-running" id="badgePkGms"><span class="skeleton skeleton-text" style="width: 44px; height: 11px;"></span></span>
+                    <span class="status-pill status-stopped" id="badgePkGms"><span class="skeleton skeleton-text" style="width: 44px; height: 11px;"></span></span>
                     <div class="spinner-small" id="spinPkGms" style="display: none;"></div>
                     <label class="switch" id="lblSwitchPkGms" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
                         <input type="checkbox" id="switchPkGms" disabled onchange="onTogglePkGmsSwitch(this.checked)">
@@ -621,7 +621,7 @@
                     <div class="sound-name" data-i18n="parity.feat.fsi">VoIP FullScreen Intent</div>
                     <div class="sound-hint" data-i18n="parity.feat.fsi.hint">Preserves incoming call answer/decline screens when locked</div>
                 </div>
-                <span class="status-pill status-running" id="badgeVoipFsi"><span class="skeleton skeleton-text" style="width: 52px; height: 11px;"></span></span>
+                <span class="status-pill status-stopped" id="badgeVoipFsi"><span class="skeleton skeleton-text" style="width: 52px; height: 11px;"></span></span>
             </div>
         </div>
     </div>

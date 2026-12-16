@@ -340,9 +340,10 @@ public class PatcherIntegrationTest {
         return false;
     }
 
-    private static boolean callsFcmFilter(Method m, String... methodNames) {
-        if (m.getImplementation() == null) return false;
+    private static int countFcmFilterCalls(Method m, String... methodNames) {
+        if (m.getImplementation() == null) return 0;
         Set<String> allowed = new HashSet<>(Arrays.asList(methodNames));
+        int count = 0;
         for (Instruction ins : m.getImplementation().getInstructions()) {
             if (ins instanceof ReferenceInstruction) {
                 Reference ref = ((ReferenceInstruction) ins).getReference();
@@ -350,12 +351,41 @@ public class PatcherIntegrationTest {
                     MethodReference mr = (MethodReference) ref;
                     if ("Lcom/android/server/am/FcmWakeFilter;".equals(mr.getDefiningClass())
                             && (allowed.isEmpty() || allowed.contains(mr.getName()))) {
-                        return true;
+                        count++;
                     }
                 }
             }
         }
-        return false;
+        return count;
+    }
+
+    private static boolean callsFcmFilter(Method m, String... methodNames) {
+        return countFcmFilterCalls(m, methodNames) > 0;
+    }
+
+    private static boolean isEligibleUnfoldTarget(Method m) {
+        if (m.getImplementation() == null || !"Z".equals(m.getReturnType())) return false;
+        String name = m.getName();
+        if (!("isFoldNotification".equals(name) || "shouldFoldNotification".equals(name)
+                || "isNeedFold".equals(name) || "shouldFold".equals(name)
+                || "isUnimportantNotification".equals(name) || "isUnimportant".equals(name)
+                || "canFold".equals(name))) {
+            return false;
+        }
+        int strCount = 0;
+        boolean hasSbnOrRec = false;
+        int paramRegs = (m.getAccessFlags() & 0x0008 /* STATIC */) != 0 ? 0 : 1;
+        for (CharSequence pt : m.getParameterTypes()) {
+            String t = pt.toString();
+            paramRegs += ("J".equals(t) || "D".equals(t)) ? 2 : 1;
+            if ("Ljava/lang/String;".equals(t)) strCount++;
+            else if ("Landroid/service/notification/StatusBarNotification;".equals(t)
+                    || "Lcom/android/server/notification/NotificationRecord;".equals(t)) {
+                hasSbnOrRec = true;
+            }
+        }
+        int locals = m.getImplementation().getRegisterCount() - paramRegs;
+        return locals >= 1 && (hasSbnOrRec || strCount == 1);
     }
 
     private static List<String> getPolicyManagerClinitOpcodes(File miuiJar) throws IOException {
@@ -405,6 +435,7 @@ public class PatcherIntegrationTest {
             boolean foundVector19 = false;
             boolean hasForceStopEnable = false;
             boolean foundVector20 = false;
+            boolean hasFoldPredicate = false;
             boolean foundVector21 = false;
 
             // Check services.jar
@@ -427,7 +458,7 @@ public class PatcherIntegrationTest {
                                     && callsFcmFilter(m, "shouldSuppressGrouping", "filterAlertRateLimited")) {
                                 foundVector5 = true;
                             } else if ("buzzBeepBlinkLocked".equals(m.getName())
-                                    && callsFcmFilter(m, "shouldCancelEffectsOnUpdate")) {
+                                    && countFcmFilterCalls(m, "shouldCancelEffectsOnUpdate") >= 2) {
                                 foundVector7 = true;
                             } else if ("playSound".equals(m.getName()) && m.getImplementation() != null) {
                                 hasPlaySound = true;
@@ -527,13 +558,16 @@ public class PatcherIntegrationTest {
                         }
                     }
 
-                    // Vector 18 & optional Vector 21: NotificationManagerServiceImpl / NotificationFilterHelper
+                    // Vector 18 & Vector 21: NotificationManagerServiceImpl / NotificationFilterHelper
                     if ("Lcom/android/server/notification/NotificationManagerServiceImpl;".equals(type)
                             || "Lcom/android/server/notification/NotificationFilterHelper;".equals(type)) {
                         for (Method m : cd.getMethods()) {
                             if ("checkFullScreenIntent".equals(m.getName())
                                     && callsFcmFilter(m, "shouldBypassFullScreenIntent")) {
                                 foundVector18 = true;
+                            }
+                            if (isEligibleUnfoldTarget(m)) {
+                                hasFoldPredicate = true;
                             }
                             if (callsFcmFilter(m, "shouldPreventFold")) {
                                 foundVector21 = true;
@@ -584,6 +618,9 @@ public class PatcherIntegrationTest {
                 ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved;
                 if (hasNotifAttention) {
                     ok = ok && foundVector5 && foundVector7;
+                    if (hasPlaySound) {
+                        ok = ok && foundVector14;
+                    }
                 }
                 if (hasAurogonFilter) {
                     ok = ok && foundVector9;
@@ -594,6 +631,9 @@ public class PatcherIntegrationTest {
                 if (hasForceStopEnable) {
                     ok = ok && foundVector20;
                 }
+                if (hasFoldPredicate) {
+                    ok = ok && foundVector21;
+                }
             }
 
             System.out.println("  -> Vectors: [V1=" + foundVector1 + ", V2=" + foundVector2
@@ -603,7 +643,8 @@ public class PatcherIntegrationTest {
                 + ", V14=" + foundVector14 + (hasPlaySound ? "" : "(n/a)")
                 + ", V17=" + foundVector17 + ", V18=" + foundVector18
                 + ", V19=" + foundVector19 + ", V20=" + foundVector20
-                + ", V21=" + foundVector21 + ", isGmsApp=" + foundIsGmsAppStub + "]");
+                + ", V21=" + foundVector21 + (hasFoldPredicate ? "" : "(n/a)")
+                + ", isGmsApp=" + foundIsGmsAppStub + "]");
 
             if (!ok) {
                 tr.details += "Semantic invariants missing: [V1=" + foundVector1 + ", V2=" + foundVector2
@@ -612,7 +653,8 @@ public class PatcherIntegrationTest {
                     + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
                     + ", V14=" + foundVector14 + ", V17=" + foundVector17
                     + ", V18=" + foundVector18 + ", V19=" + foundVector19
-                    + ", V20=" + foundVector20 + ", isGmsApp=" + foundIsGmsAppStub + "]. ";
+                    + ", V20=" + foundVector20 + ", V21=" + foundVector21
+                    + ", isGmsApp=" + foundIsGmsAppStub + "]. ";
             }
             return ok;
 

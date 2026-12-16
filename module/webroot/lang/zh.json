@@ -237,6 +237,13 @@
   "diag.val.connected": "已连接",
   "diag.val.disconnected": "未连接",
   "diag.val.none": "无",
+  "diag.val.whitelisted": "白名单",
+  "diag.val.exempt": "已豁免",
+  "diag.val.restricted": "受限",
+  "diag.val.monitored": "受监控",
+  "diag.val.metamodule": "元模块",
+  "diag.val.stealth": "隐蔽挂载",
+  "diag.val.stock": "原厂",
   "diag.vectors.empty": "尚无 patch_report.json（安装或重新修补后生成）。",
   "diag.stats.empty": "暂无实时计数（请触发推送或重启进入修补框架）。",
   "diag.stat.c2dm": "C2DM 唤醒",
@@ -254,5 +261,11 @@
   "diag.push.error": "推送测试失败：",
   "diag.logs.empty": "暂无日志记录。",
   "diag.copy": "复制报告",
-  "diag.toast.copied": "诊断报告已复制到剪贴板"
+  "diag.toast.copied": "诊断报告已复制到剪贴板",
+  "rom.state.unknown": "未知",
+  "rom.hint.unknown": "无法读取框架补丁状态，请点击刷新重试。",
+  "diag.val.partial": "部分",
+  "err.unknown": "未知错误",
+  "err.rebootFail": "重启失败",
+  "err.clipboardFail": "剪贴板不可用"
 }

@@ -54,11 +54,11 @@ if [ "$API_LEVEL" -lt 33 ]; then
 fi
 
 # 2. Check Device Manufacturer & ROM (Xiaomi / Redmi / POCO / HyperOS)
-MANUFACTURER=$(getprop ro.product.manufacturer | tr '[:upper:]' '[:lower:]')
-BRAND=$(getprop ro.product.brand | tr '[:upper:]' '[:lower:]')
-SYS_MANUFACTURER=$(getprop ro.product.system.manufacturer | tr '[:upper:]' '[:lower:]')
-VND_MANUFACTURER=$(getprop ro.product.vendor.manufacturer | tr '[:upper:]' '[:lower:]')
-ODM_MANUFACTURER=$(getprop ro.product.odm.manufacturer | tr '[:upper:]' '[:lower:]')
+MANUFACTURER=$(getprop ro.product.manufacturer | LC_ALL=C tr '[:upper:]' '[:lower:]')
+BRAND=$(getprop ro.product.brand | LC_ALL=C tr '[:upper:]' '[:lower:]')
+SYS_MANUFACTURER=$(getprop ro.product.system.manufacturer | LC_ALL=C tr '[:upper:]' '[:lower:]')
+VND_MANUFACTURER=$(getprop ro.product.vendor.manufacturer | LC_ALL=C tr '[:upper:]' '[:lower:]')
+ODM_MANUFACTURER=$(getprop ro.product.odm.manufacturer | LC_ALL=C tr '[:upper:]' '[:lower:]')
 MIUI_VER=$(getprop ro.miui.ui.version.name)
 HYPEROS_VER=$(getprop ro.mi.os.version.name)
 HYPEROS_CODE=$(getprop ro.mi.os.version.code)
@@ -282,19 +282,22 @@ if [ -s "$STAGE_DIR/patch_report.json" ]; then
     fi
 fi
 
-# Initialize default FCM dynamic filter config if not existing
+# Initialize default FCM dynamic filter config atomically if not existing
 CONF_FILE="/data/system/fcm_wake.conf"
 if [ ! -f "$CONF_FILE" ]; then
-    cat <<'EOF' > "$CONF_FILE"
+    CONF_TMP="${CONF_FILE}.tmp.$$"
+    cat <<'EOF' > "$CONF_TMP"
 # HyperOS FCM Dynamic Wake Filter Configuration
 # Modes: MODE=ALL | MODE=WHITELIST | MODE=BLACKLIST
 MODE=ALL
 EOF
-    chmod 0644 "$CONF_FILE"
-    chown system:system "$CONF_FILE" 2>/dev/null || true
+    chmod 0644 "$CONF_TMP"
+    chown system:system "$CONF_TMP" 2>/dev/null || true
     # system_data_file is deliberate - system_server reads this at runtime.
     # restorecon would force the /data/system default back and undo it.
-    chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null || true
+    chcon u:object_r:system_data_file:s0 "$CONF_TMP" 2>/dev/null || true
+    _aot_sync "$CONF_TMP"
+    mv -f "$CONF_TMP" "$CONF_FILE" 2>/dev/null || rm -f "$CONF_TMP" 2>/dev/null
 fi
 
 # 7.4 Verify the patched jars with ART's own verifier before they can be mounted.
@@ -323,29 +326,37 @@ fi
 
 PK_BOOT_CONF="/data/system/fcm_pk_boot.conf"
 if [ ! -f "$PK_BOOT_CONF" ]; then
-    echo "true" > "$PK_BOOT_CONF"
-    chmod 0644 "$PK_BOOT_CONF"
-    chown system:system "$PK_BOOT_CONF" 2>/dev/null || true
-    chcon u:object_r:system_data_file:s0 "$PK_BOOT_CONF" 2>/dev/null || true
+    PK_BOOT_TMP="${PK_BOOT_CONF}.tmp.$$"
+    echo "true" > "$PK_BOOT_TMP"
+    chmod 0644 "$PK_BOOT_TMP"
+    chown system:system "$PK_BOOT_TMP" 2>/dev/null || true
+    chcon u:object_r:system_data_file:s0 "$PK_BOOT_TMP" 2>/dev/null || true
+    _aot_sync "$PK_BOOT_TMP"
+    mv -f "$PK_BOOT_TMP" "$PK_BOOT_CONF" 2>/dev/null || rm -f "$PK_BOOT_TMP" 2>/dev/null
 fi
 
-# 7.5 Pre-compile system_server AOT cache (dex2oat)
+# 7.5 Pre-compile system_server AOT cache (dex2oat) directly into module archive
+# (archive-only mode avoids touching live /data/dalvik-cache during install and
+# avoids 115 MB duplicate flash writes; post-fs-data.sh stages these artifacts
+# into system-trusted /system/.../oat/<isa>/ on next boot for real r-xp AOT).
 ui_print "- Pre-compiling system_server native AOT cache (dex2oat)..."
-if compile_aot_cache "$MODPATH/framework/services.jar" "$SERVICES_STOCK" "$MODPATH/framework/miui-services.jar" "$MIUI_SERVICES_STOCK" "$MODPATH/cache"; then
+if compile_aot_cache "$MODPATH/framework/services.jar" "$SERVICES_STOCK" "$MODPATH/framework/miui-services.jar" "$MIUI_SERVICES_STOCK" "$MODPATH/cache" "archive-only"; then
     if [ -n "$COMPILED_DOWNSTREAM_COUNT" ] && [ "$COMPILED_DOWNSTREAM_COUNT" -gt 0 ]; then
-        ui_print "- [PASS] Native AOT speed compilation complete (services + $COMPILED_DOWNSTREAM_COUNT downstream components)."
+        ui_print "- [PASS] Native AOT speed compilation staged (services + $COMPILED_DOWNSTREAM_COUNT downstream components)."
     else
-        ui_print "- [PASS] Native AOT speed compilation complete."
+        ui_print "- [PASS] Native AOT speed compilation staged."
     fi
     if [ -n "$AOT_ARCHIVE_WARNING" ]; then
         ui_print "- [WARN] AOT cache archive incomplete ($AOT_ARCHIVE_WARNING):"
-        ui_print "         the compiled cache will not survive ART's nightly cleanup."
+        ui_print "         some artifacts could not be archived for next boot."
     fi
+    touch "$MODPATH/replace_cache_once"
     rm -f "$MODPATH/wipe_cache_once"
 else
+    ui_print "- [WARN] Native AOT pre-compilation skipped (${AOT_COMPILE_ERROR:-will rebuild on boot})."
     # Fallback: signal post-fs-data to purge stale dalvik-cache on first boot.
     # No archive either - a half-built cache must not be restored at boot.
-    rm -rf "$MODPATH/cache" 2>/dev/null
+    rm -rf "$MODPATH/cache" "$MODPATH/replace_cache_once" 2>/dev/null
     touch "$MODPATH/wipe_cache_once"
 fi
 
@@ -402,13 +413,14 @@ if [ -d "$MODPATH/webroot" ]; then
     [ -f "$MODPATH/webroot/cgi-bin/exec" ] && set_perm "$MODPATH/webroot/cgi-bin/exec" 0 0 0755
 fi
 
-# Ensure hardlinked AOT cache archive inodes retain dalvikcache_data_file context
-# (post-fs-data.sh -> restore_aot_cache also re-enforces this on every boot).
+# Ensure archived AOT cache files have clean 0644/root:root permissions and
+# system_file SELinux context so hardlinks staged into $MODDIR/system/.../oat/
+# immediately satisfy ART's LocationIsTrusted() and coredomain->system_file:execute.
 if [ -d "$MODPATH/cache" ]; then
     for _aot_f in "$MODPATH"/cache/*/*; do
         [ -f "$_aot_f" ] || continue
         case "${_aot_f##*/}" in .*) continue ;; esac
-        set_perm "$_aot_f" 0 0 0644 "u:object_r:dalvikcache_data_file:s0"
+        set_perm "$_aot_f" 0 0 0644 "u:object_r:system_file:s0"
     done
 fi
 
