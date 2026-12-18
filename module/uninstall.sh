@@ -153,16 +153,34 @@ if command -v forget_aot_cache >/dev/null 2>&1 && [ -d "$MODDIR/cache" ]; then
         forget_aot_cache "$MODDIR/cache" "$_isa"
     done
 fi
-rm -rf "$MODDIR/cache" "$MODDIR/system" 2>/dev/null
+rm -rf "$MODDIR/cache" "$MODDIR/system" "$MODDIR/system_ext" "$MODDIR/product" 2>/dev/null
 
 # ==============================================================================
 # 3. Remove FCM Wake Filter Configuration and Staging Artifacts
 # ==============================================================================
-FSI_UNINSTALL_PKGS=""
-UNFOLD_UNINSTALL_PKGS=""
+# Collect FSI packages from BOTH /data/system/fcm_wake.conf AND any recorded
+# fsi_appop:<pkg>:<op> entries in stock_settings.conf, so FSI AppOps are still
+# restored even if fcm_wake.conf is missing or corrupted during uninstall.
+_FSI_RAW=""
 if [ -f "/data/system/fcm_wake.conf" ]; then
-    FSI_UNINSTALL_PKGS=$(grep -i "^FSI_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
-    UNFOLD_UNINSTALL_PKGS=$(grep -i "^UNFOLD_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
+    _FSI_RAW=$(LC_ALL=C grep -i "^FSI_PKG=" "/data/system/fcm_wake.conf" 2>/dev/null | cut -d= -f2 | tr -d '\r')
+fi
+if [ -f "$MODDIR/stock_settings.conf" ]; then
+    _FSI_BACKUP=$(tr -d '\000\r' < "$MODDIR/stock_settings.conf" 2>/dev/null | LC_ALL=C awk -F= '
+        index($1, "fsi_appop:") == 1 {
+            k = substr($1, 11)
+            sub(/:[^:]+$/, "", k)
+            if (k != "") print k
+        }
+    ')
+    if [ -n "$_FSI_BACKUP" ]; then
+        _FSI_RAW="${_FSI_RAW}${_FSI_RAW:+
+}${_FSI_BACKUP}"
+    fi
+fi
+FSI_UNINSTALL_PKGS=""
+if [ -n "$_FSI_RAW" ]; then
+    FSI_UNINSTALL_PKGS=$(printf '%s\n' "$_FSI_RAW" | LC_ALL=C awk '/^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[$0]++')
 fi
 
 # Give the FSI AppOps back to the modes recorded before the module granted them,
@@ -171,20 +189,31 @@ fi
 # and the boot-time pass repeats this for anything that could not be set here -
 # during removal the framework may already be gone.
 if [ -n "$FSI_UNINSTALL_PKGS" ] && command -v restore_fsi_appops >/dev/null 2>&1; then
-    echo "$FSI_UNINSTALL_PKGS" | while read -r _pkg; do
+    printf '%s\n' "$FSI_UNINSTALL_PKGS" | while IFS= read -r _pkg; do
         [ -z "$_pkg" ] && continue
-        restore_fsi_appops "$MODDIR/stock_settings.conf" "$_pkg" keep
+        restore_fsi_appops "$MODDIR/stock_settings.conf" "$_pkg" keep || true
     done
 fi
 
-# Re-enable stock HyperOS notification folding for any UNFOLD_PKG entries
-# immediately (best-effort) and also stage them for restore-on-boot.sh below.
-if [ -n "$UNFOLD_UNINSTALL_PKGS" ] && command -v content >/dev/null 2>&1; then
-    echo "$UNFOLD_UNINSTALL_PKGS" | while read -r _upkg; do
-        [ -z "$_upkg" ] && continue
-        content call --uri content://statusbar.notification --method setFold \
-            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
-    done
+# Restore stock Xiaomi Unimportant Notifications state (global user_fold and
+# per-package foldImportance) ONLY for keys backed up in stock_settings.conf,
+# keeping those records intact so section 4 stages them into $RESTORE_CONF for
+# restore-on-boot.sh (never clobber dormant UNFOLD_PKG entries when OFF).
+if [ -f "$MODDIR/stock_settings.conf" ]; then
+    if command -v restore_unfold_user_fold >/dev/null 2>&1; then
+        restore_unfold_user_fold "$MODDIR/stock_settings.conf" keep || true
+    fi
+    if command -v restore_unfold_pkg_importance >/dev/null 2>&1; then
+        tr -d '\000\r' < "$MODDIR/stock_settings.conf" 2>/dev/null | LC_ALL=C awk -F= '
+            index($1, "unfold_imp:") == 1 {
+                p = substr($1, 12)
+                if (p ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) print p
+            }
+        ' | while IFS= read -r _upkg; do
+            [ -z "$_upkg" ] && continue
+            restore_unfold_pkg_importance "$MODDIR/stock_settings.conf" "$_upkg" keep || true
+        done
+    fi
 fi
 
 # Preserve Sound Anti-Mute backup for restore-on-boot before cleaning /data/system
@@ -198,20 +227,29 @@ fi
 
 rm -f /data/system/fcm_wake.conf 2>/dev/null
 rm -f /data/system/fcm_wake.conf.tmp.* 2>/dev/null
+rm -rf /data/system/fcm_wake.conf.lock* 2>/dev/null
 rm -f /data/system/fcm_pk_boot.conf 2>/dev/null
 rm -f /data/system/fcm_pk_boot.conf.tmp.* 2>/dev/null
+rm -rf /data/system/fcm_pk_boot.conf.lock* 2>/dev/null
 rm -f /data/system/fcm_stats.json 2>/dev/null
 rm -f /data/system/fcm_stats.json.tmp 2>/dev/null
 rm -f /data/system/fcm_stats.json.tmp.* /data/system/fcm_stats.json.*.tmp 2>/dev/null
 rm -f /data/system/fcm_sound_backup.json 2>/dev/null
 rm -f /data/system/fcm_sound_backup.json.tmp.* 2>/dev/null
+rm -rf /data/system/fcm_sound_backup.json.lock* 2>/dev/null
 rm -f /data/system/fcm_sound_state.json 2>/dev/null
 rm -f /data/system/fcm_sound_state.json.tmp.* 2>/dev/null
-rm -rf /data/system/fcm_sound.lock /data/system/fcm_sound.lock.d 2>/dev/null
+rm -rf /data/system/fcm_sound_state.json.lock* 2>/dev/null
+rm -rf /data/system/fcm_sound.lock* 2>/dev/null
 rm -f /data/system/fcm_channel_sync.json 2>/dev/null
 rm -f /data/system/fcm_channel_sync.json.tmp.* 2>/dev/null
+rm -rf /data/system/fcm_channel_sync.json.lock* 2>/dev/null
 rm -f /data/system/fcm_synced_channels.txt 2>/dev/null
+rm -f /data/system/fcm_synced_channels.txt.tmp.* 2>/dev/null
+rm -rf /data/system/fcm_synced_channels.txt.lock* 2>/dev/null
+rm -rf /data/system/fcm_sync.lock* 2>/dev/null
 rm -f /data/system/fcm_sync_stats.tmp.* 2>/dev/null
+rm -f /data/system/fcm_sync_ok.tmp.* 2>/dev/null
 rm -rf /data/local/tmp/fcm_* 2>/dev/null
 rm -rf /data/local/tmp/fcm_patch_stage_* 2>/dev/null
 rm -rf /data/local/tmp/fcm_repatch_* 2>/dev/null
@@ -220,13 +258,19 @@ rm -f /data/local/tmp/xnf_pkgs* 2>/dev/null
 # ── Restore PowerKeeper GmsObserver and userTable rows to stock behavior ──
 # Only touch PowerKeeper if we actually recorded PowerKeeper state in stock_settings.conf
 # (avoids writing CN gms_control keys onto Global ROMs where PowerKeeper was never modified).
+# Never overwrite a backed-up stock value (such as "false") with a hardcoded "true"
+# if restore_powerkeeper_state fails — restore-on-boot.sh retries with the exact backup.
 if [ -f "$MODDIR/stock_settings.conf" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$MODDIR/stock_settings.conf" 2>/dev/null; then
-    if ! command -v restore_powerkeeper_state >/dev/null 2>&1 || \
-       ! restore_powerkeeper_state "$MODDIR/stock_settings.conf"; then
-        if grep -q '^powerkeeper_gms_control=' "$MODDIR/stock_settings.conf" 2>/dev/null; then
-            content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-              --method PUT_misc --arg gms_control --extra value:s:true >/dev/null 2>&1 || true
-        fi
+    if command -v restore_powerkeeper_state >/dev/null 2>&1; then
+        restore_powerkeeper_state "$MODDIR/stock_settings.conf" || true
+    elif grep -q '^powerkeeper_gms_control=' "$MODDIR/stock_settings.conf" 2>/dev/null; then
+        _u_pk_ctrl=$(awk -F= '$1 == "powerkeeper_gms_control" { print substr($0, index($0, "=") + 1); exit }' "$MODDIR/stock_settings.conf" 2>/dev/null | tr -d '\r')
+        case "$_u_pk_ctrl" in
+            true|false)
+                content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+                  --method PUT_misc --arg gms_control --extra value:s:"$_u_pk_ctrl" >/dev/null 2>&1 || true
+                ;;
+        esac
     fi
 fi
 
@@ -239,20 +283,20 @@ RESTORE_CONF="/data/adb/fcm_notification_fix_restore.conf"
 
 mkdir -p "$RESTORE_DIR" 2>/dev/null || true
 if [ -f "$MODDIR/stock_settings.conf" ]; then
-    cp -f "$MODDIR/stock_settings.conf" "$RESTORE_CONF" 2>/dev/null || true
-    chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
+    # Normalize NUL bytes and guarantee a trailing newline so appended fsi_pkg:
+    # lines can never merge onto the last key=value entry.
+    if [ -r "$MODDIR/stock_settings.conf" ] && { tr -d '\000' < "$MODDIR/stock_settings.conf" | awk '{ print }' > "$RESTORE_CONF"; } 2>/dev/null; then
+        chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
+    else
+        cp -f "$MODDIR/stock_settings.conf" "$RESTORE_CONF" 2>/dev/null || true
+        chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
+    fi
 else
     rm -f "$RESTORE_CONF" 2>/dev/null || true
 fi
 if [ -n "$FSI_UNINSTALL_PKGS" ]; then
-    echo "$FSI_UNINSTALL_PKGS" | while read -r _pkg; do
+    printf '%s\n' "$FSI_UNINSTALL_PKGS" | while IFS= read -r _pkg; do
         [ -n "$_pkg" ] && echo "fsi_pkg:$_pkg" >> "$RESTORE_CONF" 2>/dev/null || true
-    done
-    chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
-fi
-if [ -n "$UNFOLD_UNINSTALL_PKGS" ]; then
-    echo "$UNFOLD_UNINSTALL_PKGS" | while read -r _upkg; do
-        [ -n "$_upkg" ] && echo "unfold_pkg:$_upkg" >> "$RESTORE_CONF" 2>/dev/null || true
     done
     chmod 0600 "$RESTORE_CONF" 2>/dev/null || true
 fi
@@ -269,8 +313,8 @@ fi
 rm -rf "$MODDIR/repatch_pending" "$MODDIR/repatch_running" "$MODDIR/repatch_failed" "$MODDIR/repatch_reboot" \
     "$MODDIR/wipe_cache_once" "$MODDIR/replace_cache_once" "$MODDIR/.defaults_applied" "$MODDIR/.gms_aot_compiled" "$MODDIR/skip_mount" \
     "$MODDIR/boot_attempts" "$MODDIR/.repatch.lock" "$MODDIR/repatch.log" \
-    "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* \
+    "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* "$MODDIR"/stock.tmp.* "$MODDIR"/stock.old.* \
     "$MODDIR/patch_report.json" "$MODDIR"/patch_report.json.tmp.* \
-    "$MODDIR/stock_settings.conf" "$MODDIR"/stock_settings.conf.tmp.* "$MODDIR"/*.lock 2>/dev/null || true
+    "$MODDIR/stock_settings.conf" "$MODDIR"/stock_settings.conf.tmp.* "$MODDIR"/*.lock* 2>/dev/null || true
 
 exit 0

@@ -47,7 +47,17 @@ if [ ! -d "$MODDIR/framework" ]; then
         fi
     done
 fi
-rm -rf "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* "$MODDIR"/cache/.build.* \
+if [ ! -d "$MODDIR/stock" ]; then
+    for _old_st in "$MODDIR"/stock.old.*; do
+        if [ -f "$_old_st/services.jar" ] && [ -f "$_old_st/miui-services.jar" ]; then
+            if mv "$_old_st" "$MODDIR/stock" 2>/dev/null; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] recovered stock stash from interrupted re-patch ($_old_st)" >> "$MODDIR/repatch.log"
+            fi
+            break
+        fi
+    done
+fi
+rm -rf "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* "$MODDIR"/stock.tmp.* "$MODDIR"/stock.old.* "$MODDIR"/cache/.build.* \
        /data/local/tmp/fcm_repatch_* /data/local/tmp/fcm_verify.* /data/local/tmp/xnf_pkgs* 2>/dev/null
 
 # Keep repatch.log bounded (last 500 lines) so it never grows unboundedly across reboots.
@@ -67,11 +77,14 @@ touch "$MODDIR/skip_mount"
 # Sourced helpers (e.g. get_rom_fingerprint, live_miui_services, _aot_sync, forget_aot_cache)
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 
-# Helper to drop our staged $MODDIR/system overlay dir without touching legacy
-# installs whose published jars actually live inside $MODDIR/system/.
+# Helper to drop our staged $MODDIR/system overlay dir (and any meta-overlayfs
+# top-level partition symlinks) without touching legacy installs whose published
+# jars actually live inside $MODDIR/system/.
 cleanup_staged_system_dir() {
     if [ -f "$MODDIR/framework/services.jar" ] && [ -f "$MODDIR/framework/miui-services.jar" ]; then
         rm -rf "$MODDIR/system" 2>/dev/null
+        [ -L "$MODDIR/system_ext" ] && rm -f "$MODDIR/system_ext" 2>/dev/null
+        [ -L "$MODDIR/product" ] && rm -f "$MODDIR/product" 2>/dev/null
     fi
 }
 
@@ -129,7 +142,7 @@ record_boot_attempt() {
 _attempts=$(cat "$MODDIR/boot_attempts" 2>/dev/null | tr -cd '0-9')
 _attempts=${_attempts:-0}
 if [ "$_attempts" -ge 2 ]; then
-    rm -f "$MODDIR/boot_attempts"
+    rm -f "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule" "$MODDIR/.metamodule_bypass"
     cleanup_staged_system_dir
     cleanup_aot_leftovers
     touch "$MODDIR/disable"
@@ -160,6 +173,7 @@ else
 fi
 
 if [ "$MATCH_OK" -ne 1 ]; then
+    rm -f "$MODDIR/.delegated_metamodule"
     cleanup_staged_system_dir
     cleanup_aot_leftovers
     touch "$MODDIR/repatch_pending"
@@ -170,6 +184,52 @@ fi
 
 # Clear transient state flags
 rm -f "$MODDIR/repatch_pending" "$MODDIR/repatch_reboot" "$MODDIR/repatch_failed"
+
+# 2b. 2-Stage Boot-Loop Guard: automatic metamodule -> stealth fallback.
+# If the previous boot delegated to a metamodule and failed to complete
+# (boot_attempts >= 1 with .delegated_metamodule still on disk), pin a
+# version-scoped .metamodule_bypass for that exact <id>|<versionCode>, drop the
+# staged system/ tree while preserving $MODDIR/cache (AOT), keep skip_mount
+# intact so the metamodule keeps serving other modules, and immediately boot via
+# our in-memory tmpfs stealth mount. If stealth also fails, Boot 3 still trips
+# the hard boot-loop guard above.
+if [ "$_attempts" -ge 1 ] && [ -s "$MODDIR/.delegated_metamodule" ]; then
+    _failed_mm="$(head -n1 "$MODDIR/.delegated_metamodule" 2>/dev/null | tr -d '\r\n')"
+    rm -f "$MODDIR/.delegated_metamodule" 2>/dev/null
+    if [ -n "$_failed_mm" ]; then
+        printf '%s\n' "$_failed_mm" > "$MODDIR/.metamodule_bypass" 2>/dev/null
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR/.metamodule_bypass" "$MODDIR"
+    fi
+    cleanup_staged_system_dir
+    touch "$MODDIR/skip_mount"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] boot-loop guard: previous delegated boot via ${_failed_mm:-metamodule} did not complete; switching to in-memory stealth mount (AOT cache preserved)" >> "$MODDIR/repatch.log"
+fi
+
+# Expire any stale .metamodule_bypass once the user upgrades, downgrades, or
+# switches metamodules so fixed releases automatically resume delegation.
+if [ -f "$MODDIR/.metamodule_bypass" ]; then
+    _bypass_sig="$(head -n1 "$MODDIR/.metamodule_bypass" 2>/dev/null | tr -d '\r\n')"
+    _cur_mm_dir="$(active_metamodule_dir 2>/dev/null || true)"
+    _cur_mm_sig=""
+    if [ -n "$_cur_mm_dir" ] && command -v metamodule_signature >/dev/null 2>&1; then
+        _cur_mm_sig="$(metamodule_signature "$_cur_mm_dir")"
+    fi
+    if [ -z "$_bypass_sig" ] || [ -z "$_cur_mm_sig" ] || [ "$_bypass_sig" != "$_cur_mm_sig" ]; then
+        rm -f "$MODDIR/.metamodule_bypass" 2>/dev/null
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+        if [ -n "$_bypass_sig" ]; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule changed (${_bypass_sig} -> ${_cur_mm_sig:-none}); cleared version-scoped bypass" >> "$MODDIR/repatch.log"
+        fi
+    fi
+fi
+
+# Resolve SELinux chcon binary once (preferring Android /system/bin/chcon over
+# BusyBox ASH_STANDALONE=1 applets).
+_CHCON_BIN="chcon"
+if command -v resolve_chcon >/dev/null 2>&1; then
+    _tmp_chcon="$(resolve_chcon)"
+    [ -n "$_tmp_chcon" ] && _CHCON_BIN="$_tmp_chcon"
+fi
 
 # 3. Anonymous In-Memory tmpfs Stealth Mounts
 # Files are staged in a transient private tmpfs in RAM, verified, bind-mounted
@@ -206,7 +266,8 @@ mount_stealth_jar() {
     fi
 
     chmod 644 "$_staged" 2>/dev/null || true
-    if ! chcon u:object_r:system_file:s0 "$_staged" 2>/dev/null; then
+    chown 0:0 "$_staged" 2>/dev/null || true
+    if ! "$_CHCON_BIN" u:object_r:system_file:s0 "$_staged" 2>/dev/null; then
         umount -l "$TMP_DIR" 2>/dev/null || true
         rm -rf "$TMP_DIR" 2>/dev/null
         return 1
@@ -343,35 +404,77 @@ if [ -n "$_conflicts" ]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: other enabled module(s) also replace services.jar / miui-services.jar: $_conflicts - only one copy can be active; disable them or remove their framework jars" >> "$MODDIR/repatch.log"
 fi
 
-if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; then
+if metamodule_will_mount "$MODDIR" && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; then
     _srv_rel="$(target_to_module_rel "$SERVICES_DST")"
     _miui_rel="$(target_to_module_rel "$MIUI_DST")"
     _staged=0
     _oat_staged=0
+    _oat_core_ok=0
+    _isa="$(resolve_isa 2>/dev/null)"
     if [ -n "$_srv_rel" ] && [ -n "$_miui_rel" ]; then
         if [ "$_src_in_system" -eq 1 ]; then
             # Sources already sit in the system/ tree: keep it as published and
-            # delegate only when its layout matches the live targets.
-            [ -f "$MODDIR/system/$_srv_rel" ] && [ -f "$MODDIR/system/$_miui_rel" ] && _staged=1
+            # delegate only when its layout matches the live targets and carries
+            # verified system_file SELinux contexts.
+            if [ -f "$MODDIR/system/$_srv_rel" ] && [ -f "$MODDIR/system/$_miui_rel" ]; then
+                _mo_link_ok=1
+                if [ "${METAMODULE_ID:-}" = "meta-overlayfs" ] || [ "${METAMODULE_ID:-}" = "meta_overlayfs" ]; then
+                    if [ -d "$MODDIR/system/system_ext" ] && [ ! -e "$MODDIR/system_ext" ]; then
+                        ln -sfn ./system/system_ext "$MODDIR/system_ext" 2>/dev/null || _mo_link_ok=0
+                    fi
+                    if [ -d "$MODDIR/system/product" ] && [ ! -e "$MODDIR/product" ]; then
+                        ln -sfn ./system/product "$MODDIR/product" 2>/dev/null || _mo_link_ok=0
+                    fi
+                fi
+                if [ "$_mo_link_ok" -eq 1 ]; then
+                    if ! command -v label_staged_system_tree >/dev/null 2>&1 || \
+                       label_staged_system_tree "$MODDIR/system" "$_srv_rel" "$_miui_rel"; then
+                        _staged=1
+                    else
+                        echo "[$(date '+%Y-%m-%d %H:%M:%S')] SELinux system_file labeling/verification failed for legacy system/ tree; refusing metamodule delegation" >> "$MODDIR/repatch.log"
+                    fi
+                fi
+            fi
         else
             rm -rf "$MODDIR/system"
+            [ -L "$MODDIR/system_ext" ] && rm -f "$MODDIR/system_ext" 2>/dev/null
+            [ -L "$MODDIR/product" ] && rm -f "$MODDIR/product" 2>/dev/null
             if mkdir -p "$MODDIR/system/${_srv_rel%/*}" "$MODDIR/system/${_miui_rel%/*}" 2>/dev/null && \
                ln -f "$SERVICES_SRC" "$MODDIR/system/$_srv_rel" 2>/dev/null && \
                ln -f "$MIUI_SRC" "$MODDIR/system/$_miui_rel" 2>/dev/null; then
-                _isa="$(resolve_isa 2>/dev/null)"
                 if [ -n "$_isa" ] && command -v stage_system_aot_overlay >/dev/null 2>&1; then
                     _oat_staged="$(stage_system_aot_overlay "$MODDIR" "$_isa" "${METAMODULE_ID:-}")"
                 fi
-                # Ensure staged directories and hardlinked files carry clean system_file
-                # permissions & SELinux contexts for OverlayFS / NoMount consumers.
-                # Use BusyBox-compatible `\;` instead of `+`.
-                find "$MODDIR/system" -type d -exec chmod 0755 {} \; 2>/dev/null || true
-                find "$MODDIR/system" -type d -exec chown 0:0 {} \; 2>/dev/null || true
-                find "$MODDIR/system" -type d -exec chcon u:object_r:system_file:s0 {} \; 2>/dev/null || true
-                find "$MODDIR/system" -type f -exec chmod 0644 {} \; 2>/dev/null || true
-                find "$MODDIR/system" -type f -exec chown 0:0 {} \; 2>/dev/null || true
-                find "$MODDIR/system" -type f -exec chcon u:object_r:system_file:s0 {} \; 2>/dev/null || true
-                _staged=1
+                # Enforce and verify clean 0755/0644, 0:0, and u:object_r:system_file:s0
+                # labels for OverlayFS / NoMount consumers (fail closed to stealth).
+                _lbl_ok=1
+                if command -v label_staged_system_tree >/dev/null 2>&1; then
+                    label_staged_system_tree "$MODDIR/system" "$_srv_rel" "$_miui_rel" || _lbl_ok=0
+                fi
+                if [ "$_lbl_ok" -eq 1 ]; then
+                    # Single-directory meta-overlayfs mounts top-level partition dirs
+                    # ($MODDIR/system_ext, $MODDIR/product) rather than auto-mapping
+                    # $MODDIR/system/system_ext. Expose them via relative symlinks.
+                    _mo_link_ok=1
+                    if [ "${METAMODULE_ID:-}" = "meta-overlayfs" ] || [ "${METAMODULE_ID:-}" = "meta_overlayfs" ]; then
+                        if [ -d "$MODDIR/system/system_ext" ]; then
+                            rm -rf "$MODDIR/system_ext" 2>/dev/null || true
+                            ln -sfn ./system/system_ext "$MODDIR/system_ext" 2>/dev/null || _mo_link_ok=0
+                        fi
+                        if [ -d "$MODDIR/system/product" ]; then
+                            rm -rf "$MODDIR/product" 2>/dev/null || true
+                            ln -sfn ./system/product "$MODDIR/product" 2>/dev/null || _mo_link_ok=0
+                        fi
+                    fi
+                    if [ "$_mo_link_ok" -eq 1 ]; then
+                        _staged=1
+                    else
+                        rm -rf "$MODDIR/system" "$MODDIR/system_ext" "$MODDIR/product" 2>/dev/null
+                    fi
+                else
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] SELinux system_file labeling/verification failed for staged system/; refusing metamodule delegation" >> "$MODDIR/repatch.log"
+                    rm -rf "$MODDIR/system" "$MODDIR/system_ext" "$MODDIR/product" 2>/dev/null
+                fi
             else
                 rm -rf "$MODDIR/system"
             fi
@@ -379,11 +482,34 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
     fi
     if [ "$_staged" -eq 1 ]; then
         record_boot_attempt
-        if [ "${_oat_staged:-0}" -gt 0 ] 2>/dev/null; then
-            command -v purge_legacy_dalvik_cache >/dev/null 2>&1 && purge_legacy_dalvik_cache
+        if [ -n "${METAMODULE_SIG:-}" ]; then
+            printf '%s\n' "$METAMODULE_SIG" > "$MODDIR/.delegated_metamodule" 2>/dev/null
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR/.delegated_metamodule" "$MODDIR"
+        fi
+        if [ -n "$_isa" ] && [ "${_oat_staged:-0}" -gt 0 ] 2>/dev/null && command -v jar_to_system_oat_base >/dev/null 2>&1; then
+            _srv_oat_core="$(target_to_module_rel "$(jar_to_system_oat_base "$SERVICES_DST" "$_isa")")"
+            _miui_oat_core="$(target_to_module_rel "$(jar_to_system_oat_base "$MIUI_DST" "$_isa")")"
+            if [ -n "$_srv_oat_core" ] && [ -n "$_miui_oat_core" ] && \
+               [ -s "$MODDIR/system/${_srv_oat_core}.odex" ] && [ -s "$MODDIR/system/${_srv_oat_core}.vdex" ] && \
+               [ -s "$MODDIR/system/${_miui_oat_core}.odex" ] && [ -s "$MODDIR/system/${_miui_oat_core}.vdex" ]; then
+                _oat_core_ok=1
+            fi
+        fi
+        if [ "$_oat_core_ok" -eq 1 ]; then
+            command -v purge_legacy_dalvik_cache >/dev/null 2>&1 && purge_legacy_dalvik_cache "$MODDIR/cache" "$_isa"
             rm -f "$MODDIR/replace_cache_once" 2>/dev/null
             echo "[$(date '+%Y-%m-%d %H:%M:%S')] staged $_oat_staged system-trusted AOT artifact(s) into system/ overlay for ${METAMODULE_ID:-?}" >> "$MODDIR/repatch.log"
         else
+            if [ "${_oat_staged:-0}" -gt 0 ] 2>/dev/null; then
+                # Purge partial overlay AOT files before falling back to /data/dalvik-cache
+                # so ART never sees half-staged system-trusted OAT alongside dalvik-cache.
+                if [ "$_src_in_system" -eq 0 ] && [ -d "$MODDIR/system" ]; then
+                    rm -rf "$MODDIR/system/framework/oat" "$MODDIR/system/system_ext/framework/oat" "$MODDIR/system/product/framework/oat" 2>/dev/null || true
+                    find "$MODDIR/system" -path '*/oat/*' -exec rm -f {} \; 2>/dev/null || true
+                    find "$MODDIR/system" -type d -name oat -exec rm -rf {} \; 2>/dev/null || true
+                fi
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] partial system-trusted AOT staging ($_oat_staged file(s), missing core services/miui-services pair); cleaned partial overlay AOT and deploying dalvik-cache fallback" >> "$MODDIR/repatch.log"
+            fi
             deploy_aot_cache
         fi
         rm -f "$MODDIR/skip_mount"
@@ -393,14 +519,22 @@ if metamodule_will_mount && mountify_maps_cleanly "$SERVICES_DST" "$MIUI_DST"; t
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule overlay staging unavailable, falling back to in-memory stealth mount" >> "$MODDIR/repatch.log"
 fi
 
-if [ -n "$METAMODULE_ID" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule ${METAMODULE_ID} not used for delegation; using in-memory stealth mount (a metamodule that overlays /system/framework afterwards can hide it)" >> "$MODDIR/repatch.log"
+if [ -n "${METAMODULE_ID:-}" ]; then
+    if [ -n "${METAMODULE_SKIP_REASON:-}" ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule ${METAMODULE_ID} skipped (${METAMODULE_SKIP_REASON}); using in-memory stealth mount (skip_mount kept so ${METAMODULE_ID} continues mounting other modules)" >> "$MODDIR/repatch.log"
+    else
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] metamodule ${METAMODULE_ID} not used for delegation; using in-memory stealth mount (a metamodule that overlays /system/framework afterwards can hide it)" >> "$MODDIR/repatch.log"
+    fi
 fi
 
 # Not delegating: drop only a staging tree we own - never one holding the
 # published sources - and keep skip_mount enforced so no root manager
 # auto-mounts our on-disk module directory into the namespace.
-[ "$_src_in_system" -eq 0 ] && rm -rf "$MODDIR/system"
+if [ "$_src_in_system" -eq 0 ]; then
+    rm -rf "$MODDIR/system"
+    [ -L "$MODDIR/system_ext" ] && rm -f "$MODDIR/system_ext" 2>/dev/null
+    [ -L "$MODDIR/product" ] && rm -f "$MODDIR/product" 2>/dev/null
+fi
 touch "$MODDIR/skip_mount"
 
 # Mount transactionally with automatic rollback on any failure
@@ -481,7 +615,6 @@ mount_stealth_system_aot() {
             name = $1; tgt = $2
             if (name == "" || name ~ /\// || name ~ /^\./) next
             if (tgt == "" || index(tgt, "..") > 0) next
-            if (tgt ~ /^\/system\/(system_ext|product)\//) next
             if (tgt !~ /^\/(system|system_ext|product)\//) next
             if (tgt ~ /\.odex$/) {
                 base = substr(tgt, 1, length(tgt) - 5)
@@ -508,15 +641,26 @@ mount_stealth_system_aot() {
     ' "$_msa_map" 2>/dev/null)"
     [ -n "$_msa_groups" ] || return 1
 
+    _msa_du_kb="$(du -sk "$_msa_cdir" 2>/dev/null | awk '{print $1}' | tr -cd '0-9')"
+    _msa_du_kb="${_msa_du_kb:-0}"
+    _msa_size_mb=$(( (_msa_du_kb + 32768 + 1023) / 1024 ))
+    [ "$_msa_size_mb" -lt 180 ] && _msa_size_mb=180
+    if [ -n "$_msa_mem" ] && [ "$_msa_mem" -gt 0 ]; then
+        _msa_cap_mb=$(( _msa_mem / 3072 ))
+        [ "$_msa_cap_mb" -lt 64 ] && _msa_cap_mb=64
+        [ "$_msa_size_mb" -gt "$_msa_cap_mb" ] && _msa_size_mb="$_msa_cap_mb"
+    fi
+
     _msa_tmp="/dev/.fcm_stage_aot_$$"
     mkdir -p "$_msa_tmp" || return 1
-    if ! mount -t tmpfs -o mode=0755,size=180M fcm_stage "$_msa_tmp" 2>/dev/null; then
+    if ! mount -t tmpfs -o mode=0755,size=${_msa_size_mb}M fcm_stage "$_msa_tmp" 2>/dev/null; then
         rm -rf "$_msa_tmp" 2>/dev/null
         return 1
     fi
 
     _msa_srv_ok=0
     _msa_miui_ok=0
+    STEALTH_AOT_TARGETS=""
     _msa_old_ifs="$IFS"
     IFS='
 '
@@ -568,8 +712,8 @@ EOF
         fi
         chmod 0644 "$_st_o" "$_st_v" 2>/dev/null || true
         chown 0:0 "$_st_o" "$_st_v" 2>/dev/null || true
-        if ! chcon u:object_r:system_file:s0 "$_st_o" 2>/dev/null || \
-           ! chcon u:object_r:system_file:s0 "$_st_v" 2>/dev/null; then
+        if ! "$_CHCON_BIN" u:object_r:system_file:s0 "$_st_o" 2>/dev/null || \
+           ! "$_CHCON_BIN" u:object_r:system_file:s0 "$_st_v" 2>/dev/null; then
             rm -f "$_st_o" "$_st_v" 2>/dev/null
             continue
         fi
@@ -582,7 +726,7 @@ EOF
                [ "$(wc -c < "$_st_a" 2>/dev/null || echo 0)" -eq "$_sz_a" ]; then
                 chmod 0644 "$_st_a" 2>/dev/null || true
                 chown 0:0 "$_st_a" 2>/dev/null || true
-                chcon u:object_r:system_file:s0 "$_st_a" 2>/dev/null || _use_art=0
+                "$_CHCON_BIN" u:object_r:system_file:s0 "$_st_a" 2>/dev/null || _use_art=0
             else
                 _use_art=0
             fi
@@ -616,7 +760,7 @@ EOF
         fi
 
         if [ "$_jar_ok" -eq 1 ]; then
-            MOUNTED_TARGETS="$MOUNTED_TARGETS $_jar_mounted"
+            STEALTH_AOT_TARGETS="$STEALTH_AOT_TARGETS $_jar_mounted"
             STEALTH_AOT_MOUNTED=$((STEALTH_AOT_MOUNTED + 2 + _use_art))
             case "$_ot" in
                 */services.odex) _msa_srv_ok=1 ;;
@@ -626,16 +770,31 @@ EOF
             for _rb in $_jar_mounted; do
                 umount -l "$_rb" 2>/dev/null || umount "$_rb" 2>/dev/null || true
             done
+            # Delete rolled-back staged files from tmpfs immediately so they do
+            # not stay pinned in RAM for the rest of the boot while sibling
+            # bind-mounts keep the tmpfs superblock alive.
+            rm -f "$_st_o" "$_st_v" 2>/dev/null || true
+            [ -n "$_st_a" ] && rm -f "$_st_a" 2>/dev/null || true
         fi
     done
     IFS="$_msa_old_ifs"
 
+    if [ "$_msa_srv_ok" -eq 1 ] && [ "$_msa_miui_ok" -eq 1 ]; then
+        STEALTH_AOT_CORE_OK=1
+        MOUNTED_TARGETS="$MOUNTED_TARGETS $STEALTH_AOT_TARGETS"
+    elif [ "$STEALTH_AOT_MOUNTED" -gt 0 ]; then
+        # Partial stealth AOT without both core pairs: undo every partial AOT
+        # bind-mount and clear tmpfs before falling back to /data/dalvik-cache.
+        for _rb in $STEALTH_AOT_TARGETS; do
+            umount -l "$_rb" 2>/dev/null || umount "$_rb" 2>/dev/null || true
+        done
+        rm -rf "$_msa_tmp"/* 2>/dev/null || true
+        STEALTH_AOT_TARGETS=""
+    fi
+
     umount -l "$_msa_tmp" 2>/dev/null || true
     rm -rf "$_msa_tmp" 2>/dev/null || true
 
-    if [ "$_msa_srv_ok" -eq 1 ] && [ "$_msa_miui_ok" -eq 1 ]; then
-        STEALTH_AOT_CORE_OK=1
-    fi
     [ "$STEALTH_AOT_MOUNTED" -gt 0 ]
 }
 
@@ -659,10 +818,13 @@ record_boot_attempt
 _isa="$(resolve_isa 2>/dev/null)"
 if [ -n "$_isa" ] && mount_stealth_system_aot "$MODDIR" "$_isa"; then
     if [ "$STEALTH_AOT_CORE_OK" -eq 1 ]; then
-        command -v purge_legacy_dalvik_cache >/dev/null 2>&1 && purge_legacy_dalvik_cache
+        command -v purge_legacy_dalvik_cache >/dev/null 2>&1 && purge_legacy_dalvik_cache "$MODDIR/cache" "$_isa"
         rm -f "$MODDIR/replace_cache_once" 2>/dev/null
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth-mounted $STEALTH_AOT_MOUNTED system-trusted AOT artifact(s) (core_ok=1)" >> "$MODDIR/repatch.log"
+    else
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] rolled back $STEALTH_AOT_MOUNTED partial system-trusted stealth AOT mount(s) (core_ok=0); deploying dalvik-cache fallback" >> "$MODDIR/repatch.log"
+        deploy_aot_cache
     fi
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth-mounted $STEALTH_AOT_MOUNTED system-trusted AOT artifact(s) (core_ok=$STEALTH_AOT_CORE_OK)" >> "$MODDIR/repatch.log"
 else
     deploy_aot_cache
 fi

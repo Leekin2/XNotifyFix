@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.6.6 (versionCode: 22)
+### Highlights
+- **NoMount v2.4.0 Compatibility & 2-Stage Metamodule Fallback**: Proactively switches XNotifyFix to in-memory stealth mount (with full `r-xp` system-trusted AOT) on NoMount v2.4.0 (`versionCode=875`) while keeping `skip_mount` intact so NoMount continues serving all other modules without bootloops. If any future metamodule update fails on Boot 1, Boot 2 automatically falls back to stealth mount using a version-scoped bypass (preserving AOT cache and never disabling XNotifyFix) and automatically re-enables delegation once the metamodule is updated or rolled back.
+- **HyperOS 4.0 & 4.1 (Android 17) Verification & Stronger Push Delivery**: Expanded `FcmWakeFilter` and `AlarmManager` (Vector 19) coverage for GMS/GSF heartbeats, MCS reconnects, and C2DM delivery/registration flows; verified on both HyperOS 4.0.6 and HyperOS 4.1 (`OS4.0.100.1.XEOCNXM`).
+
+### Fixed
+- **Verified SELinux Labeling Before Delegation**: Enforces `0755/0644`, `0:0`, and `u:object_r:system_file:s0` via `/system/bin/chcon` (avoiding BusyBox `ASH_STANDALONE=1` quirks) and fails closed to stealth mount if `ls -dZ` verification does not confirm `system_file`.
+- **Anti-Mute on Update (Vector 7) & Unimportant Notifications**: Made Vector 7 `FLAG_INSISTENT`-aware and wired Unimportant Notifications protection directly to MiuiSystemUI's `NotificationProvider` (`setFoldImportance` / `user_fold`) with atomic stock backup and clean restoration.
+- **Uninstall, Restore & OTA Re-Patch Hardening**: Hardened `restore-on-boot.sh`, `uninstall.sh`, `repatch.sh`, and `service.sh` against Android `content` exit-0 errors, uppercase `NULL` settings, missing trailing newlines, mid-refresh stock-stash failures, partial AOT rollbacks, and `meta-overlayfs` dual-directory / symlink layouts.
+- **WebUI & CGI Polish**: Improved filter chips (`Selected` / `Unselected` / `Unfolded`, Notification `Off`/`On`), accurate status badges, accessibility labels, safer error/timeout handling, and full 8-language i18n parity.
+
 ## v1.6.5 (versionCode: 21)
 ### Highlights
 - **True Native AOT (`r-xp`) for `system_server` (Android 13–17)**: Compiled `services.odex`, `miui-services.odex`, downstream system-server components, and matching `.art` app images are now delivered through system-trusted `/system/.../oat/<isa>/` paths (via metamodule overlay or RAM-budgeted stealth bind-mount fallback) instead of `/data/dalvik-cache`, enabling real executable native code (`r-xp`), surviving ART cleanups, eliminating `(deleted)` cache loss, and saving ~115 MB of `/data` storage.

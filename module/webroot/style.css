@@ -14,37 +14,37 @@
     --surface-highest: #E6E6E6;
     --border-color: #E5E5E5;
     --border-subtle: rgba(0, 0, 0, 0.065);
-    --border-active: rgba(52, 130, 255, 0.48);
+    --border-active: rgba(27, 104, 224, 0.48);
 
     --text-main: #000000;
     --text-secondary: rgba(0, 0, 0, 0.80);
-    --text-sub: rgba(0, 0, 0, 0.56);
-    --text-muted: rgba(0, 0, 0, 0.40);
-    --small-title: #636A82;
+    --text-sub: rgba(0, 0, 0, 0.68);
+    --text-muted: rgba(0, 0, 0, 0.60);
+    --small-title: #545B73;
 
-    --primary: #3482FF;
-    --primary-hover: #2471F0;
+    --primary: #1B68E0;
+    --primary-hover: #1558C4;
     --primary-soft: #EAF2FF;
-    --on-primary-soft: #2670EB;
+    --on-primary-soft: #175CD3;
 
     --accent-green: #34A853;
-    --accent-green-fill: #218838;
+    --accent-green-fill: #1D7A32;
     --accent-green-soft: rgba(52, 168, 83, 0.14);
-    --accent-green-text: #1B7A36;
+    --accent-green-text: #146C2E;
 
     --accent-amber: #FF8A00;
-    --accent-amber-fill: #B85D00;
+    --accent-amber-fill: #A65200;
     --accent-amber-soft: rgba(255, 138, 0, 0.14);
-    --accent-amber-text: #C46400;
+    --accent-amber-text: #8C4400;
 
-    --accent-rose: #E94634;
-    --accent-rose-soft: rgba(233, 70, 52, 0.13);
-    --accent-rose-text: #C62828;
+    --accent-rose: #D32F2F;
+    --accent-rose-soft: rgba(211, 47, 47, 0.13);
+    --accent-rose-text: #B71C1C;
 
     --accent-cyan: #00897B;
     --accent-cyan-fill: #00796B;
     --accent-cyan-soft: rgba(0, 137, 123, 0.13);
-    --accent-cyan-text: #00695C;
+    --accent-cyan-text: #006154;
 
     --accent-purple: #5B5BD6;
     --accent-purple-soft: rgba(91, 91, 214, 0.14);
@@ -85,37 +85,37 @@
 
         --text-main: #F2F2F2;
         --text-secondary: rgba(255, 255, 255, 0.84);
-        --text-sub: rgba(255, 255, 255, 0.56);
-        --text-muted: rgba(255, 255, 255, 0.40);
-        --small-title: #787E96;
+        --text-sub: rgba(255, 255, 255, 0.70);
+        --text-muted: rgba(255, 255, 255, 0.58);
+        --small-title: #9FA7C2;
 
-        --primary: #277AF7;
-        --primary-hover: #3B89FF;
+        --primary: #1F6EE6;
+        --primary-hover: #2E7BF0;
         --primary-soft: #263752;
-        --on-primary-soft: #6BA6FF;
+        --on-primary-soft: #7DB3FF;
 
         --accent-green: #3CC864;
-        --accent-green-fill: #1F873D;
+        --accent-green-fill: #1B7A36;
         --accent-green-soft: rgba(60, 200, 100, 0.16);
         --accent-green-text: #5CE080;
 
         --accent-amber: #FFA229;
-        --accent-amber-fill: #B85E00;
+        --accent-amber-fill: #A65200;
         --accent-amber-soft: rgba(255, 162, 41, 0.16);
         --accent-amber-text: #FFB85C;
 
-        --accent-rose: #F14642;
-        --accent-rose-soft: rgba(241, 70, 66, 0.17);
-        --accent-rose-text: #FF7A77;
+        --accent-rose: #D32F2F;
+        --accent-rose-soft: rgba(211, 47, 47, 0.20);
+        --accent-rose-text: #FF8A87;
 
         --accent-cyan: #26B5A6;
-        --accent-cyan-fill: #007F72;
+        --accent-cyan-fill: #00776A;
         --accent-cyan-soft: rgba(38, 181, 166, 0.17);
         --accent-cyan-text: #5CD6C9;
 
-        --accent-purple: #7B7BE8;
-        --accent-purple-soft: rgba(123, 123, 232, 0.18);
-        --accent-purple-text: #A8A8FF;
+        --accent-purple: #5B5BD6;
+        --accent-purple-soft: rgba(91, 91, 214, 0.24);
+        --accent-purple-text: #B3B3FF;
 
         --switch-track-off: #505050;
         --switch-thumb: #FFFFFF;
@@ -144,37 +144,37 @@
 
     --text-main: #F2F2F2;
     --text-secondary: rgba(255, 255, 255, 0.84);
-    --text-sub: rgba(255, 255, 255, 0.56);
-    --text-muted: rgba(255, 255, 255, 0.40);
-    --small-title: #787E96;
+    --text-sub: rgba(255, 255, 255, 0.70);
+    --text-muted: rgba(255, 255, 255, 0.58);
+    --small-title: #9FA7C2;
 
-    --primary: #277AF7;
-    --primary-hover: #3B89FF;
+    --primary: #1F6EE6;
+    --primary-hover: #2E7BF0;
     --primary-soft: #263752;
-    --on-primary-soft: #6BA6FF;
+    --on-primary-soft: #7DB3FF;
 
     --accent-green: #3CC864;
-    --accent-green-fill: #1F873D;
+    --accent-green-fill: #1B7A36;
     --accent-green-soft: rgba(60, 200, 100, 0.16);
     --accent-green-text: #5CE080;
 
     --accent-amber: #FFA229;
-    --accent-amber-fill: #B85E00;
+    --accent-amber-fill: #A65200;
     --accent-amber-soft: rgba(255, 162, 41, 0.16);
     --accent-amber-text: #FFB85C;
 
-    --accent-rose: #F14642;
-    --accent-rose-soft: rgba(241, 70, 66, 0.17);
-    --accent-rose-text: #FF7A77;
+    --accent-rose: #D32F2F;
+    --accent-rose-soft: rgba(211, 47, 47, 0.20);
+    --accent-rose-text: #FF8A87;
 
     --accent-cyan: #26B5A6;
-    --accent-cyan-fill: #007F72;
+    --accent-cyan-fill: #00776A;
     --accent-cyan-soft: rgba(38, 181, 166, 0.17);
     --accent-cyan-text: #5CD6C9;
 
-    --accent-purple: #7B7BE8;
-    --accent-purple-soft: rgba(123, 123, 232, 0.18);
-    --accent-purple-text: #A8A8FF;
+    --accent-purple: #5B5BD6;
+    --accent-purple-soft: rgba(91, 91, 214, 0.24);
+    --accent-purple-text: #B3B3FF;
 
     --switch-track-off: #505050;
     --switch-thumb: #FFFFFF;
@@ -226,6 +226,10 @@ body {
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
     font-variant-numeric: tabular-nums;
+}
+
+body.modal-open {
+    overflow: hidden;
 }
 
 .container {
@@ -481,6 +485,12 @@ body {
     transform: scale(0.97);
 }
 
+.mode-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    pointer-events: none;
+}
+
 .mode-btn.active {
     background: var(--primary);
     color: #FFFFFF;
@@ -681,6 +691,21 @@ body {
     color: #FFFFFF;
 }
 
+.filter-tab.active.unfold-app {
+    background: var(--accent-purple);
+    color: #FFFFFF;
+}
+
+.filter-tab.active.notif-off {
+    background: var(--accent-rose);
+    color: #FFFFFF;
+}
+
+.filter-tab.active.notif-on {
+    background: var(--accent-green-fill);
+    color: #FFFFFF;
+}
+
 /* ==========================================================================
  * Miuix Search Bar (Pill Input)
  * ========================================================================== */
@@ -874,6 +899,11 @@ body {
     color: var(--accent-cyan-text);
 }
 
+.status-neutral {
+    background: var(--surface-highest);
+    color: var(--text-sub);
+}
+
 .dual-badge {
     display: inline-flex;
     align-items: center;
@@ -1009,6 +1039,12 @@ input:checked + .slider:before {
     display: inline-block;
     vertical-align: middle;
     flex-shrink: 0;
+}
+
+.btn-spinner {
+    width: 13px;
+    height: 13px;
+    border-top-color: currentColor;
 }
 
 .btn-primary .spinner-small,
@@ -1197,7 +1233,7 @@ input:checked + .slider:before {
     background: var(--primary-hover);
 }
 
-@media (max-width: 380px) {
+@media (max-width: 420px) {
     .save-bar {
         flex-wrap: wrap;
         padding: 10px 12px;
@@ -1209,6 +1245,46 @@ input:checked + .slider:before {
     .save-bar-actions {
         width: 100%;
         justify-content: flex-end;
+    }
+    .app-item {
+        padding: 10px;
+        gap: 8px;
+    }
+    .app-item.has-4-actions {
+        flex-wrap: wrap;
+    }
+    .app-item.has-4-actions .app-main {
+        flex: 1 1 180px;
+    }
+    .app-item.has-4-actions .app-actions {
+        margin-left: auto;
+    }
+    .app-actions {
+        gap: 4px;
+    }
+    .fsi-btn,
+    .keep-btn,
+    .unfold-btn {
+        width: 28px;
+        height: 28px;
+        border-radius: 9px;
+    }
+    .fsi-btn svg,
+    .keep-btn svg,
+    .unfold-btn svg {
+        width: 15px;
+        height: 15px;
+    }
+    .app-actions .switch {
+        width: 42px;
+        height: 24px;
+    }
+    .app-actions .slider:before {
+        width: 18px;
+        height: 18px;
+    }
+    .app-actions input:checked + .slider:before {
+        transform: translateX(18px);
     }
 }
 
@@ -1441,10 +1517,27 @@ input:checked + .slider:before {
 /* ==========================================================================
  * App Notification Permission List
  * ========================================================================== */
+.notif-panel {
+    margin-top: 10px;
+}
+
+.notif-filter-tabs {
+    margin-bottom: 8px;
+}
+
+.notif-search-box {
+    margin-bottom: 8px;
+}
+
+.notif-search-box input {
+    height: 38px;
+    font-size: 0.80rem;
+}
+
 .notif-list {
     max-height: 36vh;
     max-height: 36dvh;
-    margin-top: 10px;
+    margin-top: 0;
 }
 
 .notif-empty {
@@ -1465,7 +1558,7 @@ input:checked + .slider:before {
 .notif-pick {
     background: none;
     border: none;
-    color: var(--primary);
+    color: var(--on-primary-soft);
     font-size: 0.82rem;
     font-weight: 600;
     padding: 8px 6px;
@@ -1521,9 +1614,19 @@ input:checked + .slider:before {
     color: var(--text-secondary);
 }
 
+.diag-row > span:first-child {
+    flex: 0 1 auto;
+}
+
 .diag-row .status-pill {
     text-transform: none;
     letter-spacing: 0.1px;
+    white-space: normal;
+    word-break: break-word;
+    text-align: right;
+    flex-shrink: 1;
+    min-width: 0;
+    border-radius: 12px;
 }
 
 .diag-vectors {

@@ -12,8 +12,10 @@ import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
@@ -64,6 +66,42 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             int firstBqDexIdx = Integer.MAX_VALUE;
             boolean firstBqV4 = false;
             boolean sawFoldCandidate = false;
+            Set<String> dynamicProtectedTypes = new HashSet<>();
+
+            // Pre-scan structural references so optional screen-off hooks never reference missing symbols.
+            boolean hasRunningProcNameField = false;
+            boolean hasRunningProcPkgListField = false;
+            MethodReference greezeGetPkgFromUidRef = null;
+            for (String entryName : entryNames) {
+                MultiDexContainer.DexEntry<? extends DexBackedDexFile> preEntry = container.getEntry(entryName);
+                if (preEntry == null) continue;
+                for (ClassDef cd : preEntry.getDexFile().getClasses()) {
+                    String t = cd.getType();
+                    if ("Lcom/miui/server/greeze/RunningProcess;".equals(t)) {
+                        for (Field f : cd.getFields()) {
+                            if (AccessFlags.STATIC.isSet(f.getAccessFlags())) continue;
+                            if ("processName".equals(f.getName()) && "Ljava/lang/String;".equals(f.getType())) {
+                                hasRunningProcNameField = true;
+                            } else if ("pkgList".equals(f.getName()) && "[Ljava/lang/String;".equals(f.getType())) {
+                                hasRunningProcPkgListField = true;
+                            }
+                        }
+                    } else if ("Lcom/miui/server/greeze/GreezeManagerService;".equals(t) && greezeGetPkgFromUidRef == null) {
+                        for (Method gm : cd.getMethods()) {
+                            List<? extends CharSequence> gp = gm.getParameterTypes();
+                            if ("getPackageNameFromUid".equals(gm.getName())
+                                    && "Ljava/lang/String;".equals(gm.getReturnType())
+                                    && !AccessFlags.STATIC.isSet(gm.getAccessFlags())
+                                    && gp.size() == 1 && "I".equals(gp.get(0).toString())) {
+                                greezeGetPkgFromUidRef = new ImmutableMethodReference(
+                                    "Lcom/miui/server/greeze/GreezeManagerService;", "getPackageNameFromUid",
+                                    Collections.singletonList("I"), "Ljava/lang/String;");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
 
             // Ensure carrierEntryName is processed last among existing DEX entries so that any
             // classes spilled from earlier entries are ready to be injected into carrierEntryName.
@@ -200,6 +238,34 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                     m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), newImpl));
                                 dexModified = true;
+                            } else if (m.getName().equals("isRestrictBackgroundAction") && m.getImplementation() != null) {
+                                Method patchedBg = hookIsRestrictBackgroundAction(m);
+                                if (patchedBg != null) {
+                                    methods.add(patchedBg);
+                                    dexModified = true;
+                                    System.out.println("    -> [PASS] Hooked GreezeManagerService.isRestrictBackgroundAction (screen-off GMS/wake-grace thaw)");
+                                } else {
+                                    methods.add(m);
+                                }
+                            } else if (m.getName().equals("freezeProcess") && hasRunningProcNameField && m.getImplementation() != null) {
+                                Method patchedFp = hookFreezeProcess(m, hasRunningProcPkgListField);
+                                if (patchedFp != null) {
+                                    methods.add(patchedFp);
+                                    dexModified = true;
+                                    System.out.println("    -> [PASS] Hooked GreezeManagerService.freezeProcess (GMS/wake-grace freeze shield for freezePids"
+                                        + (hasRunningProcPkgListField ? ", processName+pkgList" : ", processName") + ")");
+                                } else {
+                                    methods.add(m);
+                                }
+                            } else if (m.getName().equals("isAllowByGoogleFreeze") && m.getImplementation() != null) {
+                                Method patchedGf = hookIsAllowByGoogleFreeze(m, greezeGetPkgFromUidRef);
+                                if (patchedGf != null) {
+                                    methods.add(patchedGf);
+                                    dexModified = true;
+                                    System.out.println("    -> [PASS] Hooked GreezeManagerService.isAllowByGoogleFreeze (prevent bypassing V2 isAllowBroadcast)");
+                                } else {
+                                    methods.add(m);
+                                }
                             } else {
                                 methods.add(m);
                             }
@@ -212,6 +278,35 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                         classesList.add(new ImmutableClassDef(
                             cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
                             cd.getSourceFile(), cd.getAnnotations(), cd.getFields(), methods));
+
+                    // Screen-OFF service execution thaw (notifyExcuteServices Runnable inner class, e.g. GreezeManagerService$21)
+                    } else if (type.startsWith("Lcom/miui/server/greeze/GreezeManagerService$") && greezeGetPkgFromUidRef != null) {
+                        boolean innerModified = false;
+                        List<Method> methods = new ArrayList<>();
+                        for (Method m : cd.getMethods()) {
+                            if (m.getName().equals("run") && "V".equals(m.getReturnType())
+                                    && m.getParameterTypes().isEmpty() && m.getImplementation() != null) {
+                                Method patchedRun = hookNotifyExcuteServicesRunnable(m, greezeGetPkgFromUidRef);
+                                if (patchedRun != null) {
+                                    methods.add(patchedRun);
+                                    innerModified = true;
+                                    dexModified = true;
+                                    dynamicProtectedTypes.add(type);
+                                    System.out.println("    -> [PASS] Hooked " + type + ".run (screen-off service thaw for wake-grace apps)");
+                                } else {
+                                    methods.add(m);
+                                }
+                            } else {
+                                methods.add(m);
+                            }
+                        }
+                        if (innerModified) {
+                            classesList.add(new ImmutableClassDef(
+                                cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
+                                cd.getSourceFile(), cd.getAnnotations(), cd.getFields(), methods));
+                        } else {
+                            classesList.add(cd);
+                        }
 
                     // Vector 8: PolicyManager (PRESERVED: CN_MODEL remains true to maintain handleCpuHighLoad & FloatWindowScene)
                     } else if (type.equals("Lcom/miui/server/greeze/PolicyManager;")) {
@@ -308,50 +403,19 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
                             if (m.getName().equals("checkApplicationAutoStart") && m.getImplementation() != null) {
-                                System.out.println("    -> Patching checkApplicationAutoStart for IS_INTERNATIONAL_BUILD bypass");
-                                MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
-
-                                int replaceIdx = -1;
-                                int targetReg = 2; // default v2
-
-                                int idx = 0;
-                                for (BuilderInstruction ins : mut.getInstructions()) {
-                                    if (ins instanceof BuilderInstruction21c && ins.getOpcode() == Opcode.SGET_BOOLEAN) {
-                                        BuilderInstruction21c refIns = (BuilderInstruction21c) ins;
-                                        if (refIns.getReference() instanceof FieldReference) {
-                                            FieldReference fr = (FieldReference) refIns.getReference();
-                                            if (fr.getName().equals("IS_INTERNATIONAL_BUILD") && fr.getDefiningClass().contains("Build")) {
-                                                replaceIdx = idx;
-                                                targetReg = refIns.getRegisterA();
-                                                break;
-                                            }
-                                        }
+                                System.out.println("    -> Patching checkApplicationAutoStart for C2DM RECEIVE+REGISTRATION AutoStart bypass");
+                                String[] v4NoteHolder = new String[1];
+                                Method patchedV4 = DexUtils.patchCheckApplicationAutoStart(m, "BroadcastQueueModernStubImpl", v4NoteHolder);
+                                if (patchedV4 != null) {
+                                    methods.add(patchedV4);
+                                    result.v4_autostart_bypass = true;
+                                    classV4 = true;
+                                    result.v4_note = v4NoteHolder[0];
+                                    if (patchedV4 != m) {
+                                        dexModified = true;
                                     }
-                                    idx++;
-                                }
-
-                                if (replaceIdx != -1) {
-                                    mut.replaceInstruction(replaceIdx, targetReg < 16
-                                        ? new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1)
-                                        : new BuilderInstruction21s(Opcode.CONST_16, targetReg, 1));
-                                    System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const v" + targetReg + ", 1 at index " + replaceIdx);
-                                    result.v4_autostart_bypass = true;
-                                    classV4 = true;
-                                    result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (IS_INTERNATIONAL_BUILD -> const 1)";
-                                    dexModified = true;
-                                    methods.add(new ImmutableMethod(
-                                        m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
-                                        m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
-                                } else if (DexUtils.hasC2dmAutoStartBypass(mut)) {
-                                    // Ported ROMs often ship this gate already forced open (the IS_INTERNATIONAL_BUILD
-                                    // read is gone, the C2DM action check remains). Nothing to patch, same result.
-                                    System.out.println("    -> [PASS] C2DM auto-start gate is already open in this ROM (no IS_INTERNATIONAL_BUILD read)");
-                                    result.v4_autostart_bypass = true;
-                                    classV4 = true;
-                                    result.v4_note = "BroadcastQueueModernStubImpl.checkApplicationAutoStart (already bypassed by ROM)";
-                                    methods.add(m);
                                 } else {
-                                    System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD instruction not found in BroadcastQueueModernStubImpl#checkApplicationAutoStart");
+                                    System.err.println("    -> [WARNING] checkApplicationAutoStart hook targets not found in BroadcastQueueModernStubImpl");
                                     methods.add(m);
                                 }
                             } else {
@@ -403,7 +467,9 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     idx++;
                                 }
 
-                                if (replaceIdx != -1) {
+                                if (replaceIdx != -1 && targetReg >= 0 && targetReg < 256
+                                        && targetReg != compReg
+                                        && !DexUtils.isInsideTryBlock(mut, replaceIdx)) {
                                     ImmutableMethodReference hookRef = new ImmutableMethodReference(
                                         "Lcom/android/server/am/FcmWakeFilter;", "shouldAllowRunningCompatibility",
                                         Collections.singletonList("Landroid/content/ComponentName;"), "Z");
@@ -419,7 +485,8 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                         m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                         m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 } else {
-                                    System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD not found in checkRunningCompatibility");
+                                    System.err.println("    -> [WARNING] Safe Build.IS_INTERNATIONAL_BUILD site not found in checkRunningCompatibility"
+                                        + " (idx=" + replaceIdx + ", targetReg=v" + targetReg + ", compReg=v" + compReg + ")");
                                     methods.add(m);
                                 }
                             } else {
@@ -465,7 +532,9 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                     idx++;
                                 }
 
-                                if (replaceIdx != -1) {
+                                if (replaceIdx != -1 && targetReg >= 0 && targetReg < 256
+                                        && targetReg != pkgReg
+                                        && !DexUtils.isInsideTryBlock(mut, replaceIdx)) {
                                     ImmutableMethodReference hookRef = new ImmutableMethodReference(
                                         "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassFullScreenIntent",
                                         Collections.singletonList("Ljava/lang/String;"), "Z");
@@ -481,7 +550,20 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                         m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
                                         m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 } else {
-                                    System.err.println("    -> [WARNING] Build.IS_INTERNATIONAL_BUILD not found in checkFullScreenIntent");
+                                    System.err.println("    -> [WARNING] Safe Build.IS_INTERNATIONAL_BUILD site not found in checkFullScreenIntent"
+                                        + " (idx=" + replaceIdx + ", targetReg=v" + targetReg + ", pkgReg=v" + pkgReg + ")");
+                                    methods.add(m);
+                                }
+                            } else if (m.getName().equals("shouldSkipFrequentlyVib") && "Z".equals(m.getReturnType())
+                                    && m.getImplementation() != null) {
+                                Method patchedVib = hookShouldSkipFrequentlyVib(m);
+                                if (patchedVib != null) {
+                                    methods.add(patchedVib);
+                                    result.v14_playsound_unthrottle = true;
+                                    result.v14_note = "NotificationManagerServiceImpl.shouldSkipFrequentlyVib (15s VibRateLimiter)";
+                                    dexModified = true;
+                                    System.out.println("    -> [PASS] Hooked NotificationManagerServiceImpl.shouldSkipFrequentlyVib (15s VibRateLimiter unthrottle)");
+                                } else {
                                     methods.add(m);
                                 }
                             } else if (isUnfoldTarget(m)) {
@@ -532,9 +614,11 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                             classesList.add(cd);
                         }
 
-                    // Vector 19: AlarmManagerServiceStubImpl.init (IS_INTERNATIONAL_BUILD -> const 1)
+                    // Vector 19: AlarmManagerServiceStubImpl (Global Whitelist + GMS/Wake-Grace SSRU/Whetstone/Align/Adjust Protection)
                     } else if (type.equals("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;")) {
                         System.out.println("  -> Located AlarmManagerServiceStubImpl in " + entryName);
+                        FieldReference alarmPkgField = findAlarmPackageField(cd);
+                        List<String> v19Hooks = new ArrayList<>();
                         List<Method> methods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
                             if (m.getName().equals("init") && m.getImplementation() != null) {
@@ -554,7 +638,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                                     ? new BuilderInstruction11n(Opcode.CONST_4, targetReg, 1)
                                                     : new BuilderInstruction21s(Opcode.CONST_16, targetReg, 1));
                                                 result.v19_alarm_whitelist = true;
-                                                result.v19_note = "AlarmManagerServiceStubImpl.init (IS_INTERNATIONAL_BUILD -> const 1)";
+                                                v19Hooks.add("init");
                                                 dexModified = true;
                                                 patchedInit = true;
                                                 System.out.println("    -> Replaced Build.IS_INTERNATIONAL_BUILD with const v" + targetReg + ", 1 in init");
@@ -572,9 +656,30 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                                 } else {
                                     methods.add(m);
                                 }
+                            } else if (alarmPkgField != null && m.getImplementation() != null
+                                    && (m.getName().equals("isExemptFromSsru")
+                                        || m.getName().equals("checkAlarmIsAllowedSend")
+                                        || m.getName().equals("alignAlarmLocked")
+                                        || m.getName().equals("adjustAlarmLocked"))) {
+                                boolean returnOnExempt = m.getName().equals("isExemptFromSsru")
+                                    || m.getName().equals("checkAlarmIsAllowedSend");
+                                Method patchedAlarm = hookAlarmExempt(m, alarmPkgField, returnOnExempt);
+                                if (patchedAlarm != null) {
+                                    methods.add(patchedAlarm);
+                                    result.v19_alarm_whitelist = true;
+                                    v19Hooks.add(m.getName());
+                                    dexModified = true;
+                                    System.out.println("    -> [PASS] Hooked AlarmManagerServiceStubImpl." + m.getName()
+                                        + " (GMS/wake-grace -> return " + returnOnExempt + ")");
+                                } else {
+                                    methods.add(m);
+                                }
                             } else {
                                 methods.add(m);
                             }
+                        }
+                        if (!v19Hooks.isEmpty()) {
+                            result.v19_note = "AlarmManagerServiceStubImpl (" + String.join(", ", v19Hooks) + ")";
                         }
                         classesList.add(new ImmutableClassDef(
                             cd.getType(), cd.getAccessFlags(), cd.getSuperclass(), cd.getInterfaces(),
@@ -623,7 +728,8 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                 if (dexModified) {
                     byte[] patchedBytes = DexUtils.writeDexWithSpill(
                         workDir, "patched_hyperos3_a16_cn_miui_", entryName, carrierEntryName,
-                        classesList, spilledClasses, entryOpcodes, Hyperos3A16CnMiuiServicesPatcher::isProtectedClass);
+                        classesList, spilledClasses, entryOpcodes,
+                        t -> isProtectedClass(t) || dynamicProtectedTypes.contains(t));
                     replacementDexMap.put(entryName, patchedBytes);
                     System.out.println("  -> [PASS] Patched and buffered " + entryName + " (" + patchedBytes.length + " bytes)");
                 }
@@ -637,14 +743,16 @@ public class Hyperos3A16CnMiuiServicesPatcher {
                 spilledClasses.clear();
                 DexUtils.writeOverflowDexes(
                     workDir, "patched_hyperos3_a16_cn_miui_", entryNames, replacementDexMap,
-                    carrierClasses, carrierEntryName, detectedOpcodes, Hyperos3A16CnMiuiServicesPatcher::isProtectedClass);
+                    carrierClasses, carrierEntryName, detectedOpcodes,
+                    t -> isProtectedClass(t) || dynamicProtectedTypes.contains(t));
             }
 
             // If there are still spilled classes (e.g. carrier entry itself had to spill), split across overflow DEXs safely
             if (!spilledClasses.isEmpty()) {
                 DexUtils.writeOverflowDexes(
                     workDir, "patched_hyperos3_a16_cn_miui_", entryNames, replacementDexMap,
-                    spilledClasses, null, detectedOpcodes, Hyperos3A16CnMiuiServicesPatcher::isProtectedClass);
+                    spilledClasses, null, detectedOpcodes,
+                    t -> isProtectedClass(t) || dynamicProtectedTypes.contains(t));
             }
 
             if (firstGreezeDexIdx != Integer.MAX_VALUE) {
@@ -681,6 +789,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             applied.add("3");
             applied.add("4");
             if (result.v9_aurogon_filter) applied.add("9");
+            if (result.v14_playsound_unthrottle) applied.add("14");
             if (result.v17_running_compat) applied.add("17");
             if (result.v18_fullscreen_intent) applied.add("18");
             if (result.v19_alarm_whitelist) applied.add("19");
@@ -690,7 +799,7 @@ public class Hyperos3A16CnMiuiServicesPatcher {
             if (!result.v21_unfold_notif && (result.v21_note == null || result.v21_note.isEmpty())) {
                 result.v21_note = sawFoldCandidate
                     ? "Fold method signature unsupported"
-                    : "N/A in framework (managed via com.miui.notification provider)";
+                    : "N/A in framework (managed via MiuiSystemUI NotificationProvider)";
             }
 
             result.success = true;
@@ -889,6 +998,459 @@ public class Hyperos3A16CnMiuiServicesPatcher {
         mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, s, stock));
         mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, s, 0));
         mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, s));
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    /**
+     * Prepends an UNTHROTTLE_ALERT check to NotificationManagerServiceImpl.shouldSkipFrequentlyVib:
+     *   if (record != null && record.getSbn() != null
+     *           && FcmWakeFilter.shouldBypassAlertRateLimit(record.getSbn().getPackageName())) return false;
+     * Only lifts the 15-second VibRateLimiter throttle; Silent mode, DND, and user vibration
+     * permission are checked earlier in isDeniedPlayVibration and remain 100% respected.
+     */
+    private static Method hookShouldSkipFrequentlyVib(Method m) {
+        if (!"Z".equals(m.getReturnType()) || m.getImplementation() == null) return null;
+        int recIdx = -1;
+        List<? extends CharSequence> params = m.getParameterTypes();
+        for (int i = 0; i < params.size(); i++) {
+            if ("Lcom/android/server/notification/NotificationRecord;".equals(params.get(i).toString())) {
+                recIdx = i;
+                break;
+            }
+        }
+        if (recIdx < 0) return null;
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        int recReg = DexUtils.paramRegister(m, totalRegs, recIdx);
+        if (locals < 1 || recReg < 0 || DexUtils.isInsideTryBlock(mut, 0)) {
+            return null;
+        }
+        ImmutableMethodReference getSbnRef = new ImmutableMethodReference(
+            "Lcom/android/server/notification/NotificationRecord;", "getSbn",
+            Collections.emptyList(), "Landroid/service/notification/StatusBarNotification;");
+        ImmutableMethodReference getPkgRef = new ImmutableMethodReference(
+            "Landroid/service/notification/StatusBarNotification;", "getPackageName",
+            Collections.emptyList(), "Ljava/lang/String;");
+        ImmutableMethodReference bypassRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+        Label stock = mut.newLabelForIndex(0);
+        int cur = 0;
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, recReg));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, getSbnRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, getPkgRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, bypassRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 0));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    /**
+     * Resolves Alarm.sourcePackage (or Alarm.packageName fallback) from existing AlarmManagerServiceStubImpl reads
+     * so V19 alarm hooks never emit a field reference absent on the target ROM.
+     */
+    private static FieldReference findAlarmPackageField(ClassDef cd) {
+        FieldReference fallbackPkg = null;
+        for (Method m : cd.getMethods()) {
+            if (m.getImplementation() == null) continue;
+            for (com.android.tools.smali.dexlib2.iface.instruction.Instruction ins : m.getImplementation().getInstructions()) {
+                if (ins.getOpcode() != Opcode.IGET_OBJECT || !(ins instanceof ReferenceInstruction)) continue;
+                Reference ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof FieldReference) {
+                    FieldReference fr = (FieldReference) ref;
+                    if ("Lcom/android/server/alarm/Alarm;".equals(fr.getDefiningClass())
+                            && "Ljava/lang/String;".equals(fr.getType())) {
+                        if ("sourcePackage".equals(fr.getName())) {
+                            return fr;
+                        }
+                        if ("packageName".equals(fr.getName()) && fallbackPkg == null) {
+                            fallbackPkg = fr;
+                        }
+                    }
+                }
+            }
+        }
+        return fallbackPkg;
+    }
+
+    /**
+     * Prepends a GMS/wake-grace exemption to AlarmManagerServiceStubImpl methods:
+     *   if (alarm != null && FcmWakeFilter.shouldExemptAlarm(alarm.sourcePackage)) return returnValOnExempt;
+     */
+    private static Method hookAlarmExempt(Method m, FieldReference alarmPkgField, boolean returnValOnExempt) {
+        if (!"Z".equals(m.getReturnType()) || m.getImplementation() == null || alarmPkgField == null) return null;
+        int alarmIdx = -1;
+        List<? extends CharSequence> params = m.getParameterTypes();
+        for (int i = 0; i < params.size(); i++) {
+            if ("Lcom/android/server/alarm/Alarm;".equals(params.get(i).toString())) {
+                alarmIdx = i;
+                break;
+            }
+        }
+        if (alarmIdx < 0) return null;
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        int alarmReg = DexUtils.paramRegister(m, totalRegs, alarmIdx);
+        if (locals < 1 || alarmReg < 0 || DexUtils.isInsideTryBlock(mut, 0)) {
+            return null;
+        }
+        ImmutableMethodReference exemptRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldExemptAlarm",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+        Label stock = mut.newLabelForIndex(0);
+        int cur = 0;
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, alarmReg));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, 0, 0, alarmPkgField));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, exemptRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, returnValOnExempt ? 1 : 0));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    /**
+     * Prepends a zero-overhead frozen-first screen-off GMS / wake-grace thaw path to
+     * GreezeManagerService.isRestrictBackgroundAction:
+     *   if (!isUidFrozen(calleeUid)) return true; // 99.9% active-process fast path
+     *   if (FcmWakeFilter.shouldThawBackgroundAction(callerPkgName, calleePkgName)) {
+     *       thawUidAsync(calleeUid, 1000, localhost);
+     *       return true;
+     *   }
+     * Checking isUidFrozen() FIRST avoids calling shouldThawBackgroundAction on non-frozen
+     * processes (no hot-path overhead, no false counter increments, no wake_grace pollution).
+     */
+    private static Method hookIsRestrictBackgroundAction(Method m) {
+        if (!"Z".equals(m.getReturnType()) || AccessFlags.STATIC.isSet(m.getAccessFlags())
+                || m.getImplementation() == null) {
+            return null;
+        }
+        List<? extends CharSequence> params = m.getParameterTypes();
+        if (params.size() != 5
+                || !"Ljava/lang/String;".equals(params.get(0).toString())
+                || !"I".equals(params.get(1).toString())
+                || !"Ljava/lang/String;".equals(params.get(2).toString())
+                || !"I".equals(params.get(3).toString())
+                || !"Ljava/lang/String;".equals(params.get(4).toString())) {
+            return null;
+        }
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        int thisReg = locals;
+        int localhostReg = DexUtils.paramRegister(m, totalRegs, 0);
+        int callerPkgReg = DexUtils.paramRegister(m, totalRegs, 2);
+        int calleeUidReg = DexUtils.paramRegister(m, totalRegs, 3);
+        int calleePkgReg = DexUtils.paramRegister(m, totalRegs, 4);
+        if (locals < 4 || localhostReg < 0 || callerPkgReg < 0 || calleeUidReg < 0 || calleePkgReg < 0
+                || DexUtils.isInsideTryBlock(mut, 0)) {
+            return null;
+        }
+
+        MethodReference isFrozenRef = null;
+        MethodReference thawAsyncRef = null;
+        for (BuilderInstruction ins : mut.getInstructions()) {
+            if (!(ins instanceof ReferenceInstruction)) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (!(ref instanceof MethodReference)) continue;
+            MethodReference mr = (MethodReference) ref;
+            if (!"Lcom/miui/server/greeze/GreezeManagerService;".equals(mr.getDefiningClass())) continue;
+            if (isFrozenRef == null && "isUidFrozen".equals(mr.getName())
+                    && "Z".equals(mr.getReturnType()) && mr.getParameterTypes().size() == 1
+                    && "I".equals(mr.getParameterTypes().get(0).toString())) {
+                isFrozenRef = mr;
+            } else if (thawAsyncRef == null && "thawUidAsync".equals(mr.getName())
+                    && "V".equals(mr.getReturnType()) && mr.getParameterTypes().size() == 3
+                    && "I".equals(mr.getParameterTypes().get(0).toString())
+                    && "I".equals(mr.getParameterTypes().get(1).toString())
+                    && "Ljava/lang/String;".equals(mr.getParameterTypes().get(2).toString())) {
+                thawAsyncRef = mr;
+            }
+        }
+        if (isFrozenRef == null || thawAsyncRef == null) {
+            return null;
+        }
+
+        ImmutableMethodReference thawBgRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldThawBackgroundAction",
+            Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "Z");
+
+        Label stock = mut.newLabelForIndex(0);
+        int cur = 0;
+        // 1. Check isUidFrozen(calleeUid) FIRST before invoking FcmWakeFilter
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, thisReg));
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_FROM16, 1, calleeUidReg));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, isFrozenRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 2));
+
+        // 2. Frozen-only slow path
+        int frozenIdx = cur;
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, callerPkgReg));
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 1, calleePkgReg));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0, thawBgRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, thisReg));
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_FROM16, 1, calleeUidReg));
+        mut.addInstruction(cur++, new BuilderInstruction21s(Opcode.CONST_16, 2, 1000));
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 3, localhostReg));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 4, 0, 1, 2, 3, 0, thawAsyncRef));
+        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 1));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+
+        // 3. Insert active-process early return before frozenIdx so frozenLabel stays attached to step 2
+        Label frozenLabel = mut.newLabelForIndex(frozenIdx);
+        int fastCur = frozenIdx;
+        mut.addInstruction(fastCur++, new BuilderInstruction21t(Opcode.IF_NEZ, 2, frozenLabel));
+        mut.addInstruction(fastCur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 1));
+        mut.addInstruction(fastCur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    /**
+     * Prepends a GMS / 15s wake-grace shield to GreezeManagerService.freezeProcess(RunningProcess, long, int, String)Z
+     * so direct PID freeze callers (freezePids / ActionExecute.freezeNonKeyProcesses) cannot bypass V9.
+     * Checks both RunningProcess.processName (incl. dotted "com.google.android.gms.persistent")
+     * and RunningProcess.pkgList when available.
+     */
+    private static Method hookFreezeProcess(Method m, boolean hasPkgListField) {
+        if (!"Z".equals(m.getReturnType()) || AccessFlags.STATIC.isSet(m.getAccessFlags())
+                || m.getImplementation() == null) {
+            return null;
+        }
+        List<? extends CharSequence> params = m.getParameterTypes();
+        if (params.isEmpty() || !"Lcom/miui/server/greeze/RunningProcess;".equals(params.get(0).toString())) {
+            return null;
+        }
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        int rpReg = DexUtils.paramRegister(m, totalRegs, 0);
+        if (locals < 1 || rpReg < 0 || DexUtils.isInsideTryBlock(mut, 0)) {
+            return null;
+        }
+        ImmutableFieldReference procNameField = new ImmutableFieldReference(
+            "Lcom/miui/server/greeze/RunningProcess;", "processName", "Ljava/lang/String;");
+        Label stock = mut.newLabelForIndex(0);
+        int cur = 0;
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, rpReg));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        if (hasPkgListField && locals >= 2) {
+            ImmutableFieldReference pkgListField = new ImmutableFieldReference(
+                "Lcom/miui/server/greeze/RunningProcess;", "pkgList", "[Ljava/lang/String;");
+            ImmutableMethodReference shieldProcRef = new ImmutableMethodReference(
+                "Lcom/android/server/am/FcmWakeFilter;", "shouldShieldProcessFromFreeze",
+                Arrays.asList("Ljava/lang/String;", "[Ljava/lang/String;"), "Z");
+            mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, 1, 0, pkgListField));
+            mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, 0, 0, procNameField));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0, shieldProcRef));
+        } else {
+            ImmutableMethodReference shieldRef = new ImmutableMethodReference(
+                "Lcom/android/server/am/FcmWakeFilter;", "shouldShieldFromFreeze",
+                Collections.singletonList("Ljava/lang/String;"), "Z");
+            mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, 0, 0, procNameField));
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, shieldRef));
+        }
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+        mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 0));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    /**
+     * Prepends a GMS / wake-grace guard to GreezeManagerService.isAllowByGoogleFreeze(int uid, String pkgName)Z
+     * so isRestrictReceiver always reaches our V2 isAllowBroadcast hook even if powmillet/CTS mode is enabled.
+     */
+    private static Method hookIsAllowByGoogleFreeze(Method m, MethodReference getPkgFromUidRef) {
+        if (!"Z".equals(m.getReturnType()) || AccessFlags.STATIC.isSet(m.getAccessFlags())
+                || m.getImplementation() == null) {
+            return null;
+        }
+        List<? extends CharSequence> params = m.getParameterTypes();
+        if (params.size() != 2
+                || !"I".equals(params.get(0).toString())
+                || !"Ljava/lang/String;".equals(params.get(1).toString())) {
+            return null;
+        }
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        int thisReg = locals;
+        int uidReg = DexUtils.paramRegister(m, totalRegs, 0);
+        int pkgReg = DexUtils.paramRegister(m, totalRegs, 1);
+        if (locals < 1 || uidReg < 0 || pkgReg < 0 || DexUtils.isInsideTryBlock(mut, 0)) {
+            return null;
+        }
+        ImmutableMethodReference shieldRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldShieldFromFreeze",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+        Label stock = mut.newLabelForIndex(0);
+        int cur = 0;
+        mut.addInstruction(cur++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, pkgReg));
+        if (locals >= 2 && getPkgFromUidRef != null) {
+            int havePkgIdx = cur;
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, shieldRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+            mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 0));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+
+            Label havePkgLabel = mut.newLabelForIndex(havePkgIdx);
+            int fb = havePkgIdx;
+            mut.addInstruction(fb++, new BuilderInstruction21t(Opcode.IF_NEZ, 0, havePkgLabel));
+            mut.addInstruction(fb++, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, thisReg));
+            mut.addInstruction(fb++, new BuilderInstruction22x(Opcode.MOVE_FROM16, 1, uidReg));
+            mut.addInstruction(fb++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 0, 1, 0, 0, 0, getPkgFromUidRef));
+            mut.addInstruction(fb++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0));
+        } else {
+            mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, 0, 0, 0, 0, 0, shieldRef));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, 0));
+            mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_EQZ, 0, stock));
+            mut.addInstruction(cur++, new BuilderInstruction11n(Opcode.CONST_4, 0, 0));
+            mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.RETURN, 0));
+        }
+        return new ImmutableMethod(
+            m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
+            m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);
+    }
+
+    /**
+     * Patches the notifyExcuteServices Runnable inner class (e.g. GreezeManagerService$21.run) so that
+     * when !mScreenOn && !isSystemOrMiuiImportantApp(uid), apps inside their 15s post-C2DM wake grace
+     * window (or GMS/GSF) still jump to thawUid(...) instead of updateScreenOffLimitUid(...).
+     */
+    private static Method hookNotifyExcuteServicesRunnable(Method m, MethodReference getPkgFromUidRef) {
+        if (m.getImplementation() == null || getPkgFromUidRef == null || AccessFlags.STATIC.isSet(m.getAccessFlags())) {
+            return null;
+        }
+        MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
+        List<BuilderInstruction> insns = mut.getInstructions();
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(m);
+        int thisReg = locals;
+        if (locals < 2 || thisReg < 0 || thisReg >= 16) {
+            return null;
+        }
+
+        int importantCallIdx = -1;
+        boolean hasLimitCall = false;
+        boolean hasThawCall = false;
+        FieldReference this0Field = null;
+        FieldReference uidField = null;
+
+        for (int i = 0; i < insns.size(); i++) {
+            BuilderInstruction ins = insns.get(i);
+            if (!(ins instanceof ReferenceInstruction)) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (ref instanceof MethodReference) {
+                MethodReference mr = (MethodReference) ref;
+                if (importantCallIdx == -1
+                        && "Lcom/miui/server/greeze/AurogonImmobulusMode;".equals(mr.getDefiningClass())
+                        && "isSystemOrMiuiImportantApp".equals(mr.getName())
+                        && "Z".equals(mr.getReturnType())
+                        && mr.getParameterTypes().size() == 1
+                        && "I".equals(mr.getParameterTypes().get(0).toString())) {
+                    importantCallIdx = i;
+                } else if ("updateScreenOffLimitUid".equals(mr.getName())) {
+                    hasLimitCall = true;
+                } else if ("thawUid".equals(mr.getName())
+                        && "Lcom/miui/server/greeze/GreezeManagerService;".equals(mr.getDefiningClass())) {
+                    hasThawCall = true;
+                }
+            } else if (ref instanceof FieldReference) {
+                FieldReference fr = (FieldReference) ref;
+                if (m.getDefiningClass().equals(fr.getDefiningClass())) {
+                    if (this0Field == null && ins.getOpcode() == Opcode.IGET_OBJECT
+                            && "Lcom/miui/server/greeze/GreezeManagerService;".equals(fr.getType())) {
+                        this0Field = fr;
+                    } else if (uidField == null && ins.getOpcode() == Opcode.IGET
+                            && "I".equals(fr.getType())) {
+                        uidField = fr;
+                    }
+                }
+            }
+        }
+
+        if (importantCallIdx < 0 || !hasLimitCall || !hasThawCall
+                || this0Field == null || uidField == null
+                || importantCallIdx + 3 >= insns.size()) {
+            return null;
+        }
+
+        BuilderInstruction mrIns = insns.get(importantCallIdx + 1);
+        BuilderInstruction brIns = insns.get(importantCallIdx + 2);
+        if (mrIns.getOpcode() != Opcode.MOVE_RESULT
+                || !(brIns instanceof BuilderInstruction21t)
+                || brIns.getOpcode() != Opcode.IF_NEZ) {
+            return null;
+        }
+        int resReg = ((OneRegisterInstruction) mrIns).getRegisterA();
+        BuilderInstruction21t branch = (BuilderInstruction21t) brIns;
+        if (branch.getRegisterA() != resReg) {
+            return null;
+        }
+        Label thawLabel = branch.getTarget();
+        int fallIdx = importantCallIdx + 3;
+        int thawIdx = thawLabel.getLocation().getIndex();
+        if (thawIdx <= fallIdx || thawIdx >= insns.size()
+                || !insns.get(fallIdx).getLocation().getLabels().isEmpty()
+                || DexUtils.isInsideTryBlock(mut, fallIdx)) {
+            return null;
+        }
+
+        // Find two distinct provably-dead local registers (<16) at BOTH fallIdx and thawIdx.
+        int rObj = -1;
+        int rUid = -1;
+        int limit = Math.min(16, locals);
+        for (int r = 0; r < limit; r++) {
+            if (r == thisReg) continue;
+            if (DexUtils.isRegisterDeadAt(mut, fallIdx, r) && DexUtils.isRegisterDeadAt(mut, thawIdx, r)) {
+                if (rObj == -1) {
+                    rObj = r;
+                } else {
+                    rUid = r;
+                    break;
+                }
+            }
+        }
+        if (rObj < 0 || rUid < 0) {
+            return null;
+        }
+
+        ImmutableMethodReference shieldRef = new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", "shouldShieldFromFreeze",
+            Collections.singletonList("Ljava/lang/String;"), "Z");
+
+        int cur = fallIdx;
+        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET_OBJECT, rObj, thisReg, this0Field));
+        mut.addInstruction(cur++, new BuilderInstruction22c(Opcode.IGET, rUid, thisReg, uidField));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_VIRTUAL, 2, rObj, rUid, 0, 0, 0, getPkgFromUidRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, rObj));
+        mut.addInstruction(cur++, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, rObj, 0, 0, 0, 0, shieldRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, rObj));
+        mut.addInstruction(cur++, new BuilderInstruction21t(Opcode.IF_NEZ, rObj, thawLabel));
+
         return new ImmutableMethod(
             m.getDefiningClass(), m.getName(), m.getParameters(), m.getReturnType(),
             m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut);

@@ -35,16 +35,24 @@ export TEST_AM_LOG="$WORK/am.log"
 export TEST_FSYNC_LOG="$WORK/fsync.log"
 export TEST_CONTENT_LOG="$WORK/content.log"
 export TEST_SETTINGS_DB="$WORK/settings.db"
+export TEST_SETTINGS_LOG="$WORK/settings.log"
+export TEST_CMD_LOG="$WORK/cmd.log"
+export TEST_PERM_DB="$WORK/perm.db"
 : > "$TEST_PM_LOG"
 : > "$TEST_AM_LOG"
 : > "$TEST_FSYNC_LOG"
 : > "$TEST_CONTENT_LOG"
 : > "$TEST_SETTINGS_DB"
+: > "$TEST_SETTINGS_LOG"
+: > "$TEST_CMD_LOG"
+: > "$TEST_PERM_DB"
 
 # ── Stubs ─────────────────────────────────────────────────────────────────────
 cat > "$WORK/bin/getprop" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
+  sys.boot_completed) echo "${TEST_BOOT_COMPLETED:-1}" ;;
+  sys.user.0.ce_available) echo "${TEST_CE_AVAILABLE:-true}" ;;
   persist.sys.locale) echo "${TEST_LOCALE:-en-US}" ;;
   ro.product.locale) echo "en-US" ;;
   ro.bionic.arch) echo "arm64" ;;
@@ -80,6 +88,13 @@ cat > "$WORK/bin/pm" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_PM_LOG"
 case "${1:-}" in
+  path)
+    if [ -n "${TEST_PM_MISSING_PKG:-}" ] && [ "${2:-}" = "$TEST_PM_MISSING_PKG" ]; then
+      exit 1
+    fi
+    echo "package:/system/framework/framework-res.apk"
+    exit 0
+    ;;
   list)
     if [ "${2:-}" = "users" ]; then
       echo "Users:"
@@ -97,7 +112,23 @@ case "${1:-}" in
       [ "${TEST_HYPHEN_PKG:-0}" = "1" ] && echo "package:com.my-app.chat"
     fi
     ;;
-  grant|revoke|set-permission-flags|clear-permission-flags)
+  grant|revoke)
+    act="$1"; shift
+    u="0"
+    if [ "${1:-}" = "--user" ]; then
+      u="${2:-0}"; shift 2
+    fi
+    pkg="${1:-}"; perm="${2:-}"
+    if [ -n "${TEST_PERM_DB:-}" ] && [ -n "$pkg" ] && [ "$perm" = "android.permission.POST_NOTIFICATIONS" ]; then
+      val="true"
+      [ "$act" = "revoke" ] && val="false"
+      grep -Fv "${u}:${pkg}=" "$TEST_PERM_DB" > "${TEST_PERM_DB}.tmp" 2>/dev/null || :
+      mv -f "${TEST_PERM_DB}.tmp" "$TEST_PERM_DB"
+      echo "${u}:${pkg}=${val}" >> "$TEST_PERM_DB"
+    fi
+    exit 0
+    ;;
+  set-permission-flags|clear-permission-flags)
     exit 0
     ;;
 esac
@@ -106,20 +137,27 @@ STUB
 
 cat > "$WORK/bin/dumpsys" <<'STUB'
 #!/usr/bin/env bash
+_perm_val() {
+  local u="$1" p="$2" def="$3" v=""
+  if [ -n "${TEST_PERM_DB:-}" ] && [ -f "$TEST_PERM_DB" ]; then
+    v=$(awk -F= -v k="${u}:${p}" '$1 == k { print $2; exit }' "$TEST_PERM_DB" 2>/dev/null)
+  fi
+  [ -n "$v" ] && echo "$v" || echo "$def"
+}
 if [ "${1:-}" = "package" ]; then
-  cat <<'EOF'
+  cat <<EOF
 Packages:
   Package [com.example.chat] (12345):
     User 0: ceDataInode=1 installed=true stopped=false
       runtime permissions:
-        android.permission.POST_NOTIFICATIONS: granted=true, flags=[ USER_SET ]
+        android.permission.POST_NOTIFICATIONS: granted=$(_perm_val 0 com.example.chat true), flags=[ USER_SET ]
     User 999: ceDataInode=2 installed=true
       runtime permissions:
-        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ ]
+        android.permission.POST_NOTIFICATIONS: granted=$(_perm_val 999 com.example.chat false), flags=[ ]
   Package [com.example.silent] (23456):
     User 0: ceDataInode=3 installed=true stopped=true
       runtime permissions:
-        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ ]
+        android.permission.POST_NOTIFICATIONS: granted=$(_perm_val 0 com.example.silent false), flags=[ ]
   Package [com.example.noperm] (34567):
     User 0: ceDataInode=4 installed=true stopped=false
       runtime permissions:
@@ -130,11 +168,11 @@ Packages:
         android.permission.POST_NOTIFICATIONS: granted=false
 EOF
   if [ "${TEST_HYPHEN_PKG:-0}" = "1" ]; then
-    cat <<'EOF'
+    cat <<EOF
   Package [com.my-app.chat] (45678):
     User 0: ceDataInode=6 installed=true stopped=true
       runtime permissions:
-        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ ]
+        android.permission.POST_NOTIFICATIONS: granted=$(_perm_val 0 com.my-app.chat false), flags=[ ]
 EOF
   fi
 elif [ "${1:-}" = "activity" ] && [ "${2:-}" = "service" ]; then
@@ -156,7 +194,16 @@ STUB
 
 cat > "$WORK/bin/settings" <<'STUB'
 #!/usr/bin/env bash
+[ -n "${TEST_SETTINGS_LOG:-}" ] && printf '%s\n' "$*" >> "$TEST_SETTINGS_LOG"
 act="${1:-}"; ns="${2:-}"; key="${3:-}"; val="${4:-}"
+if [ "$act" = "get" ] && [ "${TEST_SETTINGS_FAIL_GET:-0}" = "1" ]; then
+  if [ "$key" != "device_provisioned" ]; then
+    exit 1
+  fi
+fi
+if { [ "$act" = "put" ] || [ "$act" = "delete" ]; } && [ "${TEST_SETTINGS_FAIL_PUT:-0}" = "1" ]; then
+  exit 1
+fi
 case "$act" in
   list)
     grep "^${ns}:" "$TEST_SETTINGS_DB" 2>/dev/null | sed "s/^${ns}://"
@@ -181,10 +228,63 @@ STUB
 cat > "$WORK/bin/content" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_CONTENT_LOG"
+if [ "${TEST_CONTENT_EXIT0_ERR:-0}" = "1" ]; then
+  echo "Error while accessing provider:java.lang.IllegalStateException: Could not find provider" >&2
+  exit 0
+fi
+if [ "${TEST_CONTENT_FAIL_UNFOLD:-0}" = "1" ]; then
+  case "$*" in
+    *statusbar.notification*)
+      echo "java.lang.IllegalStateException: Could not find provider: statusbar.notification" >&2
+      exit 0
+      ;;
+  esac
+fi
+if [ "${TEST_CONTENT_FAIL_PK:-0}" = "1" ]; then
+  case "$*" in
+    *powerkeeper*)
+      echo "java.lang.IllegalStateException: Could not find provider: com.miui.powerkeeper.configure" >&2
+      exit 0
+      ;;
+  esac
+fi
 if [ "${1:-}" = "query" ]; then
   case "$*" in
-    *gms_control*) echo "Row: 0 name=gms_control, value=${TEST_PK_GMS_VAL:-true}" ;;
-    *userTable*) echo "No result found." ;;
+    *gms_control*)
+      if [ -n "${TEST_PK_GMS_RAW:-}" ]; then
+        printf '%s\n' "$TEST_PK_GMS_RAW"
+      else
+        echo "Row: 0 name=gms_control, value=${TEST_PK_GMS_VAL:-true}"
+      fi
+      ;;
+    *userTable*)
+      if [ -n "${TEST_PK_USER_ROW:-}" ]; then
+        printf '%s\n' "$TEST_PK_USER_ROW"
+      else
+        echo "No result found."
+      fi
+      ;;
+  esac
+elif [ "${1:-}" = "call" ]; then
+  case "$*" in
+    *getFoldImportance*)
+      case "${TEST_UNFOLD_PROVIDER:-0}" in
+        1)
+          echo "Result: Bundle[{foldImportance=${TEST_FOLD_IMPORTANCE:-0}}]"
+          exit 0
+          ;;
+        fail)
+          exit 1
+          ;;
+        *)
+          exit 0
+          ;;
+      esac
+      ;;
+    *setFoldImportance*|*PUT_misc*)
+      echo "Result: Bundle[{}]"
+      exit 0
+      ;;
   esac
 fi
 exit 0
@@ -199,6 +299,31 @@ STUB
 
 cat > "$WORK/bin/ps" <<'STUB'
 #!/usr/bin/env bash
+case "${TEST_PS_MODE:-}" in
+  busybox_fail)
+    for a in "$@"; do
+      case "$a" in
+        -A|PID,*|*,NAME)
+          echo "ps: bad -o argument 'PID'" >&2
+          exit 1
+          ;;
+      esac
+    done
+    exit 1
+    ;;
+  busybox_ok)
+    for a in "$@"; do
+      case "$a" in
+        -A|PID,*|*,NAME)
+          echo "ps: bad -o argument 'PID'" >&2
+          exit 1
+          ;;
+      esac
+    done
+    [ -n "${TEST_PS_OUTPUT:-}" ] && printf '%s\n' "$TEST_PS_OUTPUT"
+    exit 0
+    ;;
+esac
 if [ -n "${TEST_PS_OUTPUT:-}" ]; then
   printf '%s\n' "$TEST_PS_OUTPUT"
   exit 0
@@ -217,8 +342,23 @@ STUB
 
 cat > "$WORK/bin/cmd" <<'STUB'
 #!/usr/bin/env bash
+[ -n "${TEST_CMD_LOG:-}" ] && printf '%s\n' "$*" >> "$TEST_CMD_LOG"
 if [ "${1:-}" = "deviceidle" ] && [ "${2:-}" = "whitelist" ]; then
-  echo "user,com.google.android.gms,10123"
+  if [ "${TEST_DEVICEIDLE_FAIL:-0}" = "1" ] && [ $# -gt 2 ]; then
+    exit 1
+  fi
+  if [ $# -eq 2 ]; then
+    echo "${TEST_DEVICEIDLE_WHITELIST:-user,com.google.android.gms,10123}"
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "appops" ] && [ "${2:-}" = "set" ] && [ "${TEST_APPOPS_FAIL:-0}" = "1" ]; then
+  exit 1
+fi
+if [ "${1:-}" = "appops" ] && [ "${2:-}" = "get" ]; then
+  _op="${@: -1}"
+  echo "  ${_op}: ${TEST_APPOPS_MODE:-ignore}"
+  exit 0
 fi
 exit 0
 STUB
@@ -360,12 +500,18 @@ printf 'mountify_mounts=0\n' > "$ADB/mountify/config.sh"
 check "mountify mode=0 refuses" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
 rm -rf "$ADB/mountify" "$ADB/modules/mountify"
 
-# 4d. meta-overlayfs (KernelSU v2 default)
+# 4d. meta-overlayfs (KernelSU v2/v3: single-dir delegates, dual-dir rejects -> stealth fallback)
 mkdir -p "$ADB/modules/meta-overlayfs"
 printf 'metamodule=1\n' > "$ADB/modules/meta-overlayfs/module.prop"
 : > "$ADB/modules/meta-overlayfs/metamount.sh"
 ln -sfn "$ADB/modules/meta-overlayfs" "$ADB/metamodule"
-check "meta-overlayfs delegates" "0:meta-overlayfs" "$(run_adb_check 'metamodule_will_mount; echo "$?:$METAMODULE_ID"')"
+check "meta-overlayfs single-dir delegates" "0:meta-overlayfs" "$(run_adb_check 'metamodule_will_mount; echo "$?:$METAMODULE_ID"')"
+: > "$ADB/modules/meta-overlayfs/modules.img"
+check "meta-overlayfs with modules.img rejects delegation (stealth fallback)" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+rm -f "$ADB/modules/meta-overlayfs/modules.img"
+check "meta-overlayfs without modules.img delegates again" 0 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+printf 'export MODULE_CONTENT_DIR="/data/adb/meta-overlayfs/mnt"\n' > "$ADB/modules/meta-overlayfs/metamount.sh"
+check "meta-overlayfs with MODULE_CONTENT_DIR in metamount.sh rejects delegation" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
 rm -rf "$ADB/modules/meta-overlayfs" "$ADB/metamodule"
 
 # 4e. framework_jar_conflicts
@@ -390,6 +536,7 @@ check "notif_set invokes pm grant" 1 "$(grep -Fq 'grant --user 0 com.example.sil
 check "notif_set off succeeds" 0 "$(notif_set com.example.chat off; echo $?)"
 check "notif_set rejects invalid state" 1 "$(notif_set com.example.chat invalid; echo $?)"
 check "notif_set rejects empty state" 1 "$(notif_set com.example.chat ""; echo $?)"
+: > "$TEST_PERM_DB"
 
 cat > "$WORK/mod/module.prop" <<'PROP'
 id=fcm_notification_fix
@@ -427,6 +574,7 @@ check "notif_set accepts explicit user arg" 0 "$(notif_set com.example.chat off 
 check "notif_set explicit user invoked pm revoke --user 999" 1 \
     "$(grep -Fq 'revoke --user 999 com.example.chat android.permission.POST_NOTIFICATIONS' "$TEST_PM_LOG" && echo 1 || echo 0)"
 check "notif_set rejects non-numeric user arg" 1 "$(notif_set com.example.chat on baduser; echo $?)"
+: > "$TEST_PERM_DB"
 
 # ── 5c. Phase 3: collect_diagnostics ─────────────────────────────────────────
 cat > "$WORK/ss.maps" <<'MAPS'
@@ -535,6 +683,111 @@ printf 'custom_key=keep_me\0\0\nanother_key=ok\n' > "$NUL_CONF"
 check "ensure_powerkeeper_backup succeeds on NUL-corrupted stock_settings.conf" 0 "$(ensure_powerkeeper_backup "$NUL_CONF"; echo $?)"
 check "stock_settings.conf has zero NUL bytes after repair" 0 "$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); print(d.count(b"\x00"))' "$NUL_CONF")"
 check "stock_settings.conf preserved existing keys after NUL repair" 1 "$(grep -Fqx 'custom_key=keep_me' "$NUL_CONF" && grep -Fqx 'another_key=ok' "$NUL_CONF" && grep -q '^powerkeeper_gms_control=' "$NUL_CONF" && echo 1 || echo 0)"
+
+# MIUI 14 Global safety: backup_powerkeeper_state returns 1 and writes NOTHING on exit-0 "No result found."
+PK_GLOBAL_CONF="$WORK/data/miui14_global_missing.conf"
+PK_GLOBAL_EXIST="$WORK/data/miui14_global_existing.conf"
+rm -f "$PK_GLOBAL_CONF" "$PK_GLOBAL_EXIST"
+printf 'keep_existing=1\n' > "$PK_GLOBAL_EXIST"
+export TEST_PK_GMS_RAW="No result found."
+backup_powerkeeper_state "$PK_GLOBAL_CONF"
+PK_GLOBAL_RC1=$?
+backup_powerkeeper_state "$PK_GLOBAL_EXIST"
+PK_GLOBAL_RC2=$?
+unset TEST_PK_GMS_RAW
+check "backup_powerkeeper_state returns 1 when content query exits 0 with 'No result found.'" 1 "$PK_GLOBAL_RC1"
+check "backup_powerkeeper_state creates/writes nothing on 'No result found.'" 0 "$([ -e "$PK_GLOBAL_CONF" ] && echo 1 || echo 0)"
+check "backup_powerkeeper_state returns 1 on existing conf when query has no value=" 1 "$PK_GLOBAL_RC2"
+check "backup_powerkeeper_state leaves existing conf untouched on 'No result found.'" "keep_existing=1" "$(cat "$PK_GLOBAL_EXIST")"
+
+# ── 5d. probe_unfold_provider & apply_unfold_policy state transitions ────────
+UNFOLD_CONF="$WORK/data/unfold_stock.conf"
+rm -f "$UNFOLD_CONF"
+
+export TEST_UNFOLD_PROVIDER=1
+export TEST_FOLD_IMPORTANCE=0
+check "probe_unfold_provider returns 0 when getFoldImportance returns foldImportance=0" 0 "$(probe_unfold_provider; echo $?)"
+export TEST_UNFOLD_PROVIDER=0
+check "probe_unfold_provider returns 1 when getFoldImportance returns empty" 1 "$(probe_unfold_provider; echo $?)"
+export TEST_UNFOLD_PROVIDER=fail
+check "probe_unfold_provider returns 1 when content call fails" 1 "$(probe_unfold_provider; echo $?)"
+
+export TEST_UNFOLD_PROVIDER=1
+export TEST_FOLD_IMPORTANCE=0
+
+# OFF -> OFF (no-op): ZERO content/settings calls and no backup created
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_SETTINGS_LOG"
+apply_unfold_policy "$UNFOLD_CONF" "OFF" "OFF" "" ""
+check "apply_unfold_policy OFF->OFF returns 0" 0 "$?"
+check "apply_unfold_policy OFF->OFF makes zero content calls" 0 "$(wc -l < "$TEST_CONTENT_LOG" | tr -cd '0-9')"
+check "apply_unfold_policy OFF->OFF makes zero settings calls" 0 "$(wc -l < "$TEST_SETTINGS_LOG" | tr -cd '0-9')"
+check "apply_unfold_policy OFF->OFF creates no backup file" 0 "$([ -e "$UNFOLD_CONF" ] && echo 1 || echo 0)"
+
+# OFF -> SELECTED: setFoldImportance foldImportance:i:1 and backs up unfold_imp:<pkg>=0
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_SETTINGS_LOG"
+apply_unfold_policy "$UNFOLD_CONF" "OFF" "SELECTED" "" "$(printf 'com.example.chat\ncom.example.mail')"
+check "apply_unfold_policy OFF->SELECTED returns 0" 0 "$?"
+check "apply_unfold_policy OFF->SELECTED sets foldImportance:i:1 for chat" 1 \
+    "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'package:s:com.example.chat' | grep -Fq 'foldImportance:i:1' && echo 1 || echo 0)"
+check "apply_unfold_policy OFF->SELECTED sets foldImportance:i:1 for mail" 1 \
+    "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'package:s:com.example.mail' | grep -Fq 'foldImportance:i:1' && echo 1 || echo 0)"
+check "apply_unfold_policy OFF->SELECTED backs up unfold_imp:com.example.chat=0" 1 \
+    "$(grep -Fqx 'unfold_imp:com.example.chat=0' "$UNFOLD_CONF" && echo 1 || echo 0)"
+check "apply_unfold_policy OFF->SELECTED backs up unfold_imp:com.example.mail=0" 1 \
+    "$(grep -Fqx 'unfold_imp:com.example.mail=0' "$UNFOLD_CONF" && echo 1 || echo 0)"
+check "apply_unfold_policy OFF->SELECTED does not touch settings" 0 "$(wc -l < "$TEST_SETTINGS_LOG" | tr -cd '0-9')"
+
+# SELECTED -> OFF: restores foldImportance:i:0 and removes backup entries
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_SETTINGS_LOG"
+apply_unfold_policy "$UNFOLD_CONF" "SELECTED" "OFF" "$(printf 'com.example.chat\ncom.example.mail')" ""
+check "apply_unfold_policy SELECTED->OFF returns 0" 0 "$?"
+check "apply_unfold_policy SELECTED->OFF restores foldImportance:i:0 for chat" 1 \
+    "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'package:s:com.example.chat' | grep -Fq 'foldImportance:i:0' && echo 1 || echo 0)"
+check "apply_unfold_policy SELECTED->OFF restores foldImportance:i:0 for mail" 1 \
+    "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'package:s:com.example.mail' | grep -Fq 'foldImportance:i:0' && echo 1 || echo 0)"
+check "apply_unfold_policy SELECTED->OFF removes all unfold_imp backups" 0 "$(grep -c '^unfold_imp:' "$UNFOLD_CONF" 2>/dev/null || true)"
+
+# OFF -> ALL: backs up unfold_user_fold=1 and sets user_fold=0
+settings put global user_fold 1
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_SETTINGS_LOG"
+apply_unfold_policy "$UNFOLD_CONF" "OFF" "ALL" "" ""
+check "apply_unfold_policy OFF->ALL returns 0" 0 "$?"
+check "apply_unfold_policy OFF->ALL backs up unfold_user_fold=1" 1 \
+    "$(grep -Fqx 'unfold_user_fold=1' "$UNFOLD_CONF" && echo 1 || echo 0)"
+check "apply_unfold_policy OFF->ALL sets global user_fold=0" "0" "$(settings get global user_fold)"
+
+# ALL -> OFF: restores user_fold=1 and removes unfold_user_fold backup
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_SETTINGS_LOG"
+apply_unfold_policy "$UNFOLD_CONF" "ALL" "OFF" "" ""
+check "apply_unfold_policy ALL->OFF returns 0" 0 "$?"
+check "apply_unfold_policy ALL->OFF restores global user_fold=1" "1" "$(settings get global user_fold)"
+check "apply_unfold_policy ALL->OFF removes unfold_user_fold backup" 0 "$(grep -c '^unfold_user_fold=' "$UNFOLD_CONF" 2>/dev/null || true)"
+
+# ALL -> SELECTED: restores user_fold=1, removes user_fold backup, AND sets foldImportance:i:1 for selected apps
+apply_unfold_policy "$UNFOLD_CONF" "OFF" "ALL" "" ""
+check "setup ALL state has user_fold=0" "0" "$(settings get global user_fold)"
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_SETTINGS_LOG"
+apply_unfold_policy "$UNFOLD_CONF" "ALL" "SELECTED" "" "$(printf 'com.example.chat\ncom.example.mail')"
+check "apply_unfold_policy ALL->SELECTED returns 0" 0 "$?"
+check "apply_unfold_policy ALL->SELECTED restores global user_fold=1" "1" "$(settings get global user_fold)"
+check "apply_unfold_policy ALL->SELECTED removes unfold_user_fold backup" 0 "$(grep -c '^unfold_user_fold=' "$UNFOLD_CONF" 2>/dev/null || true)"
+check "apply_unfold_policy ALL->SELECTED sets foldImportance:i:1 for chat" 1 \
+    "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'package:s:com.example.chat' | grep -Fq 'foldImportance:i:1' && echo 1 || echo 0)"
+check "apply_unfold_policy ALL->SELECTED sets foldImportance:i:1 for mail" 1 \
+    "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'package:s:com.example.mail' | grep -Fq 'foldImportance:i:1' && echo 1 || echo 0)"
+check "apply_unfold_policy ALL->SELECTED backs up unfold_imp:com.example.chat=0" 1 \
+    "$(grep -Fqx 'unfold_imp:com.example.chat=0' "$UNFOLD_CONF" && echo 1 || echo 0)"
+check "apply_unfold_policy ALL->SELECTED backs up unfold_imp:com.example.mail=0" 1 \
+    "$(grep -Fqx 'unfold_imp:com.example.mail=0' "$UNFOLD_CONF" && echo 1 || echo 0)"
+
+unset TEST_UNFOLD_PROVIDER TEST_FOLD_IMPORTANCE
+settings delete global user_fold
 
 # post-fs-data.sh rollback_mounts (HONEST test: rom.fingerprint matches, >1MB jars, services.jar mounts, miui fails -> rollback_mounts!)
 PFD_MOD="$WORK/pfd_mod"
@@ -717,11 +970,11 @@ BIG_RES="$(printf '%s' "$BIG_PAYLOAD" | sh "$EXEC_MOD/webroot/cgi-bin/exec" save
 check "exec save_config handles 255 packages via stdin with spaced JSON" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$BIG_RES" 2>/dev/null; echo $?)"
 check "exec save_config persisted all 255 bulk packages" 255 "$(grep -Ec '^com\.bulk\.app[0-9]+$' "$WORK/data/fcm_wake.conf")"
 
-# Removing com.unfold.two from unfold_packages must call setFold canFold:b:true for it
+# Removing com.unfold.two from unfold_packages must call setFoldImportance foldImportance:i:0 for it
 : > "$TEST_CONTENT_LOG"
 UNFOLD_REM="$(printf '%s' '{"mode":"WHITELIST","packages":["com.bulk.app0"],"unfold_mode":"SELECTED","unfold_packages":["com.unfold.one"]}' | sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config)"
 check "exec save_config removing unfold pkg returns ok" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$UNFOLD_REM" 2>/dev/null; echo $?)"
-check "exec save_config restores setFold canFold:b:true for removed pkg" 1 "$(grep -F 'setFold' "$TEST_CONTENT_LOG" | grep -F 'com.unfold.two' | grep -Fq 'canFold:b:true' && echo 1 || echo 0)"
+check "exec save_config restores setFoldImportance foldImportance:i:0 for removed pkg" 1 "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'com.unfold.two' | grep -Fq 'foldImportance:i:0' && echo 1 || echo 0)"
 
 # Uppercase PowerKeeper value=FALSE must be normalized to lowercase "false"
 TEST_PK_GMS_VAL="FALSE"
@@ -801,6 +1054,1026 @@ cp "$DIR/module/webroot/cgi-bin/exec" "$EXEC_NOREPATCH/webroot/cgi-bin/exec"
 chmod 0755 "$EXEC_NOREPATCH/webroot/cgi-bin/exec"
 NOREPATCH_JSON="$(sh "$EXEC_NOREPATCH/webroot/cgi-bin/exec" repatch_status)"
 check "exec repatch_status returns state=unknown (never ok) when repatch.sh missing" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["state"]=="unknown"' "$NOREPATCH_JSON" 2>/dev/null; echo $?)"
+
+# ── 7d. CGI under LC_ALL=tr_TR.UTF-8: unfold_backend, whitelist case, json_escape ─
+EXEC_TR="$WORK/exec_tr"
+EXEC_TR_DATA="$WORK/exec_tr_data"
+mkdir -p "$EXEC_TR/webroot/cgi-bin" "$EXEC_TR_DATA"
+sed "s|/system_ext/framework/miui-services.jar|$WORK/nonexistent_tr_miui.jar|g" "$DIR/module/common.sh" > "$EXEC_TR/common.sh"
+cp "$DIR/module/webroot/cgi-bin/exec" "$EXEC_TR/webroot/cgi-bin/exec"
+chmod 0755 "$EXEC_TR/webroot/cgi-bin/exec"
+printf '{"strategy":"HyperOS4","sdk":37,"vectors":{"v21":{"status":"skip","note":"SystemUI provider"}}}\n' > "$EXEC_TR/patch_report.json"
+cat > "$EXEC_TR/repatch.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "state=ok"
+echo "current=OS4.0.1.0"
+echo "stored=OS4.0.1.0"
+echo "active=yes"
+echo "conflicts="
+printf 'last=C:\\new\\path "quotes" end\\\n'
+EOF
+chmod 0755 "$EXEC_TR/repatch.sh"
+
+# status: unfold_backend="systemui" + v21_active=true when getFoldImportance returns foldImportance=0
+TR_ST_SYSUI="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=1 TEST_FOLD_IMPORTANCE=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status under tr_TR.UTF-8 reports unfold_backend=systemui & v21_active=true when provider works" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="systemui" and d["v21_active"] is True' "$TR_ST_SYSUI" 2>/dev/null; echo $?)"
+
+# status: unfold_backend="none" + v21_active=false when content fails or returns empty
+TR_ST_FAIL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=fail sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status under tr_TR.UTF-8 reports unfold_backend=none & v21_active=false when content fails" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="none" and d["v21_active"] is False' "$TR_ST_FAIL" 2>/dev/null; echo $?)"
+
+TR_ST_EMPTY="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status under tr_TR.UTF-8 reports unfold_backend=none & v21_active=false when content returns empty" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="none" and d["v21_active"] is False' "$TR_ST_EMPTY" 2>/dev/null; echo $?)"
+
+# save_config: lowercase "whitelist" / "blacklist" under LC_ALL=tr_TR.UTF-8 never turns i -> İ (WHİTELİST -> ALL)
+TR_SAVE_WL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" save_config '{"mode":"whitelist","packages":["com.example.chat"],"keep_mode":"selected","unfold_mode":"off"}')"
+check "exec save_config lowercase whitelist under tr_TR.UTF-8 returns ok" 0 \
+    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$TR_SAVE_WL" 2>/dev/null; echo $?)"
+check "exec save_config under tr_TR.UTF-8 persists MODE=WHITELIST (not WHİTELİST->ALL)" 1 \
+    "$(grep -Fqx 'MODE=WHITELIST' "$EXEC_TR_DATA/fcm_wake.conf" && echo 1 || echo 0)"
+TR_ST_WL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status under tr_TR.UTF-8 reads back mode=WHITELIST" 0 \
+    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["mode"]=="WHITELIST"' "$TR_ST_WL" 2>/dev/null; echo $?)"
+
+TR_SAVE_BL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" save_config '{"mode":"blacklist","packages":["com.spam.app"]}')"
+check "exec save_config lowercase blacklist under tr_TR.UTF-8 returns ok" 0 \
+    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$TR_SAVE_BL" 2>/dev/null; echo $?)"
+check "exec save_config under tr_TR.UTF-8 persists MODE=BLACKLIST" 1 \
+    "$(grep -Fqx 'MODE=BLACKLIST' "$EXEC_TR_DATA/fcm_wake.conf" && echo 1 || echo 0)"
+
+# json_escape: literal backslashes (\, \n, \", trailing \) doubled to \\ and produce valid JSON
+JE_RAW="$(LC_ALL=tr_TR.UTF-8 sh -c 'eval "$(sed -n "/^json_escape()/,/^}/p" "$1")"; json_escape "$2"' _ "$EXEC_TR/webroot/cgi-bin/exec" 'a\b\"c\')"
+check "json_escape under tr_TR.UTF-8 escapes backslashes to \\\\ and quotes to \\\"" 'a\\b\\\"c\\' "$JE_RAW"
+check "json_escape output parses as valid JSON and round-trips exact backslashes" 0 \
+    "$(python3 -c 'import json,sys; assert json.loads("\"" + sys.argv[1] + "\"") == "a\\b\\\"c\\"' "$JE_RAW" 2>/dev/null; echo $?)"
+
+TR_RSTAT="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" repatch_status)"
+check "exec repatch_status under tr_TR.UTF-8 escapes literal backslashes & trailing backslash into valid JSON" 0 \
+    "$(python3 -c '
+import json, sys
+raw = sys.argv[1]
+assert "C:\\\\new\\\\path" in raw and "end\\\\\"" in raw, repr(raw)
+d = json.loads(raw)
+assert d["status"] == "ok"
+last_val = d["last"]
+assert last_val == "C:\\new\\path \"quotes\" end\\", repr(last_val)
+' "$TR_RSTAT" 2>/dev/null; echo $?)"
+
+# ── 7e. Red-Team #184 Shell/Boot/Mount/OTA/Uninstall Regressions ─────────────
+
+# (1) KRİTİK #1: content_op_ok & Android `content` exit-0 Java exception detection
+check "content_op_ok rejects exit-0 IllegalStateException" 1 "$(content_op_ok 0 "java.lang.IllegalStateException: Could not find provider"; echo $?)"
+check "content_op_ok rejects exit-0 SecurityException" 1 "$(content_op_ok 0 "java.lang.SecurityException: Permission Denial"; echo $?)"
+check "content_op_ok rejects exit-0 Error while accessing provider" 1 "$(content_op_ok 0 "Error while accessing provider:statusbar.notification"; echo $?)"
+check "content_op_ok rejects exit-0 Unknown method" 1 "$(content_op_ok 0 "Unknown method: setFoldImportance"; echo $?)"
+check "content_op_ok rejects empty output when Result: required" 1 "$(content_op_ok 0 "" 'Result:'; echo $?)"
+check "content_op_ok accepts valid Result: Bundle[{}]" 0 "$(content_op_ok 0 "Result: Bundle[{}]" 'Result:'; echo $?)"
+
+PK_ERR_CONF="$WORK/data/pk_exit0_err.conf"
+printf 'powerkeeper_gms_control=true\npowerkeeper_user:com.google.android.gms:exists=0\npowerkeeper_user:com.android.vending:exists=0\n' > "$PK_ERR_CONF"
+ROM_REGION=cn TEST_CONTENT_EXIT0_ERR=1 disarm_powerkeeper_gms "$PK_ERR_CONF" require-backup
+check "disarm_powerkeeper_gms returns 1 on exit-0 provider exception (CN ROM)" 1 "$?"
+TEST_CONTENT_EXIT0_ERR=1 restore_powerkeeper_state "$PK_ERR_CONF"
+check "restore_powerkeeper_state returns 1 on exit-0 provider exception" 1 "$?"
+TEST_CONTENT_EXIT0_ERR=1 set_pkg_fold_importance "com.example.chat" 1
+check "set_pkg_fold_importance returns 1 on exit-0 provider exception" 1 "$?"
+TEST_CONTENT_EXIT0_ERR=1 read_pkg_fold_importance "com.example.chat" >/dev/null
+check "read_pkg_fold_importance returns 1 on exit-0 provider exception" 1 "$?"
+
+# (2) YÜKSEK #4: read_pkg_fold_importance never fabricates 0 on failure + restore_* keeps backup on failure
+UNFOLD_ERR_CONF="$WORK/data/unfold_err.conf"
+rm -f "$UNFOLD_ERR_CONF"
+RPI_OUT="$(TEST_UNFOLD_PROVIDER=0 read_pkg_fold_importance com.example.chat)"
+RPI_RC=$?
+check "read_pkg_fold_importance returns 1 when provider returns empty" 1 "$RPI_RC"
+check "read_pkg_fold_importance prints empty (not 0) on failure" "" "$RPI_OUT"
+TEST_UNFOLD_PROVIDER=0 backup_unfold_pkg_importance "$UNFOLD_ERR_CONF" com.example.chat
+check "backup_unfold_pkg_importance returns 1 when provider fails" 1 "$?"
+check "backup_unfold_pkg_importance writes nothing on provider failure" 0 "$([ -e "$UNFOLD_ERR_CONF" ] && echo 1 || echo 0)"
+
+# Non-zero stock foldImportance (-1) is backed up accurately and preserved when restore fails
+export TEST_UNFOLD_PROVIDER=1
+export TEST_FOLD_IMPORTANCE=-1
+backup_unfold_pkg_importance "$UNFOLD_ERR_CONF" com.example.chat
+check "backup_unfold_pkg_importance records non-zero stock value (-1)" 1 "$(grep -Fqx 'unfold_imp:com.example.chat=-1' "$UNFOLD_ERR_CONF" && echo 1 || echo 0)"
+TEST_CONTENT_EXIT0_ERR=1 restore_unfold_pkg_importance "$UNFOLD_ERR_CONF" com.example.chat
+check "restore_unfold_pkg_importance returns 1 when setFoldImportance fails" 1 "$?"
+check "restore_unfold_pkg_importance preserves backup record on failure" 1 "$(grep -Fqx 'unfold_imp:com.example.chat=-1' "$UNFOLD_ERR_CONF" && echo 1 || echo 0)"
+: > "$TEST_CONTENT_LOG"
+restore_unfold_pkg_importance "$UNFOLD_ERR_CONF" com.example.chat
+check "restore_unfold_pkg_importance succeeds and restores -1 when provider recovers" 0 "$?"
+check "restore_unfold_pkg_importance sent foldImportance:i:-1" 1 "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -Fq 'foldImportance:i:-1' && echo 1 || echo 0)"
+check "restore_unfold_pkg_importance removes backup only after success" 0 "$(grep -Fc 'unfold_imp:com.example.chat=' "$UNFOLD_ERR_CONF")"
+unset TEST_UNFOLD_PROVIDER TEST_FOLD_IMPORTANCE
+
+printf 'unfold_user_fold=1\n' > "$UNFOLD_ERR_CONF"
+TEST_SETTINGS_FAIL_PUT=1 restore_unfold_user_fold "$UNFOLD_ERR_CONF"
+check "restore_unfold_user_fold returns 1 when settings put fails" 1 "$?"
+check "restore_unfold_user_fold preserves unfold_user_fold backup on failure" 1 "$(grep -Fqx 'unfold_user_fold=1' "$UNFOLD_ERR_CONF" && echo 1 || echo 0)"
+
+FSI_ERR_CONF="$WORK/data/fsi_err.conf"
+printf 'keep=1\0\0\n' > "$FSI_ERR_CONF"
+TEST_APPOPS_MODE="ignore" apply_fsi_appops "$FSI_ERR_CONF" "com.example.voip" 999
+check "apply_fsi_appops 3-arg Dual Apps records 999:pkg key atomically" 1 "$(grep -Fqx 'fsi_appop:999:com.example.voip:10021=ignore' "$FSI_ERR_CONF" && echo 1 || echo 0)"
+check "backup_fsi_appops cleans NUL bytes atomically" 0 "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().count(b"\x00"))' "$FSI_ERR_CONF")"
+TEST_APPOPS_FAIL=1 restore_fsi_appops "$FSI_ERR_CONF" "com.example.voip" "" 999
+check "restore_fsi_appops returns 1 when cmd appops set fails" 1 "$?"
+check "restore_fsi_appops preserves backup entries on failure" 3 "$(grep -Fc 'fsi_appop:999:com.example.voip:' "$FSI_ERR_CONF")"
+restore_fsi_appops "$FSI_ERR_CONF" "com.example.voip" "" 999
+check "restore_fsi_appops succeeds and cleans 999:pkg entries on recovery" 0 "$?"
+check "restore_fsi_appops dropped 999:pkg entries after success" 0 "$(grep -Fc 'fsi_appop:999:com.example.voip:' "$FSI_ERR_CONF")"
+
+# (3) YÜKSEK #5: BusyBox ASH_STANDALONE=1 ps failure falls back to /proc cmdline & ps -o pid,args
+FAKE_PROC="$WORK/fake_proc"
+mkdir -p "$FAKE_PROC/4242" "$FAKE_PROC/9999"
+printf 'com.google.android.gms:persistent\0' > "$FAKE_PROC/4242/cmdline"
+printf 'com.google.android.gmsfake\0' > "$FAKE_PROC/9999/cmdline"
+TEST_GREEZER_DUMP="$(printf 'Frozen processes: [4242]\n')"
+DIAG_BB_PROC="$(TEST_PS_MODE=busybox_fail DIAG_PROC_ROOT="$FAKE_PROC" DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "BusyBox ps failure falls back to /proc/[pid]/cmdline and detects frozen GMS PID" "monitored" "$(printf '%s\n' "$DIAG_BB_PROC" | grep '^gms_greezer=' | cut -d= -f2)"
+TEST_GREEZER_DUMP="$(printf 'Frozen processes: [9999]\n')"
+DIAG_BB_NOFP="$(TEST_PS_MODE=busybox_fail DIAG_PROC_ROOT="$FAKE_PROC" DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "/proc cmdline fallback rejects com.google.android.gmsfake false positive" "unknown" "$(printf '%s\n' "$DIAG_BB_NOFP" | grep '^gms_greezer=' | cut -d= -f2)"
+TEST_GREEZER_DUMP="$(printf 'Frozen processes: [4242]\n')"
+DIAG_BB_PS="$(TEST_PS_MODE=busybox_ok TEST_PS_OUTPUT="$(printf 'PID ARGS\n4242 com.google.android.gms:persistent\n')" DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "BusyBox ps -o pid,args fallback detects frozen GMS PID" "monitored" "$(printf '%s\n' "$DIAG_BB_PS" | grep '^gms_greezer=' | cut -d= -f2)"
+TEST_GREEZER_DUMP=""
+
+# (4) YÜKSEK #6: Background subshell lock PID is real subshell PID (not dead parent $$)
+SUB_LOCK="$WORK/data/subshell_real_pid.lock"
+rm -rf "$SUB_LOCK"
+for _lock_sh in sh dash bash; do
+    command -v "$_lock_sh" >/dev/null 2>&1 || continue
+    rm -rf "$SUB_LOCK"
+    _PARENT_PID="$("$_lock_sh" -c '
+        . "$1"
+        echo "$$"
+        (
+            acquire_file_lock "$2" 5 || exit 1
+            sleep 2
+            release_file_lock "$2"
+        ) </dev/null >/dev/null 2>&1 &
+    ' _ "$DIR/module/common.sh" "$SUB_LOCK")"
+    _lw=0
+    while [ ! -f "$SUB_LOCK/pid" ] && [ "$_lw" -lt 20 ]; do
+        sleep 0.1
+        _lw=$((_lw + 1))
+    done
+    _LOCK_HOLDER_PID="$(cat "$SUB_LOCK/pid" 2>/dev/null | tr -cd '0-9')"
+    check "acquire_file_lock in $_lock_sh background subshell records real PID (not dead parent $$)" 1 \
+        "$([ -n "$_LOCK_HOLDER_PID" ] && [ "$_LOCK_HOLDER_PID" != "$_PARENT_PID" ] && kill -0 "$_LOCK_HOLDER_PID" 2>/dev/null && echo 1 || echo 0)"
+    acquire_file_lock "$SUB_LOCK" 2
+    check "concurrent acquire_file_lock cannot steal active $_lock_sh subshell lock" 1 "$?"
+    _lw=0
+    while [ -d "$SUB_LOCK" ] && [ "$_lw" -lt 40 ]; do
+        sleep 0.1
+        _lw=$((_lw + 1))
+    done
+    check "active $_lock_sh subshell releases its own lock cleanly" 0 "$([ -d "$SUB_LOCK" ] && echo 1 || echo 0)"
+done
+
+# (5) KRİTİK #2 + YÜKSEK #7: service.sh refuses defaults on backup failure & does not block Direct Boot
+SVC_MOD="$WORK/svc_mod"
+mkdir -p "$SVC_MOD"
+cp "$DIR/module/common.sh" "$SVC_MOD/common.sh"
+sed -e "s|/data/system/fcm_wake.conf|$WORK/svc_wake.conf|g" \
+    -e "s|/data/system/fcm_pk_boot.conf|$WORK/svc_pk_boot.conf|g" \
+    -e "s|/data/adb|$WORK/svc_adb|g" \
+    "$DIR/module/service.sh" > "$SVC_MOD/service.sh"
+chmod 0755 "$SVC_MOD/service.sh"
+: > "$TEST_SETTINGS_DB"
+: > "$TEST_SETTINGS_LOG"
+settings put secure notification_animation_style stock_custom
+: > "$TEST_SETTINGS_LOG"
+(
+    export TEST_SETTINGS_FAIL_GET=1
+    export TEST_CE_AVAILABLE="false"
+    export XNF_PK_FAST_TRIES=1 XNF_PK_FAST_SLEEP=0 XNF_PK_SLOW_TRIES=0 XNF_PK_SLOW_SLEEP=0 XNF_PK_PASS_DELAYS=0
+    export XNF_SYNC_INIT_SLEEP=0 XNF_SYNC_FAST_TRIES=1 XNF_SYNC_FAST_SLEEP=0 XNF_SYNC_SLOW_TRIES=0 XNF_SYNC_SLOW_SLEEP=0
+    export XNF_CARD_SLEEP=0
+    sh "$SVC_MOD/service.sh" >/dev/null 2>&1
+    sleep 0.2
+)
+check "service.sh does not create .defaults_applied when stock backup fails" 0 "$([ -e "$SVC_MOD/.defaults_applied" ] && echo 1 || echo 0)"
+check "service.sh does not overwrite 9 settings when stock backup fails" 0 "$(grep -Ec '^put ' "$TEST_SETTINGS_LOG" || true)"
+check "service.sh preserves stock setting value when backup fails" "stock_custom" "$(settings get secure notification_animation_style)"
+
+# (6) KRİTİK #1 + KRİTİK #2 + YÜKSEK #3 + YÜKSEK #7: restore-on-boot.sh end-to-end
+ROB_DIR="$WORK/rob_test"
+mkdir -p "$ROB_DIR"
+# 6a. PowerKeeper-only backup (uninstalled before first boot): NEVER delete 9 stock settings or touch GMS
+: > "$TEST_SETTINGS_DB"
+: > "$TEST_SETTINGS_LOG"
+: > "$TEST_CMD_LOG"
+settings put secure notification_animation_style user_stock_anim
+settings put system wake_up_for_notification 1
+: > "$TEST_SETTINGS_LOG"
+ROB_CONF="$ROB_DIR/restore.conf"
+ROB_ATT="$ROB_DIR/restore.attempts"
+ROB_SCR="$ROB_DIR/restore.sh"
+ROB_SND="$ROB_DIR/sound.json"
+printf 'powerkeeper_gms_control=true\npowerkeeper_user:com.google.android.gms:exists=0\npowerkeeper_user:com.android.vending:exists=0\n' > "$ROB_CONF"
+: > "$ROB_SCR"
+(
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh succeeds on PowerKeeper-only backup" 0 "$?"
+check "restore-on-boot.sh does NOT delete stock 9 settings when no settings backup exists" "user_stock_anim" "$(settings get secure notification_animation_style)"
+check "restore-on-boot.sh does NOT strip GMS Doze whitelist without gms_user_whitelisted=0" 0 "$(grep -Fc 'deviceidle whitelist -com.google.android.gms' "$TEST_CMD_LOG")"
+check "restore-on-boot.sh does NOT reset GMS AppOps without gms_appop:* backup" 0 "$(grep -Fc 'appops set com.google.android.gms' "$TEST_CMD_LOG")"
+
+# 6b. Sound backup *_sys / *_glob namespace separation + legacy fallback
+: > "$TEST_SETTINGS_DB"
+: > "$TEST_SETTINGS_LOG"
+settings put global obtain_mute_when_off_body 0
+settings put system obtain_mute_when_off_body 0
+settings put system notification_cooldown_enabled 0
+settings put global notification_cooldown_enabled 0
+: > "$ROB_CONF"
+: > "$ROB_SCR"
+printf '{"rnm_mute":"5000","rnm_seq_time":"null","rnm_seq_num":"null","cooldown_en":"1","cooldown_en_sys":"1","cooldown_en_glob":"null","cooldown_all":"null","cooldown_all_sys":"null","cooldown_all_glob":"null","cooldown_vib":"null","cooldown_vib_sys":"null","cooldown_vib_glob":"null","mute_off_body":"1","mute_off_body_sys":"null","mute_off_body_glob":"1"}\n' > "$ROB_SND"
+(
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh restores global obtain_mute_when_off_body=1" "1" "$(settings get global obtain_mute_when_off_body)"
+check "restore-on-boot.sh does NOT leak obtain_mute_when_off_body=1 into system namespace" "null" "$(settings get system obtain_mute_when_off_body)"
+check "restore-on-boot.sh restores system notification_cooldown_enabled=1" "1" "$(settings get system notification_cooldown_enabled)"
+check "restore-on-boot.sh does NOT leak notification_cooldown_enabled=1 into global namespace" "null" "$(settings get global notification_cooldown_enabled)"
+
+# Legacy single-key sound backup compatibility
+: > "$TEST_SETTINGS_DB"
+: > "$ROB_CONF"
+: > "$ROB_SCR"
+printf '{"rnm_mute":"3000","rnm_seq_time":"null","rnm_seq_num":"null","cooldown_en":"1","cooldown_all":"null","cooldown_vib":"null","mute_off_body":"1"}\n' > "$ROB_SND"
+(
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh legacy single-key sound backup restores global mute_off_body=1" "1" "$(settings get global obtain_mute_when_off_body)"
+check "restore-on-boot.sh legacy single-key sound backup does NOT leak mute_off_body=1 into system" "null" "$(settings get system obtain_mute_when_off_body)"
+
+# 6c. Exit-0 provider exception on PowerKeeper / Unfold triggers RESTORE_FAILED=1 & preserves restore artifacts
+rm -f "$ROB_ATT" "$ROB_SND"
+printf 'unfold_imp:com.example.chat=-1\npowerkeeper_gms_control=true\npowerkeeper_user:com.google.android.gms:exists=0\n' > "$ROB_CONF"
+: > "$ROB_SCR"
+(
+    export TEST_CONTENT_EXIT0_ERR=1
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0
+    export XNF_PK_RETRIES=2 XNF_UNFOLD_RETRIES=2 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh exits 1 on exit-0 provider exception (Unfold + PowerKeeper)" 1 "$?"
+check "restore-on-boot.sh records attempt=1 in RESTORE_ATTEMPTS" "1" "$(cat "$ROB_ATT" 2>/dev/null | tr -cd '0-9')"
+check "restore-on-boot.sh keeps RESTORE_CONF & RESTORE_SCRIPT for next boot retry" 1 "$([ -f "$ROB_CONF" ] && [ -f "$ROB_SCR" ] && echo 1 || echo 0)"
+
+# Unfold-only failure must NOT be masked by succeeding PowerKeeper restore
+rm -f "$ROB_ATT"
+printf 'unfold_imp:com.example.chat=1\npowerkeeper_gms_control=true\npowerkeeper_user:com.google.android.gms:exists=0\n' > "$ROB_CONF"
+: > "$ROB_SCR"
+(
+    export TEST_CONTENT_FAIL_UNFOLD=1
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0
+    export XNF_PK_RETRIES=1 XNF_UNFOLD_RETRIES=2 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh preserves Unfold RESTORE_FAILED=1 even when PowerKeeper succeeds" 1 "$?"
+check "restore-on-boot.sh keeps RESTORE_CONF when Unfold fails" 1 "$([ -f "$ROB_CONF" ] && echo 1 || echo 0)"
+
+# 6d. Direct Boot locked CE exits 0 without burning RESTORE_ATTEMPTS budget
+rm -f "$ROB_ATT"
+(
+    export TEST_CE_AVAILABLE="false"
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=1 XNF_CE_SLOW_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh Direct Boot locked CE exits 0 cleanly" 0 "$?"
+check "restore-on-boot.sh Direct Boot locked CE does not burn RESTORE_ATTEMPTS" 0 "$([ -e "$ROB_ATT" ] && echo 1 || echo 0)"
+check "restore-on-boot.sh Direct Boot locked CE preserves RESTORE_CONF" 1 "$([ -f "$ROB_CONF" ] && echo 1 || echo 0)"
+
+# (7) ORTA #9: uninstall.sh cleans all lock/tmp residue, restores fsi_appop without fcm_wake.conf, never forces gms_control=true
+UNIN_MOD="$WORK/unin_mod"
+UNIN_DS="$WORK/unin_data_sys"
+UNIN_ADB="$WORK/unin_adb"
+mkdir -p "$UNIN_MOD" "$UNIN_DS/fcm_wake.conf.lock" "$UNIN_DS/fcm_sync.lock" "$UNIN_DS/fcm_synced_channels.txt.lock" "$UNIN_DS/fcm_sound.lock.d.stale.123" "$UNIN_ADB/service.d"
+: > "$UNIN_DS/fcm_sync_ok.tmp.42"
+: > "$UNIN_DS/fcm_synced_channels.txt.tmp.42"
+cp "$DIR/module/common.sh" "$UNIN_MOD/common.sh"
+cp "$DIR/module/restore-on-boot.sh" "$UNIN_MOD/restore-on-boot.sh"
+# Deliberately NO fcm_wake.conf, stock gms_control=false, and fsi_appop backup present
+cat > "$UNIN_MOD/stock_settings.conf" <<'EOF'
+powerkeeper_gms_control=false
+powerkeeper_user:com.google.android.gms:exists=0
+fsi_appop:com.example.voip:USE_FULL_SCREEN_INTENT=default
+fsi_appop:com.example.voip:10020=allow
+fsi_appop:com.example.voip:10021=ignore
+EOF
+sed -e "s|/data/system|$UNIN_DS|g" \
+    -e "s|/data/adb|$UNIN_ADB|g" \
+    -e "s|/data/dalvik-cache|$WORK/unin_dc|g" \
+    -e "s|/data/local/tmp|$WORK/unin_tmp|g" \
+    "$DIR/module/uninstall.sh" > "$UNIN_MOD/uninstall.sh"
+chmod 0755 "$UNIN_MOD/uninstall.sh"
+: > "$TEST_CONTENT_LOG"
+: > "$TEST_CMD_LOG"
+(
+    export TEST_CONTENT_EXIT0_ERR=1
+    sh "$UNIN_MOD/uninstall.sh" >/dev/null 2>&1
+)
+check "uninstall.sh succeeds" 0 "$?"
+check "uninstall.sh removes all fcm_*.lock* and fcm_sync_ok.tmp.* residue" 0 \
+    "$(ls -d "$UNIN_DS"/fcm_*.lock* "$UNIN_DS"/fcm_sync_ok.tmp.* "$UNIN_DS"/fcm_synced_channels.txt.tmp.* 2>/dev/null | wc -l | tr -cd '0-9')"
+check "uninstall.sh restores FSI AppOps from stock_settings.conf even without fcm_wake.conf" 1 \
+    "$(grep -Fq 'appops set com.example.voip 10021 ignore' "$TEST_CMD_LOG" && echo 1 || echo 0)"
+check "uninstall.sh stages fsi_pkg:com.example.voip into RESTORE_CONF without fcm_wake.conf" 1 \
+    "$(grep -Fqx 'fsi_pkg:com.example.voip' "$UNIN_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
+check "uninstall.sh NEVER writes hardcoded value:s:true when stock powerkeeper_gms_control=false fails" 0 \
+    "$(grep -Fc 'value:s:true' "$TEST_CONTENT_LOG")"
+
+# (8) YÜKSEK #8 + ORTA #10: hybrid_mount global ignore/blacklist, meta-overlayfs dual-dir & symlink, /system/system_ext AOT, repatch.sh safety
+mkdir -p "$ADB/modules/hybrid_mount" "$ADB/hybrid-mount"
+printf 'metamodule=1\n' > "$ADB/modules/hybrid_mount/module.prop"
+: > "$ADB/modules/hybrid_mount/metamount.sh"
+ln -sfn "$ADB/modules/hybrid_mount" "$ADB/metamodule"
+printf 'default_mode = "ignore"\n' > "$ADB/hybrid-mount/config.toml"
+check "Hybrid Mount top-level default_mode=ignore refuses delegation" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+cat > "$ADB/hybrid-mount/config.toml" <<'TOML'
+default_mode = "ignore"
+[rules.fcm_notification_fix]
+mode = "overlay"
+TOML
+check "Hybrid Mount per-module mode=overlay overrides global default_mode=ignore" 0 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+printf '# "fcm_notification_fix"\n' > "$ADB/hybrid-mount/module_blacklist.toml"
+check "Hybrid Mount ignores commented entry in module_blacklist.toml" 0 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+printf 'blacklist = ["fcm_notification_fix"]\n' > "$ADB/hybrid-mount/module_blacklist.toml"
+check "Hybrid Mount respects module_blacklist.toml" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+rm -rf "$ADB/hybrid-mount" "$ADB/modules/hybrid_mount" "$ADB/metamodule"
+
+mkdir -p "$ADB/modules/meta-overlayfs" "$ADB/meta-overlayfs"
+printf 'metamodule=1\n' > "$ADB/modules/meta-overlayfs/module.prop"
+printf '#!/system/bin/sh\nexec "$MODDIR/meta-overlayfs"\n' > "$ADB/modules/meta-overlayfs/metamount.sh"
+ln -sfn "$ADB/modules/meta-overlayfs" "$ADB/metamodule"
+: > "$ADB/meta-overlayfs/modules.img"
+check "meta-overlayfs rejects external /data/adb/meta-overlayfs/modules.img" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+rm -f "$ADB/meta-overlayfs/modules.img"
+printf 'mount modules.img\n' > "$ADB/modules/meta-overlayfs/metainstall.sh"
+check "meta-overlayfs rejects modules.img reference in metainstall.sh" 1 "$(run_adb_check 'metamodule_will_mount; echo $?')"
+rm -rf "$ADB/meta-overlayfs" "$ADB/modules/meta-overlayfs" "$ADB/metamodule"
+
+# Symlink /system/system_ext canonicalization in jar_to_system_oat_base & stage_system_aot_overlay
+SYM_ROOT="$WORK/sym_oat_root"
+SYM_MOD="$WORK/sym_oat_mod"
+mkdir -p "$SYM_ROOT/system" "$SYM_ROOT/system_ext/framework/oat/arm64" "$SYM_MOD/cache/arm64"
+ln -sfn ../system_ext "$SYM_ROOT/system/system_ext"
+check "jar_to_system_oat_base canonicalizes symlinked /system/system_ext" "/system_ext/framework/oat/arm64/miui-services" \
+    "$(SYSTEM_OAT_ROOT_PREFIX="$SYM_ROOT" jar_to_system_oat_base /system/system_ext/framework/miui-services.jar arm64)"
+printf 'odex\n' > "$SYM_MOD/cache/arm64/miui.dex"
+printf 'vdex\n' > "$SYM_MOD/cache/arm64/miui.vdex"
+printf 'miui.dex\nmiui.vdex\n' > "$SYM_MOD/cache/arm64/$AOT_CACHE_MANIFEST"
+printf 'miui.dex|/system/system_ext/framework/oat/arm64/miui-services.odex\nmiui.vdex|/system/system_ext/framework/oat/arm64/miui-services.vdex\n' > "$SYM_MOD/cache/arm64/$AOT_SYS_MAP"
+SYM_STAGED="$(SYSTEM_OAT_ROOT_PREFIX="$SYM_ROOT" stage_system_aot_overlay "$SYM_MOD" arm64 hybrid_mount)"
+check "stage_system_aot_overlay stages symlinked /system/system_ext miui-services pair" 2 "$SYM_STAGED"
+check "staged symlinked miui-services.odex lands under system/system_ext/..." 1 \
+    "$([ -s "$SYM_MOD/system/system_ext/framework/oat/arm64/miui-services.odex" ] && echo 1 || echo 0)"
+
+# post-fs-data.sh meta-overlayfs top-level system_ext symlink + partial AOT cleanup (core_ok=0)
+MO_MOD="$WORK/mo_pfd_mod"
+MO_ADB="$WORK/mo_pfd_adb"
+MO_DC="$WORK/mo_pfd_dc"
+mkdir -p "$MO_MOD/framework" "$MO_MOD/cache/arm64" "$MO_ADB/modules/meta-overlayfs" "$MO_DC/arm64"
+printf 'metamodule=1\n' > "$MO_ADB/modules/meta-overlayfs/module.prop"
+: > "$MO_ADB/modules/meta-overlayfs/metamount.sh"
+ln -sfn "$MO_ADB/modules/meta-overlayfs" "$MO_ADB/metamodule"
+printf 'FcmWakeFilter-svc' > "$MO_MOD/framework/services.jar"
+printf 'FcmWakeFilter-miui' > "$MO_MOD/framework/miui-services.jar"
+# Only services AOT pair (missing miui-services -> core_ok=0 -> partial overlay AOT MUST be cleaned!)
+printf 'srv-odex' > "$MO_MOD/cache/arm64/system@framework@services.jar@classes.dex"
+printf 'srv-vdex' > "$MO_MOD/cache/arm64/system@framework@services.jar@classes.vdex"
+printf 'system@framework@services.jar@classes.dex\nsystem@framework@services.jar@classes.vdex\n' > "$MO_MOD/cache/arm64/$AOT_CACHE_MANIFEST"
+printf 'system@framework@services.jar@classes.dex|/system/framework/oat/arm64/services.odex\nsystem@framework@services.jar@classes.vdex|/system/framework/oat/arm64/services.vdex\n' > "$MO_MOD/cache/arm64/$AOT_SYS_MAP"
+get_rom_fingerprint > "$MO_MOD/rom.fingerprint"
+sed -e "s|/data/adb|$MO_ADB|g" "$DIR/module/common.sh" > "$MO_MOD/common.sh"
+cat >> "$MO_MOD/common.sh" <<'EOF'
+live_miui_services() { echo "/system_ext/framework/miui-services.jar"; }
+EOF
+sed -e "s|/data/adb|$MO_ADB|g" \
+    -e "s|/data/dalvik-cache|$MO_DC|g" \
+    -e 's|\[ ! -e "\$SERVICES_DST" \]|false|g' \
+    -e 's|\[ ! -e "\$MIUI_DST" \]|false|g' \
+    "$DIR/module/post-fs-data.sh" > "$MO_MOD/post-fs-data.sh"
+chmod 0755 "$MO_MOD/post-fs-data.sh"
+(
+    DALVIK_CACHE_ROOT="$MO_DC"
+    export DALVIK_CACHE_ROOT
+    sh "$MO_MOD/post-fs-data.sh" >/dev/null 2>&1
+)
+check "post-fs-data.sh meta-overlayfs creates top-level system_ext -> ./system/system_ext symlink" "./system/system_ext" \
+    "$(readlink "$MO_MOD/system_ext" 2>/dev/null || true)"
+check "post-fs-data.sh core_ok=0 purges partial overlay oat/ dir from system/" 0 \
+    "$([ -e "$MO_MOD/system/framework/oat/arm64/services.odex" ] && echo 1 || echo 0)"
+check "post-fs-data.sh core_ok=0 falls back to deploying dalvik-cache" 1 \
+    "$([ -s "$MO_DC/arm64/system@framework@services.jar@classes.dex" ] && echo 1 || echo 0)"
+
+# post-fs-data.sh stealth AOT partial rollback (core_ok=0) unmounts partial AOT & clears tmpfs before dalvik-cache fallback
+ST_MOD="$WORK/st_aot_mod"
+ST_SYS="$WORK/st_aot_sys"
+ST_DC="$WORK/st_aot_dc"
+ST_DEV="$WORK/st_aot_dev"
+ST_UMOUNT_LOG="$WORK/st_umount.log"
+mkdir -p "$ST_MOD/framework" "$ST_MOD/cache/arm64" "$ST_SYS/system/framework/oat/arm64" "$ST_SYS/system_ext/framework/oat/arm64" "$ST_DC/arm64" "$ST_DEV" "$WORK/st_bin"
+: > "$ST_UMOUNT_LOG"
+python3 - "$ST_MOD/framework/services.jar" "$ST_MOD/framework/miui-services.jar" <<'PY'
+import sys
+for p in sys.argv[1:]:
+    with open(p, "wb") as f:
+        f.write(b"FcmWakeFilter" + b"X" * 1050000)
+PY
+printf 'stock-svc' > "$ST_SYS/system/framework/services.jar"
+printf 'stock-miui' > "$ST_SYS/system_ext/framework/miui-services.jar"
+printf 'stock-srv-odex' > "$ST_SYS/system/framework/oat/arm64/services.odex"
+printf 'stock-srv-vdex' > "$ST_SYS/system/framework/oat/arm64/services.vdex"
+# Archive has ONLY services.odex/vdex (missing miui-services -> core_ok=0)
+printf 'new-srv-odex' > "$ST_MOD/cache/arm64/system@framework@services.jar@classes.dex"
+printf 'new-srv-vdex' > "$ST_MOD/cache/arm64/system@framework@services.jar@classes.vdex"
+printf 'system@framework@services.jar@classes.dex\nsystem@framework@services.jar@classes.vdex\n' > "$ST_MOD/cache/arm64/$AOT_CACHE_MANIFEST"
+printf 'system@framework@services.jar@classes.dex|%s/system/framework/oat/arm64/services.odex\nsystem@framework@services.jar@classes.vdex|%s/system/framework/oat/arm64/services.vdex\n' "$ST_SYS" "$ST_SYS" > "$ST_MOD/cache/arm64/$AOT_SYS_MAP"
+get_rom_fingerprint > "$ST_MOD/rom.fingerprint"
+sed -e "s|/system_ext/framework/miui-services.jar|$ST_SYS/system_ext/framework/miui-services.jar|g" \
+    -e "s|/data/adb|$WORK/st_no_adb|g" \
+    "$DIR/module/common.sh" > "$ST_MOD/common.sh"
+sed -e "s|/data/dalvik-cache|$ST_DC|g" \
+    -e "s|/system/framework/services.jar|$ST_SYS/system/framework/services.jar|g" \
+    -e "s|/system_ext/framework/miui-services.jar|$ST_SYS/system_ext/framework/miui-services.jar|g" \
+    -e "s|/dev/\.fcm_stage_|$ST_DEV/.fcm_stage_|g" \
+    -e "s|/data/adb|$WORK/st_no_adb|g" \
+    -e "s|/\^(system\|system_ext\|product)/|/^(${ST_SYS#/}\\|system\\|system_ext\\|product)/|g" \
+    "$DIR/module/post-fs-data.sh" > "$ST_MOD/post-fs-data.sh"
+# Relax target root regex in test copy to allow $ST_SYS prefix
+python3 - "$ST_MOD/post-fs-data.sh" "$ST_SYS" <<'PY'
+import sys
+p, st_sys = sys.argv[1], sys.argv[2]
+s = open(p, encoding="utf-8").read()
+esc = st_sys.replace("/", "\\/")
+s = s.replace('if (tgt !~ /^\\/(system|system_ext|product)\\//) next', f'if (tgt !~ /^({esc}|\\/(system|system_ext|product))\\//) next')
+open(p, "w", encoding="utf-8", newline="\n").write(s)
+PY
+cat > "$WORK/st_bin/mount" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+cat > "$WORK/st_bin/umount" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$ST_UMOUNT_LOG"
+exit 0
+STUB
+chmod 0755 "$WORK/st_bin/mount" "$WORK/st_bin/umount" "$ST_MOD/post-fs-data.sh"
+(
+    PATH="$WORK/st_bin:$PATH"
+    DALVIK_CACHE_ROOT="$ST_DC"
+    export PATH DALVIK_CACHE_ROOT ST_UMOUNT_LOG
+    sh "$ST_MOD/post-fs-data.sh" >/dev/null 2>&1
+)
+check "post-fs-data.sh stealth AOT core_ok=0 unmounts partial services.odex & services.vdex" 1 \
+    "$(grep -Fq "$ST_SYS/system/framework/oat/arm64/services.odex" "$ST_UMOUNT_LOG" && grep -Fq "$ST_SYS/system/framework/oat/arm64/services.vdex" "$ST_UMOUNT_LOG" && echo 1 || echo 0)"
+check "post-fs-data.sh stealth AOT core_ok=0 falls back to deploying dalvik-cache" 1 \
+    "$([ -s "$ST_DC/arm64/system@framework@services.jar@classes.dex" ] && echo 1 || echo 0)"
+check "post-fs-data.sh stealth AOT rollback clears staged tmpfs files on jar failure" 1 \
+    "$(grep -Fq 'rm -f "$_st_o" "$_st_v"' "$DIR/module/post-fs-data.sh" && echo 1 || echo 0)"
+
+# repatch.sh: live system/ preservation & atomic stock/ stash (no mixed versions on partial failure)
+RP_MOD="$WORK/rp_mod"
+RP_LIVE="$WORK/rp_live"
+mkdir -p "$RP_MOD/tools" "$RP_MOD/framework" "$RP_MOD/system/framework" "$RP_MOD/stock" "$RP_LIVE/system/framework" "$RP_LIVE/system_ext/framework" "$WORK/rp_bin"
+: > "$RP_MOD/tools/patcher.jar"
+printf 'live-lowerdir-jar' > "$RP_MOD/system/framework/services.jar"
+python3 - "$RP_LIVE/system/framework/services.jar" "$RP_LIVE/system_ext/framework/miui-services.jar" "$RP_MOD/stock/services.jar" "$RP_MOD/stock/miui-services.jar" <<'PY'
+import sys
+for p in sys.argv[1:3]:
+    with open(p, "wb") as f:
+        f.write(b"FcmWakeFilter" + b"P" * 1050000)
+for p in sys.argv[3:5]:
+    with open(p, "wb") as f:
+        f.write(b"STOCK" + b"S" * 1050000)
+PY
+get_rom_fingerprint > "$RP_MOD/stock/fingerprint"
+get_rom_fingerprint > "$RP_MOD/rom.fingerprint"
+cp "$DIR/module/common.sh" "$RP_MOD/common.sh"
+cat >> "$RP_MOD/common.sh" <<EOF
+live_miui_services() { echo "$RP_LIVE/system_ext/framework/miui-services.jar"; }
+execute_patcher_engine() {
+    _o=""
+    while [ \$# -gt 0 ]; do
+        [ "\$1" = "--out-dir" ] && { _o="\$2"; shift 2; continue; }
+        shift
+    done
+    python3 -c 'import sys; [open(p,"wb").write(b"FcmWakeFilter"+b"N"*1050000) for p in sys.argv[1:]]' "\$_o/services.jar" "\$_o/miui-services.jar"
+    return 0
+}
+verify_patched_jars() { return 0; }
+compile_aot_cache() { return 1; }
+EOF
+sed -e "s|/system/framework/services.jar|$RP_LIVE/system/framework/services.jar|g" \
+    -e "s|/data/local/tmp|$WORK/rp_tmp|g" \
+    "$DIR/module/repatch.sh" > "$RP_MOD/repatch.sh"
+chmod 0755 "$RP_MOD/repatch.sh"
+RP_OUT="$(sh "$RP_MOD/repatch.sh" run 2>/dev/null)"
+check "repatch.sh run succeeds on live patched system via stock stash" 1 "$(printf '%s\n' "$RP_OUT" | grep -Fqx 'RESULT=OK' && echo 1 || echo 0)"
+check "repatch.sh preserves live MODDIR/system/ tree (no ESTALE/ENOENT before reboot)" 1 \
+    "$([ -f "$RP_MOD/system/framework/services.jar" ] && echo 1 || echo 0)"
+
+# Atomic stock stash rollback when miui-services.jar copy fails mid-refresh
+RP2_MOD="$WORK/rp2_mod"
+RP2_LIVE="$WORK/rp2_live"
+mkdir -p "$RP2_MOD/tools" "$RP2_MOD/framework" "$RP2_MOD/stock" "$RP2_LIVE/system/framework" "$RP2_LIVE/system_ext/framework"
+: > "$RP2_MOD/tools/patcher.jar"
+printf 'OLD_SVC_STASH' > "$RP2_MOD/stock/services.jar"
+printf 'OLD_MIUI_STASH' > "$RP2_MOD/stock/miui-services.jar"
+printf 'OLD_FP\n' > "$RP2_MOD/stock/fingerprint"
+printf 'NEW_STOCK_SVC' > "$RP2_LIVE/system/framework/services.jar"
+: > "$RP2_LIVE/system_ext/framework/miui-services.jar"
+cp "$DIR/module/common.sh" "$RP2_MOD/common.sh"
+cat >> "$RP2_MOD/common.sh" <<EOF
+live_miui_services() { echo "$RP2_LIVE/system_ext/framework/miui-services.jar"; }
+execute_patcher_engine() {
+    _o=""
+    while [ \$# -gt 0 ]; do
+        [ "\$1" = "--out-dir" ] && { _o="\$2"; shift 2; continue; }
+        shift
+    done
+    python3 -c 'import sys; [open(p,"wb").write(b"FcmWakeFilter"+b"N"*1050000) for p in sys.argv[1:]]' "\$_o/services.jar" "\$_o/miui-services.jar"
+    return 0
+}
+verify_patched_jars() { return 0; }
+compile_aot_cache() { return 1; }
+EOF
+sed -e "s|/system/framework/services.jar|$RP2_LIVE/system/framework/services.jar|g" \
+    -e "s|/data/local/tmp|$WORK/rp2_tmp|g" \
+    "$DIR/module/repatch.sh" > "$RP2_MOD/repatch.sh"
+chmod 0755 "$RP2_MOD/repatch.sh"
+sh "$RP2_MOD/repatch.sh" run >/dev/null 2>&1
+check "repatch.sh atomic stock stash keeps old services.jar when miui-services.jar fails" "OLD_SVC_STASH" "$(cat "$RP2_MOD/stock/services.jar")"
+check "repatch.sh atomic stock stash keeps old fingerprint (no mixed-version stash)" "OLD_FP" "$(cat "$RP2_MOD/stock/fingerprint")"
+
+# (9) DÜŞÜK #12 & #13: leading-hyphen pkg rejection, dead STAGE_AOT_CORE_OK removed, customize.sh chmod 0600
+check "is_valid_pkg_name rejects leading hyphen (-bad.pkg)" 1 "$(is_valid_pkg_name '-bad.pkg'; echo $?)"
+check "is_valid_pkg_name accepts internal hyphen (com.my-app.chat)" 0 "$(is_valid_pkg_name 'com.my-app.chat'; echo $?)"
+check "notif_set rejects leading-hyphen package" 1 "$(notif_set '-bad.pkg' on; echo $?)"
+check "set_pkg_fold_importance rejects leading-hyphen package" 1 "$(set_pkg_fold_importance '-bad.pkg' 1; echo $?)"
+check "apply_fsi_appops rejects leading-hyphen package" 1 "$(apply_fsi_appops "$WORK/data/hyphen_reject.conf" '-bad.pkg'; echo $?)"
+check "dead STAGE_AOT_CORE_OK removed from module/common.sh" 0 "$(grep -Fc 'STAGE_AOT_CORE_OK' "$DIR/module/common.sh")"
+check "customize.sh re-enforces chmod 0600 on carried-forward stock_settings.conf" 1 \
+    "$(grep -Fq 'chmod 0600 "$MODPATH/stock_settings.conf"' "$DIR/module/customize.sh" && echo 1 || echo 0)"
+
+# (10) Red-Team #215 Regressions: apply_unfold_policy rc propagation, sound/GMS/FSI restore failure tracking, uppercase NULL, trailing-newline safety
+AUP_FAIL_CONF="$WORK/data/aup_fail_rc.conf"
+rm -f "$AUP_FAIL_CONF"
+TEST_CONTENT_EXIT0_ERR=1 apply_unfold_policy "$AUP_FAIL_CONF" "OFF" "SELECTED" "" "com.example.chat"
+check "apply_unfold_policy OFF->SELECTED returns 1 on content exit-0 provider error" 1 "$?"
+TEST_SETTINGS_FAIL_PUT=1 apply_unfold_policy "$AUP_FAIL_CONF" "OFF" "ALL" "" ""
+check "apply_unfold_policy OFF->ALL returns 1 when settings put fails" 1 "$?"
+AUP_EXEC_RES="$(TEST_CONTENT_EXIT0_ERR=1 sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"ALL","packages":[],"unfold_mode":"SELECTED","unfold_packages":["com.example.chat"]}')"
+check "cgi-bin/exec save_config emits unfold_applied=false + warning when apply_unfold_policy fails" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d.get("unfold_applied") is False and d.get("warning")' "$AUP_EXEC_RES" 2>/dev/null; echo $?)"
+
+# restore-on-boot.sh: sound restore failure keeps backup & script, and uppercase "NULL" deletes instead of writing literal "NULL"
+rm -f "$ROB_ATT" "$ROB_CONF"
+: > "$ROB_CONF"
+: > "$ROB_SCR"
+printf '{"rnm_mute":"5000","rnm_seq_time":"NULL","rnm_seq_num":"NULL","cooldown_en_sys":"1","cooldown_en_glob":"NULL","cooldown_all_sys":"NULL","cooldown_all_glob":"NULL","cooldown_vib_sys":"NULL","cooldown_vib_glob":"NULL","mute_off_body_sys":"NULL","mute_off_body_glob":"1"}\n' > "$ROB_SND"
+(
+    export TEST_SETTINGS_FAIL_PUT=1
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh returns 1 when sound settings restore fails" 1 "$?"
+check "restore-on-boot.sh preserves sound backup & script on sound restore failure" 1 \
+    "$([ -f "$ROB_SND" ] && [ -f "$ROB_SCR" ] && [ "$(cat "$ROB_ATT" 2>/dev/null | tr -cd '0-9')" = "1" ] && echo 1 || echo 0)"
+
+: > "$TEST_SETTINGS_DB"
+settings put system random_note_mode_mute_time_interval_ms 0
+settings put global obtain_mute_when_off_body 0
+rm -f "$ROB_ATT"
+: > "$ROB_CONF"
+: > "$ROB_SCR"
+printf '{"rnm_mute":"NULL","rnm_seq_time":"NULL","rnm_seq_num":"NULL","cooldown_en_sys":"NULL","cooldown_en_glob":"NULL","cooldown_all_sys":"NULL","cooldown_all_glob":"NULL","cooldown_vib_sys":"NULL","cooldown_vib_glob":"NULL","mute_off_body_sys":"NULL","mute_off_body_glob":"NULL"}\n' > "$ROB_SND"
+(
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh deletes setting on uppercase NULL (never writes literal NULL)" "null" "$(settings get system random_note_mode_mute_time_interval_ms)"
+check "restore-on-boot.sh deletes mute_off_body on uppercase NULL" "null" "$(settings get global obtain_mute_when_off_body)"
+
+# restore-on-boot.sh: GMS Doze/AppOps & FSI AppOps failures set RESTORE_FAILED=1; uninstalled FSI pkg is skipped cleanly
+rm -f "$ROB_ATT" "$ROB_SND"
+cat > "$ROB_CONF" <<'EOF'
+gms_user_whitelisted=0
+gms_appop:RUN_IN_BACKGROUND=default
+fsi_pkg:com.example.voip
+fsi_appop:com.example.voip:USE_FULL_SCREEN_INTENT=default
+fsi_appop:com.example.voip:10020=allow
+fsi_appop:com.example.voip:10021=ignore
+EOF
+: > "$ROB_SCR"
+(
+    export TEST_DEVICEIDLE_FAIL=1 TEST_APPOPS_FAIL=1
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh returns 1 when GMS Doze/AppOps or FSI AppOps restore fails" 1 "$?"
+check "restore-on-boot.sh keeps RESTORE_CONF & RESTORE_SCRIPT on GMS/FSI failure" 1 \
+    "$([ -f "$ROB_CONF" ] && [ -f "$ROB_SCR" ] && echo 1 || echo 0)"
+
+rm -f "$ROB_ATT" "$ROB_SND"
+cat > "$ROB_CONF" <<'EOF'
+fsi_pkg:com.removed.voip
+fsi_appop:com.removed.voip:10021=ignore
+EOF
+: > "$ROB_SCR"
+: > "$TEST_CMD_LOG"
+(
+    export TEST_PM_MISSING_PKG="com.removed.voip" TEST_APPOPS_FAIL=1
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh skips uninstalled FSI pkg cleanly (rc=0, no false retry)" 0 "$?"
+check "restore-on-boot.sh does not invoke cmd appops set for uninstalled FSI pkg" 0 \
+    "$(grep -Fc 'com.removed.voip' "$TEST_CMD_LOG")"
+
+# ORTA #4: stock_settings.conf missing trailing newline never merges appended fsi_pkg: or backup keys
+UNIN_NL_MOD="$WORK/unin_nl_mod"
+UNIN_NL_DS="$WORK/unin_nl_ds"
+UNIN_NL_ADB="$WORK/unin_nl_adb"
+mkdir -p "$UNIN_NL_MOD" "$UNIN_NL_DS" "$UNIN_NL_ADB/service.d"
+cp "$DIR/module/common.sh" "$UNIN_NL_MOD/common.sh"
+cp "$DIR/module/restore-on-boot.sh" "$UNIN_NL_MOD/restore-on-boot.sh"
+printf 'unfold_user_fold=-3' > "$UNIN_NL_MOD/stock_settings.conf"
+printf 'MODE=ALL\nFSI_PKG=com.example.voip\n' > "$UNIN_NL_DS/fcm_wake.conf"
+sed -e "s|/data/system|$UNIN_NL_DS|g" \
+    -e "s|/data/adb|$UNIN_NL_ADB|g" \
+    -e "s|/data/dalvik-cache|$WORK/unin_nl_dc|g" \
+    -e "s|/data/local/tmp|$WORK/unin_nl_tmp|g" \
+    "$DIR/module/uninstall.sh" > "$UNIN_NL_MOD/uninstall.sh"
+chmod 0755 "$UNIN_NL_MOD/uninstall.sh"
+sh "$UNIN_NL_MOD/uninstall.sh" >/dev/null 2>&1
+check "uninstall.sh preserves separate unfold_user_fold=-3 line when stock_settings.conf lacks trailing LF" 1 \
+    "$(grep -Fqx 'unfold_user_fold=-3' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
+check "uninstall.sh appends fsi_pkg:com.example.voip on its own line (no line merge)" 1 \
+    "$(grep -Fqx 'fsi_pkg:com.example.voip' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
+
+NL_CONF="$WORK/data/no_trailing_nl.conf"
+printf 'custom_key=keep' > "$NL_CONF"
+ensure_powerkeeper_backup "$NL_CONF"
+check "ensure_powerkeeper_backup preserves separate line when stock_settings.conf lacks trailing LF" 1 \
+    "$(grep -Fqx 'custom_key=keep' "$NL_CONF" && grep -q '^powerkeeper_gms_control=' "$NL_CONF" && echo 1 || echo 0)"
+
+# (11) NoMount v2.4.0 proactive guard, 2-stage metamodule->stealth boot-loop fallback,
+#      verified SELinux system_file labeling, and stealth-over-NoMount diagnostics
+NM_ADB="$WORK/nm24_adb"
+NM_MOD="$NM_ADB/modules/fcm_notification_fix"
+mkdir -p "$NM_ADB/modules/nomount" "$NM_ADB/nomount" "$NM_MOD"
+: > "$NM_ADB/modules/nomount/metamount.sh"
+ln -sfn "$NM_ADB/modules/nomount" "$NM_ADB/metamodule"
+sed "s|/data/adb|$NM_ADB|g" "$DIR/module/common.sh" > "$WORK/common_nm24.sh"
+run_nm24_check() {
+    ( . "$WORK/common_nm24.sh"; eval "$1" )
+}
+
+# 11a. Version-aware NoMount delegation checks
+cat > "$NM_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.3.1 (785)
+versionCode=785
+EOF
+check "NoMount v2.3.1 (785) delegates normally" "0:nomount:nomount|785" \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; echo "$?:$METAMODULE_ID:$METAMODULE_SIG"')"
+
+cat > "$NM_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.4.0 (875)
+versionCode=875
+EOF
+check "NoMount v2.4.0 (875) proactively refuses delegation (uses stealth mount)" "1:nomount:1" \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; rc=$?; [ -n "$METAMODULE_SKIP_REASON" ] && r=1 || r=0; echo "$rc:$METAMODULE_ID:$r"')"
+
+cat > "$NM_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.4.0
+EOF
+check "NoMount version=v2.4.0 (without versionCode) proactively refuses delegation" 1 \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; echo $?')"
+
+cat > "$NM_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=custom-test
+versionCode=875
+EOF
+check "NoMount versionCode=875 (regardless of version string) proactively refuses delegation" 1 \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; echo $?')"
+
+cat > "$NM_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.4.1 (890)
+versionCode=890
+EOF
+check "NoMount v2.4.1 (890) delegates when not bypassed" "0:nomount|890" \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; echo "$?:$METAMODULE_SIG"')"
+printf 'nomount|890\n' > "$NM_MOD/.metamodule_bypass"
+check "NoMount v2.4.1 (890) refuses delegation when matching .metamodule_bypass exists" 1 \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; echo $?')"
+printf 'nomount|875\n' > "$NM_MOD/.metamodule_bypass"
+check "Stale .metamodule_bypass (875) does not block NoMount v2.4.1 (890)" 0 \
+    "$(run_nm24_check 'metamodule_will_mount "'"$NM_MOD"'"; echo $?')"
+rm -f "$NM_MOD/.metamodule_bypass"
+
+# 11b. post-fs-data.sh end-to-end: proactive NoMount v2.4.0 stealth mount + 2-stage fallback
+NM_PFD_ADB="$WORK/nm_pfd_adb"
+NM_PFD_MOD="$NM_PFD_ADB/modules/fcm_notification_fix"
+NM_PFD_SYS="$WORK/nm_pfd_sys"
+NM_PFD_DC="$WORK/nm_pfd_dc"
+NM_PFD_DEV="$WORK/nm_pfd_dev"
+NM_PFD_BIN="$WORK/nm_pfd_bin"
+NM_MOUNT_LOG="$WORK/nm_pfd_mount.log"
+mkdir -p "$NM_PFD_ADB/modules/nomount" "$NM_PFD_ADB/nomount" \
+         "$NM_PFD_MOD/framework" "$NM_PFD_MOD/cache/arm64" \
+         "$NM_PFD_SYS/system/framework" "$NM_PFD_SYS/system_ext/framework" \
+         "$NM_PFD_DC/arm64" "$NM_PFD_DEV" "$NM_PFD_BIN"
+: > "$NM_PFD_ADB/modules/nomount/metamount.sh"
+ln -sfn "$NM_PFD_ADB/modules/nomount" "$NM_PFD_ADB/metamodule"
+python3 - "$NM_PFD_MOD/framework/services.jar" "$NM_PFD_MOD/framework/miui-services.jar" <<'PY'
+import sys
+for p in sys.argv[1:]:
+    with open(p, "wb") as f:
+        f.write(b"FcmWakeFilter" + b"M" * 1050000)
+PY
+printf 'stock-svc' > "$NM_PFD_SYS/system/framework/services.jar"
+printf 'stock-miui' > "$NM_PFD_SYS/system_ext/framework/miui-services.jar"
+printf 'aot-odex-keep' > "$NM_PFD_MOD/cache/arm64/system@framework@services.jar@classes.dex"
+printf 'system@framework@services.jar@classes.dex\n' > "$NM_PFD_MOD/cache/arm64/$AOT_CACHE_MANIFEST"
+get_rom_fingerprint > "$NM_PFD_MOD/rom.fingerprint"
+
+sed "s|/data/adb|$NM_PFD_ADB|g" "$DIR/module/common.sh" > "$NM_PFD_MOD/common.sh"
+cat >> "$NM_PFD_MOD/common.sh" <<EOF
+live_miui_services() { echo "/system_ext/framework/miui-services.jar"; }
+EOF
+sed -e "s|/data/adb|$NM_PFD_ADB|g" \
+    -e "s|/data/dalvik-cache|$NM_PFD_DC|g" \
+    -e "s|/dev/\\.fcm_stage_|$NM_PFD_DEV/.fcm_stage_|g" \
+    -e 's|\[ ! -e "\$SERVICES_DST" \]|false|g' \
+    -e 's|\[ ! -e "\$MIUI_DST" \]|false|g' \
+    -e 's|\[ -e "\$_dst" \]|true|g' \
+    "$DIR/module/post-fs-data.sh" > "$NM_PFD_MOD/post-fs-data.sh"
+cat > "$NM_PFD_BIN/mount" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$NM_MOUNT_LOG"
+exit 0
+STUB
+cat > "$NM_PFD_BIN/umount" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod 0755 "$NM_PFD_BIN/mount" "$NM_PFD_BIN/umount" "$NM_PFD_MOD/post-fs-data.sh"
+
+run_nm_pfd() {
+    : > "$NM_MOUNT_LOG"
+    (
+        PATH="$NM_PFD_BIN:$PATH"
+        DALVIK_CACHE_ROOT="$NM_PFD_DC"
+        export PATH DALVIK_CACHE_ROOT NM_MOUNT_LOG
+        sh "$NM_PFD_MOD/post-fs-data.sh" >/dev/null 2>&1
+    )
+}
+
+# Proactive NoMount v2.4.0 (875): skips delegation on Boot 1, keeps skip_mount, uses stealth mount
+cat > "$NM_PFD_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.4.0 (875)
+versionCode=875
+EOF
+mkdir -p "$NM_PFD_MOD/system/framework"
+: > "$NM_PFD_MOD/system/framework/stale.jar"
+run_nm_pfd
+check "post-fs-data + NoMount v2.4.0 keeps skip_mount intact (Boot 1)" 1 \
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && echo 1 || echo 0)"
+check "post-fs-data + NoMount v2.4.0 removes stale system/ staging tree" 0 \
+    "$([ -d "$NM_PFD_MOD/system" ] && echo 1 || echo 0)"
+check "post-fs-data + NoMount v2.4.0 stealth-mounts services.jar & miui-services.jar" 1 \
+    "$(grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'miui-services.jar' "$NM_MOUNT_LOG" && echo 1 || echo 0)"
+check "post-fs-data + NoMount v2.4.0 does NOT write .delegated_metamodule" 0 \
+    "$([ -e "$NM_PFD_MOD/.delegated_metamodule" ] && echo 1 || echo 0)"
+rm -f "$NM_PFD_MOD/boot_attempts" "$NM_PFD_MOD/repatch.log"
+
+# Future broken metamodule (NoMount v2.4.1 / 890): 2-stage boot-loop auto-fallback
+cat > "$NM_PFD_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.4.1 (890)
+versionCode=890
+EOF
+# Boot 1: delegates cleanly and records boot_attempts=1 + .delegated_metamodule=nomount|890
+run_nm_pfd
+check "2-stage Boot 1 delegates to NoMount v2.4.1 (clears skip_mount)" 0 \
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && echo 1 || echo 0)"
+check "2-stage Boot 1 writes .delegated_metamodule=nomount|890" "nomount|890" \
+    "$(cat "$NM_PFD_MOD/.delegated_metamodule" 2>/dev/null || true)"
+check "2-stage Boot 1 records boot_attempts=1" "1" \
+    "$(cat "$NM_PFD_MOD/boot_attempts" 2>/dev/null || true)"
+
+# Boot 2 (Boot 1 crashed -> boot_attempts=1 & .delegated_metamodule still present):
+# MUST auto-bypass nomount|890, preserve $MODDIR/cache, keep skip_mount, NOT disable, and stealth-mount!
+run_nm_pfd
+check "2-stage Boot 2 does NOT disable module" 0 \
+    "$([ -f "$NM_PFD_MOD/disable" ] && echo 1 || echo 0)"
+check "2-stage Boot 2 writes sticky .metamodule_bypass=nomount|890" "nomount|890" \
+    "$(cat "$NM_PFD_MOD/.metamodule_bypass" 2>/dev/null || true)"
+check "2-stage Boot 2 clears transient .delegated_metamodule" 0 \
+    "$([ -e "$NM_PFD_MOD/.delegated_metamodule" ] && echo 1 || echo 0)"
+check "2-stage Boot 2 keeps skip_mount and drops staged system/" 1 \
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && [ ! -d "$NM_PFD_MOD/system" ] && echo 1 || echo 0)"
+check "2-stage Boot 2 preserves AOT cache archive (MODDIR/cache/arm64)" 1 \
+    "$([ -s "$NM_PFD_MOD/cache/arm64/system@framework@services.jar@classes.dex" ] && echo 1 || echo 0)"
+check "2-stage Boot 2 switches to stealth mount (services + miui)" 1 \
+    "$(grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'miui-services.jar' "$NM_MOUNT_LOG" && echo 1 || echo 0)"
+check "2-stage Boot 2 increments boot_attempts to 2 (so hard guard still catches Boot 3)" "2" \
+    "$(cat "$NM_PFD_MOD/boot_attempts" 2>/dev/null || true)"
+
+# Simulated successful Boot 2 (service.sh clears boot_attempts, keeps .metamodule_bypass):
+# Next reboot on same nomount|890 goes straight to stealth mount on Boot 1!
+rm -f "$NM_PFD_MOD/boot_attempts"
+run_nm_pfd
+check "Subsequent boot on bypassed nomount|890 uses stealth mount immediately" 1 \
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && grep -Fq 'services.jar' "$NM_MOUNT_LOG" && [ "$(cat "$NM_PFD_MOD/boot_attempts" 2>/dev/null)" = "1" ] && echo 1 || echo 0)"
+
+# User updates NoMount to v2.4.2 (900): stale .metamodule_bypass expires and delegation resumes!
+rm -f "$NM_PFD_MOD/boot_attempts"
+cat > "$NM_PFD_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.4.2 (900)
+versionCode=900
+EOF
+run_nm_pfd
+check "Updating NoMount to v2.4.2 (900) expires stale .metamodule_bypass" 0 \
+    "$([ -e "$NM_PFD_MOD/.metamodule_bypass" ] && echo 1 || echo 0)"
+check "Updating NoMount to v2.4.2 (900) resumes metamodule delegation" 1 \
+    "$([ ! -f "$NM_PFD_MOD/skip_mount" ] && [ "$(cat "$NM_PFD_MOD/.delegated_metamodule" 2>/dev/null)" = "nomount|900" ] && echo 1 || echo 0)"
+
+# Hard boot-loop guard (Boot 3: stealth ALSO failed -> boot_attempts=2 -> disable & clean cache)
+printf '2\n' > "$NM_PFD_MOD/boot_attempts"
+printf 'nomount|900\n' > "$NM_PFD_MOD/.metamodule_bypass"
+run_nm_pfd
+check "Hard boot-loop guard (attempts=2) disables module and cleans bypass/delegation/cache" 1 \
+    "$([ -f "$NM_PFD_MOD/disable" ] && [ ! -e "$NM_PFD_MOD/boot_attempts" ] && [ ! -e "$NM_PFD_MOD/.delegated_metamodule" ] && [ ! -e "$NM_PFD_MOD/.metamodule_bypass" ] && [ ! -d "$NM_PFD_MOD/cache/arm64" ] && echo 1 || echo 0)"
+
+# 11c. label_staged_system_tree & post-fs-data.sh SELinux fail-closed tests
+SE_ROOT="$WORK/se_sys"
+mkdir -p "$SE_ROOT/framework" "$SE_ROOT/system_ext/framework"
+: > "$SE_ROOT/framework/services.jar"
+: > "$SE_ROOT/system_ext/framework/miui-services.jar"
+SE_BIN="$WORK/se_bin"
+mkdir -p "$SE_BIN"
+cat > "$SE_BIN/chcon_ok" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+cat > "$SE_BIN/chcon_fail" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+cat > "$SE_BIN/ls_sysfile" <<'STUB'
+#!/usr/bin/env bash
+echo "u:object_r:system_file:s0 ${@: -1}"
+STUB
+cat > "$SE_BIN/ls_adbdata" <<'STUB'
+#!/usr/bin/env bash
+echo "u:object_r:adb_data_file:s0 ${@: -1}"
+STUB
+chmod 0755 "$SE_BIN"/chcon_* "$SE_BIN"/ls_*
+
+check "label_staged_system_tree fails closed when chcon returns non-zero (SELinux active)" 1 \
+    "$(XNF_SELINUX_ACTIVE=1 XNF_CHCON_BIN="$SE_BIN/chcon_fail" XNF_LS_BIN="$SE_BIN/ls_sysfile" label_staged_system_tree "$SE_ROOT" "framework/services.jar" "system_ext/framework/miui-services.jar"; echo $?)"
+check "label_staged_system_tree fails closed when ls -dZ reports adb_data_file (SELinux active)" 1 \
+    "$(XNF_SELINUX_ACTIVE=1 XNF_CHCON_BIN="$SE_BIN/chcon_ok" XNF_LS_BIN="$SE_BIN/ls_adbdata" label_staged_system_tree "$SE_ROOT" "framework/services.jar" "system_ext/framework/miui-services.jar"; echo $?)"
+check "label_staged_system_tree passes when chcon succeeds and ls -dZ confirms system_file" 0 \
+    "$(XNF_SELINUX_ACTIVE=1 XNF_CHCON_BIN="$SE_BIN/chcon_ok" XNF_LS_BIN="$SE_BIN/ls_sysfile" label_staged_system_tree "$SE_ROOT" "framework/services.jar" "system_ext/framework/miui-services.jar"; echo $?)"
+
+# post-fs-data.sh with SELinux verification failure MUST refuse delegation and fall back to stealth mount
+rm -f "$NM_PFD_MOD/disable" "$NM_PFD_MOD/boot_attempts" "$NM_PFD_MOD/.delegated_metamodule" "$NM_PFD_MOD/.metamodule_bypass" "$NM_PFD_MOD/repatch.log"
+: > "$NM_MOUNT_LOG"
+(
+    PATH="$NM_PFD_BIN:$PATH"
+    DALVIK_CACHE_ROOT="$NM_PFD_DC"
+    XNF_SELINUX_ACTIVE=1
+    XNF_CHCON_BIN="$SE_BIN/chcon_ok"
+    XNF_LS_BIN="$SE_BIN/ls_adbdata"
+    export PATH DALVIK_CACHE_ROOT NM_MOUNT_LOG XNF_SELINUX_ACTIVE XNF_CHCON_BIN XNF_LS_BIN
+    sh "$NM_PFD_MOD/post-fs-data.sh" >/dev/null 2>&1
+)
+check "post-fs-data refuses delegation on SELinux label mismatch and falls back to stealth mount" 1 \
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && [ ! -d "$NM_PFD_MOD/system" ] && grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'SELinux system_file' "$NM_PFD_MOD/repatch.log" && echo 1 || echo 0)"
+
+# Legacy _src_in_system=1 layout: SELinux label failure MUST refuse delegation, preserve system/ sources, and fall back to stealth mount
+LEG_ADB="$WORK/leg_adb"
+LEG_MOD="$LEG_ADB/modules/fcm_notification_fix"
+mkdir -p "$LEG_ADB/modules/nomount" "$LEG_ADB/nomount" "$LEG_MOD/system/framework" "$LEG_MOD/system/system_ext/framework"
+: > "$LEG_ADB/modules/nomount/metamount.sh"
+cat > "$LEG_ADB/modules/nomount/module.prop" <<'EOF'
+id=nomount
+metamodule=true
+version=v2.3.1 (785)
+versionCode=785
+EOF
+ln -sfn "$LEG_ADB/modules/nomount" "$LEG_ADB/metamodule"
+python3 - "$LEG_MOD/system/framework/services.jar" "$LEG_MOD/system/system_ext/framework/miui-services.jar" <<'PY'
+import sys
+for p in sys.argv[1:]:
+    with open(p, "wb") as f:
+        f.write(b"FcmWakeFilter" + b"L" * 1050000)
+PY
+get_rom_fingerprint > "$LEG_MOD/rom.fingerprint"
+sed "s|/data/adb|$LEG_ADB|g" "$DIR/module/common.sh" > "$LEG_MOD/common.sh"
+cat >> "$LEG_MOD/common.sh" <<'EOF'
+live_miui_services() { echo "/system_ext/framework/miui-services.jar"; }
+EOF
+sed -e "s|/data/adb|$LEG_ADB|g" \
+    -e "s|/data/dalvik-cache|$NM_PFD_DC|g" \
+    -e "s|/dev/\\.fcm_stage_|$NM_PFD_DEV/.fcm_stage_|g" \
+    -e 's|\[ ! -e "\$SERVICES_DST" \]|false|g' \
+    -e 's|\[ ! -e "\$MIUI_DST" \]|false|g' \
+    -e 's|\[ -e "\$_dst" \]|true|g' \
+    "$DIR/module/post-fs-data.sh" > "$LEG_MOD/post-fs-data.sh"
+chmod 0755 "$LEG_MOD/post-fs-data.sh"
+: > "$NM_MOUNT_LOG"
+(
+    PATH="$NM_PFD_BIN:$PATH"
+    DALVIK_CACHE_ROOT="$NM_PFD_DC"
+    XNF_SELINUX_ACTIVE=1
+    XNF_CHCON_BIN="$SE_BIN/chcon_ok"
+    XNF_LS_BIN="$SE_BIN/ls_adbdata"
+    export PATH DALVIK_CACHE_ROOT NM_MOUNT_LOG XNF_SELINUX_ACTIVE XNF_CHCON_BIN XNF_LS_BIN
+    sh "$LEG_MOD/post-fs-data.sh" >/dev/null 2>&1
+)
+check "legacy _src_in_system=1 refuses delegation on SELinux failure, preserves system/ sources, and stealth-mounts" 1 \
+    "$([ -f "$LEG_MOD/skip_mount" ] && [ -f "$LEG_MOD/system/framework/services.jar" ] && grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'legacy system/ tree' "$LEG_MOD/repatch.log" && echo 1 || echo 0)"
+
+# 11d. collect_diagnostics accurately reports metamodule=nomount + mount_mode=stealth when fcm_stage is active
+DIAG_MI="$WORK/diag_stealth_mountinfo"
+DIAG_FAKE_SRV="$WORK/diag_srv.jar"
+DIAG_FAKE_MIUI="$WORK/diag_miui.jar"
+printf 'FcmWakeFilter' > "$DIAG_FAKE_SRV"
+printf 'FcmWakeFilter' > "$DIAG_FAKE_MIUI"
+cat > "$DIAG_MI" <<EOF
+101 1 0:99 /services.jar $DIAG_FAKE_SRV ro,relatime - tmpfs fcm_stage rw,seclabel,size=102400k,mode=755
+102 1 0:99 /miui-services.jar $DIAG_FAKE_MIUI ro,relatime - tmpfs fcm_stage rw,seclabel,size=102400k,mode=755
+EOF
+sed -e "s|/data/adb|$NM_ADB|g" \
+    -e "s|/system/framework/services.jar|$DIAG_FAKE_SRV|g" \
+    "$DIR/module/common.sh" > "$WORK/common_diag_nm.sh"
+cat >> "$WORK/common_diag_nm.sh" <<EOF
+live_miui_services() { echo "$DIAG_FAKE_MIUI"; }
+EOF
+DIAG_NM_ST="$( ( . "$WORK/common_diag_nm.sh"; DIAG_MOUNTINFO="$DIAG_MI" DIAG_SS_MAPS="$WORK/ss_sys_oat.maps" collect_diagnostics "$WORK/mod" ) )"
+check "collect_diagnostics reports metamodule=nomount + mount_mode=stealth when stealth active over NoMount" "nomount:stealth" \
+    "$(printf '%s\n' "$DIAG_NM_ST" | awk -F= '$1=="metamodule"{m=$2} $1=="mount_mode"{mm=$2} END{print m ":" mm}')"
 
 # Verify tests never leaked stock_settings.conf or temp files into repo module/
 check "no test artifact leaked into repo module/stock_settings.conf" 0 "$([ -e "$DIR/module/stock_settings.conf" ] && echo 1 || echo 0)"

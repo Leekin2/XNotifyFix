@@ -115,8 +115,10 @@ public class Main {
         printOptionalVector("Vector 5",  "Group & Rate-Limit Alert Filter",  v1Result.v5_group_alert_fix,       v1Result.v5_note);
         printOptionalVector("Vector 7",  "Anti-Mute On Update Engine",       v1Result.v7_anti_mute_update,      v1Result.v7_note);
         System.out.println("  [Vector 8] International Policy Mode:         " + (miuiResult.v8_policy_intl ? "PASS ✓  (" + miuiResult.v8_note + ")" : "DISABLED (Preserved CN_MODEL)"));
+        boolean v14Passed = v1Result.v14_playsound_unthrottle || miuiResult.v14_playsound_unthrottle;
+        String v14Note = combineNotes(v1Result.v14_note, miuiResult.v14_note);
         printOptionalVector("Vector 9",  "Aurogon GMS Freeze Shield",        miuiResult.v9_aurogon_filter,      miuiResult.v9_note);
-        printOptionalVector("Vector 14", "Unthrottled PlaySound Bypass",     v1Result.v14_playsound_unthrottle, v1Result.v14_note);
+        printOptionalVector("Vector 14", "Alert Rate-Limit Unthrottle",      v14Passed,                         v14Note);
         printOptionalVector("Vector 17", "Running Compatibility Filter",     miuiResult.v17_running_compat,     miuiResult.v17_note);
         printOptionalVector("Vector 18", "FullScreenIntent VoIP Filter",     miuiResult.v18_fullscreen_intent,  miuiResult.v18_note);
         printOptionalVector("Vector 19", "AlarmManager Global Whitelist",    miuiResult.v19_alarm_whitelist,    miuiResult.v19_note);
@@ -188,6 +190,13 @@ public class Main {
         }
     }
 
+    private static String combineNotes(String a, String b) {
+        boolean hasA = a != null && !a.isEmpty();
+        boolean hasB = b != null && !b.isEmpty();
+        if (hasA && hasB) return a + " + " + b;
+        return hasA ? a : (hasB ? b : "");
+    }
+
     private static int parseSdk(String sdkArg) {
         if (sdkArg == null) return 0;
         try {
@@ -217,8 +226,10 @@ public class Main {
             String v8Note = miuiResult.v8_policy_intl ? miuiResult.v8_note
                 : ((strategy instanceof Miui14A13GlobalPatcherStrategy) ? "N/A on MIUI 14" : "Preserved CN_MODEL");
             appendVectorJson(sb, "v8", miuiResult.v8_policy_intl ? "pass" : "disabled", v8Note, true);
+            boolean v14Passed = v1Result.v14_playsound_unthrottle || miuiResult.v14_playsound_unthrottle;
+            String v14Note = combineNotes(v1Result.v14_note, miuiResult.v14_note);
             appendVectorJson(sb, "v9", miuiResult.v9_aurogon_filter ? "pass" : "skip", miuiResult.v9_note, true);
-            appendVectorJson(sb, "v14", v1Result.v14_playsound_unthrottle ? "pass" : "skip", v1Result.v14_note, true);
+            appendVectorJson(sb, "v14", v14Passed ? "pass" : "skip", v14Note, true);
             appendVectorJson(sb, "v17", miuiResult.v17_running_compat ? "pass" : "skip", miuiResult.v17_note, true);
             appendVectorJson(sb, "v18", miuiResult.v18_fullscreen_intent ? "pass" : "skip", miuiResult.v18_note, true);
             appendVectorJson(sb, "v19", miuiResult.v19_alarm_whitelist ? "pass" : "skip", miuiResult.v19_note, true);

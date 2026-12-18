@@ -56,6 +56,10 @@ public class Miui14A13GlobalServicesPatcher {
             Opcodes detectedOpcodes = null;
             boolean targetFound = false;
             int hookedMethodsCount = 0;
+            int primaryHookedParamCount = 0;
+            int amsOccurrences = 0;
+            int firstAmsDexIdx = Integer.MAX_VALUE;
+            boolean firstAmsHooked = false;
 
             List<String> orderedEntryNames = new ArrayList<>(entryNames);
             if (orderedEntryNames.remove(carrierEntryName)) {
@@ -84,35 +88,65 @@ public class Miui14A13GlobalServicesPatcher {
 
                     if (type.equals(TARGET_CLASS)) {
                         targetFound = true;
-                        System.out.println("  -> Located ActivityManagerService in " + entryName);
+                        amsOccurrences++;
+                        int curDexIdx = DexUtils.parseDexIndex(entryName);
+                        if (amsOccurrences > 1) {
+                            System.out.println("  -> [WARNING] Duplicate ActivityManagerService found in " + entryName
+                                + " (ported ROM shadowing risk; ART loads lowest-index DEX first)");
+                        } else {
+                            System.out.println("  -> Located ActivityManagerService in " + entryName);
+                        }
+                        boolean hookedInThisClass = false;
 
-                        List<Method> methods = new ArrayList<>();
+                        List<Method> classMethods = new ArrayList<>();
                         for (Method m : cd.getMethods()) {
-                            if (m.getName().equals("broadcastIntentLocked")) {
-                                int intentParamIdx = -1;
-                                int pIdx = 0;
-                                for (CharSequence pt : m.getParameterTypes()) {
-                                    if (pt.toString().equals("Landroid/content/Intent;")) {
-                                        intentParamIdx = pIdx;
-                                        break;
-                                    }
-                                    pIdx++;
-                                }
+                            classMethods.add(m);
+                        }
 
-                                int ownLocals = m.getImplementation() == null ? 0
-                                    : m.getImplementation().getRegisterCount() - DexUtils.paramRegCount(m);
-                                if (intentParamIdx == -1 || m.getImplementation() == null || ownLocals < 1) {
-                                    methods.add(m);
-                                    continue;
-                                }
+                        // Select only the primary (highest parameter count) matching broadcastIntentLocked
+                        // overload so delegating wrapper overloads never double-invoke FcmWakeFilter.applyFlags.
+                        int primaryIdx = -1;
+                        int primaryParamCount = -1;
+                        boolean primaryHasCallingUid = false;
+                        int eligibleOverloads = 0;
+                        for (int i = 0; i < classMethods.size(); i++) {
+                            Method m = classMethods.get(i);
+                            if (!m.getName().equals("broadcastIntentLocked") || m.getImplementation() == null) {
+                                continue;
+                            }
+                            int intentParamIdx = findIntentParamIndex(m);
+                            int totalRegs = m.getImplementation().getRegisterCount();
+                            int ownLocals = totalRegs - DexUtils.paramRegCount(m);
+                            if (intentParamIdx < 0 || ownLocals < 1
+                                    || DexUtils.paramRegister(m, totalRegs, intentParamIdx) < 0) {
+                                continue;
+                            }
+                            eligibleOverloads++;
+                            int paramCount = m.getParameterTypes().size();
+                            boolean hasCallingUid = DexUtils.findCallingUidParamIndex(m, intentParamIdx) >= 0;
+                            if (paramCount > primaryParamCount
+                                    || (paramCount == primaryParamCount && hasCallingUid && !primaryHasCallingUid)) {
+                                primaryParamCount = paramCount;
+                                primaryHasCallingUid = hasCallingUid;
+                                primaryIdx = i;
+                            }
+                        }
 
+                        if (eligibleOverloads > 1) {
+                            System.out.println("  -> Found " + eligibleOverloads
+                                + " broadcastIntentLocked overloads; hooking primary overload ("
+                                + primaryParamCount + " params) to avoid double-invocation");
+                        }
+
+                        List<Method> methods = new ArrayList<>(classMethods.size());
+                        for (int i = 0; i < classMethods.size(); i++) {
+                            Method m = classMethods.get(i);
+                            if (i == primaryIdx) {
+                                int intentParamIdx = findIntentParamIndex(m);
                                 MutableMethodImplementation mut = new MutableMethodImplementation(m.getImplementation());
                                 int totalRegs = mut.getRegisterCount();
+                                int ownLocals = totalRegs - DexUtils.paramRegCount(m);
                                 int intentReg = DexUtils.paramRegister(m, totalRegs, intentParamIdx);
-                                if (intentReg < 0) {
-                                    methods.add(m);
-                                    continue;
-                                }
 
                                 int callingUidParamIdx = DexUtils.findCallingUidParamIndex(m, intentParamIdx);
                                 int callingUidReg = (callingUidParamIdx >= 0 && ownLocals >= 2)
@@ -152,9 +186,16 @@ public class Miui14A13GlobalServicesPatcher {
                                     m.getAccessFlags(), m.getAnnotations(), m.getHiddenApiRestrictions(), mut));
                                 dexModified = true;
                                 hookedMethodsCount++;
+                                hookedInThisClass = true;
+                                primaryHookedParamCount = m.getParameterTypes().size();
                             } else {
                                 methods.add(m);
                             }
+                        }
+
+                        if (curDexIdx < firstAmsDexIdx) {
+                            firstAmsDexIdx = curDexIdx;
+                            firstAmsHooked = hookedInThisClass;
                         }
 
                         classesList.add(new ImmutableClassDef(
@@ -207,8 +248,9 @@ public class Miui14A13GlobalServicesPatcher {
                     spilledClasses, null, detectedOpcodes, Miui14A13GlobalServicesPatcher::isProtectedClass);
             }
 
-            if (!targetFound || hookedMethodsCount == 0 || replacementDexMap.isEmpty()) {
-                result.details = "Target class " + TARGET_CLASS + " not found or no broadcastIntentLocked methods hooked in services.jar";
+            if (!targetFound || hookedMethodsCount == 0 || replacementDexMap.isEmpty()
+                    || (firstAmsDexIdx != Integer.MAX_VALUE && !firstAmsHooked)) {
+                result.details = "Target class " + TARGET_CLASS + " not found, no broadcastIntentLocked methods hooked, or shadowed copy unpatched in services.jar";
                 return result;
             }
 
@@ -220,7 +262,9 @@ public class Miui14A13GlobalServicesPatcher {
 
             result.success = true;
             result.v1_wake_flag = true;
-            result.v1_note = "ActivityManagerService.broadcastIntentLocked (" + hookedMethodsCount + " overloads hooked)";
+            result.v1_note = hookedMethodsCount == 1
+                ? "ActivityManagerService.broadcastIntentLocked (primary overload, " + primaryHookedParamCount + " params)"
+                : "ActivityManagerService.broadcastIntentLocked (" + hookedMethodsCount + " overloads hooked)";
             result.details = "Vector 1 (Dynamic FCM Wake Filter Hook) successfully applied to MIUI 14 A13 Global services.jar";
             return result;
 
@@ -230,6 +274,17 @@ public class Miui14A13GlobalServicesPatcher {
             e.printStackTrace();
             return result;
         }
+    }
+
+    private static int findIntentParamIndex(Method m) {
+        int pIdx = 0;
+        for (CharSequence pt : m.getParameterTypes()) {
+            if (pt.toString().equals("Landroid/content/Intent;")) {
+                return pIdx;
+            }
+            pIdx++;
+        }
+        return -1;
     }
 
     private static boolean isProtectedClass(String type) {

@@ -34,6 +34,7 @@ public class FcmWakeFilter {
     private static final String CONF_NAME = "fcm_wake.conf";
     public static final String STATS_PATH = "/data/system/fcm_stats.json";
     public static final int FLAG_INCLUDE_STOPPED_PACKAGES = 0x00000020; // Intent.FLAG_INCLUDE_STOPPED_PACKAGES
+    public static final int FLAG_INSISTENT = 0x00000004; // Notification.FLAG_INSISTENT
 
     public static final int MODE_ALL = 0;
     public static final int MODE_WHITELIST = 1;
@@ -55,7 +56,26 @@ public class FcmWakeFilter {
     private static final String C2DM_PREFIX = "com.google.android.c2dm.intent.";
     private static final String ACTION_C2DM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE";
     private static final String ACTION_C2DM_REGISTRATION = "com.google.android.c2dm.intent.REGISTRATION";
+    private static final String ACTION_C2DM_RETRY = "com.google.android.c2dm.intent.RETRY";
+    private static final String ACTION_C2DM_SEND = "com.google.android.c2dm.intent.SEND";
+    private static final String ACTION_C2DM_REGISTER = "com.google.android.c2dm.intent.REGISTER";
+    private static final String ACTION_C2DM_UNREGISTER = "com.google.android.c2dm.intent.UNREGISTER";
+    public static final String ACTION_GCM_RECONNECT = "com.google.android.intent.action.GCM_RECONNECT";
+    public static final String ACTION_GCM_DISCONNECTED = "com.google.android.gcm.DISCONNECTED";
+    public static final String ACTION_GCM_CONNECTED = "com.google.android.gcm.CONNECTED";
+    public static final String ACTION_GCM_HEARTBEAT = "com.google.android.gms.gcm.HEARTBEAT_ALARM";
+    public static final String ACTION_MCS_HEARTBEAT = "com.google.android.intent.action.MCS_HEARTBEAT";
+    public static final String ACTION_GTALK_HEARTBEAT = "com.google.android.intent.action.GTALK_HEARTBEAT";
+    public static final String ACTION_SEND_IDLE = "com.google.android.intent.action.SEND_IDLE";
+    private static final String ACTION_CONNECTIVITY_CHANGE = "android.net.conn.CONNECTIVITY_CHANGE";
+    private static final String GMS_GCM_PREFIX = "com.google.android.gms.gcm.";
+    private static final String GCM_PREFIX = "com.google.android.gcm.";
     private static final String GMS_PKG = "com.google.android.gms";
+    private static final String GSF_PKG = "com.google.android.gsf";
+    private static final String GMS_PKG_DOT_PREFIX = "com.google.android.gms.";
+    private static final String GSF_PKG_DOT_PREFIX = "com.google.android.gsf.";
+    private static final String GAPPS_PROC = "com.google.process.gapps";
+    private static final String GSERVICES_PROC = "com.google.process.gservices";
     private static final String SYSTEM_ANDROID_PKG = "android";
     private static final String SYSTEMUI_PKG = "com.android.systemui";
     private static final long PENDING_CALLEE_TTL_MS = 2000L;
@@ -74,8 +94,9 @@ public class FcmWakeFilter {
 
     // Bounded zero-timer post-C2DM re-freeze grace window (package -> elapsedRealtime deadline ms)
     private static final int MAX_WAKE_GRACE_ENTRIES = 64;
+    private static final Object sWakeGraceLock = new Object();
     private static final ConcurrentHashMap<String, Long> sWakeGraceUntil = new ConcurrentHashMap<String, Long>();
-    private static volatile long sMaxWakeGraceUntil = 0L;
+    private static final AtomicLong sMaxWakeGraceUntil = new AtomicLong(0L);
 
     // Zero-overhead live event counters (incremented only on actual hook events)
     private static final AtomicLong sC2dmAllowed = new AtomicLong(0);
@@ -181,8 +202,10 @@ public class FcmWakeFilter {
     private static volatile int sConsecutiveErrors = 0;
 
     static {
-        syncConfigInternal(false);
+        // Start FileObserver BEFORE initial config read so writes occurring during boot
+        // cannot fall into a TOCTOU gap between syncConfigInternal and startWatching.
         startConfigWatcher();
+        syncConfigInternal(false);
     }
 
     private static volatile android.os.FileObserver sFileObserver;
@@ -262,8 +285,8 @@ public class FcmWakeFilter {
                         syncConfigInternal(true);
                     }
                 };
-                sFileObserver = observer;
                 observer.startWatching();
+                sFileObserver = observer;
             } catch (Throwable t) {
                 sFileObserver = null;
                 logWarn("Failed to start config FileObserver", t);
@@ -311,6 +334,27 @@ public class FcmWakeFilter {
         } catch (Throwable ignored) {
             return stockCancel;
         }
+    }
+
+    /**
+     * Overload preserving FLAG_INSISTENT (4) alerts (alarms, incoming calls, repeating sirens):
+     * silent updates must always be allowed to clear an insistent looping alert.
+     */
+    public static boolean shouldCancelEffectsOnUpdate(boolean stockCancel, int notifFlags) {
+        if (!stockCancel) {
+            return false;
+        }
+        if ((notifFlags & FLAG_INSISTENT) != 0) {
+            return true;
+        }
+        return shouldCancelEffectsOnUpdate(true);
+    }
+
+    /**
+     * Gate overload for clearSoundLocked / clearVibrateLocked when stockCancel is already true.
+     */
+    public static boolean shouldCancelEffectsOnUpdate(int notifFlags) {
+        return shouldCancelEffectsOnUpdate(true, notifFlags);
     }
 
     /**
@@ -402,11 +446,50 @@ public class FcmWakeFilter {
         }
     }
 
+    private static boolean isGmsPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        return GMS_PKG.equals(pkg)
+            || GSF_PKG.equals(pkg)
+            || pkg.startsWith(GMS_PKG_DOT_PREFIX)
+            || pkg.startsWith(GSF_PKG_DOT_PREFIX)
+            || GAPPS_PROC.equals(pkg)
+            || GSERVICES_PROC.equals(pkg);
+    }
+
+    private static boolean isInActiveWakeGrace(String base, boolean countHit) {
+        if (base == null || base.isEmpty()) {
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now >= sMaxWakeGraceUntil.get() || sWakeGraceUntil.isEmpty()) {
+            return false; // Fast path: atomic read, 0 allocations
+        }
+        checkConfig();
+        if (!sConfig.wakeGraceEnabled) {
+            return false;
+        }
+        Long until = sWakeGraceUntil.get(base);
+        if (until == null) {
+            return false;
+        }
+        if (now < until.longValue()) {
+            if (countHit) {
+                sWakeGraceSaved.incrementAndGet();
+            }
+            return true;
+        }
+        sWakeGraceUntil.remove(base, until);
+        return false;
+    }
+
     /**
-     * Hooked in AurogonFilterManager.filter(int uid, String pkgName, int reason) (Vector 9).
-     * Always shields GMS (exact Vector 9 behavior) and optionally shields recently C2DM-woken
-     * apps for 15 seconds (WAKE_GRACE=1, default on) so they can finish fetching message payloads
-     * before Greeze/Aurogon freezes them again. Zero timers, zero wakelocks.
+     * Hooked in AurogonFilterManager.filter(int uid, String pkgName, int reason) (Vector 9)
+     * and GreezeManagerService.freezeProcess / isAllowByGoogleFreeze.
+     * Always shields GMS/GSF and optionally shields recently C2DM-woken apps for 15 seconds
+     * (WAKE_GRACE=1, default on) so they can finish fetching message payloads before Greeze/Aurogon
+     * freezes them again. Zero timers, zero wakelocks.
      */
     public static boolean shouldShieldFromFreeze(String pkg) {
         if (pkg == null || pkg.isEmpty()) {
@@ -417,29 +500,139 @@ public class FcmWakeFilter {
             if (base == null || base.isEmpty()) {
                 return false;
             }
-            if (GMS_PKG.equals(base)) {
+            if (isGmsPackage(base)) {
                 return true;
             }
-            long now = SystemClock.elapsedRealtime();
-            if (now >= sMaxWakeGraceUntil || sWakeGraceUntil.isEmpty()) {
-                return false; // Fast path: volatile check, 0 allocations
-            }
-            checkConfig();
-            if (!sConfig.wakeGraceEnabled) {
-                return false;
-            }
-            Long until = sWakeGraceUntil.get(base);
-            if (until == null) {
-                return false;
-            }
-            if (now < until.longValue()) {
-                sWakeGraceSaved.incrementAndGet();
+            return isInActiveWakeGrace(base, true);
+        } catch (Throwable ignored) {
+            return isGmsPackage(pkg);
+        }
+    }
+
+    /**
+     * Hooked in GreezeManagerService.freezeProcess(RunningProcess, ...).
+     * Checks both RunningProcess.processName (e.g. "com.google.android.gms.persistent")
+     * and every package in RunningProcess.pkgList so apps using custom/dotted android:process
+     * names are also properly shielded during their 15s post-C2DM wake grace window.
+     */
+    public static boolean shouldShieldProcessFromFreeze(String processName, String[] pkgList) {
+        try {
+            if (shouldShieldFromFreeze(processName)) {
                 return true;
             }
-            sWakeGraceUntil.remove(base, until);
+            if (pkgList != null) {
+                for (int i = 0; i < pkgList.length; i++) {
+                    if (shouldShieldFromFreeze(pkgList[i])) {
+                        return true;
+                    }
+                }
+            }
             return false;
         } catch (Throwable ignored) {
-            return GMS_PKG.equals(pkg);
+            return isGmsPackage(basePackage(processName));
+        }
+    }
+
+    /**
+     * Hooked in AlarmManagerServiceStubImpl (isExemptFromSsru, checkAlarmIsAllowedSend,
+     * alignAlarmLocked, adjustAlarmLocked) to prevent screen-off alarm deferral (1-year SSRU,
+     * 3-day pending, 5-min tag alignment, Whetstone block) from breaking GMS/GSF MCS keepalive
+     * or immediate post-push wake alarms while preserving stock battery savings for other apps.
+     */
+    public static boolean shouldExemptAlarm(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        try {
+            String base = basePackage(pkg);
+            if (base == null || base.isEmpty()) {
+                return false;
+            }
+            if (isGmsPackage(base)) {
+                return true;
+            }
+            return isInActiveWakeGrace(base, false);
+        } catch (Throwable ignored) {
+            return isGmsPackage(pkg);
+        }
+    }
+
+    /**
+     * Hooked in GreezeManagerService.isRestrictBackgroundAction(...) on HyperOS 3/4.
+     * Ensures frozen GMS/GSF, apps inside their 15s post-C2DM wake grace window, and
+     * FCM-allowed apps invoked by GMS (service/provider start/bind) are thawed even when
+     * the screen is off, while leaving all unrelated apps under stock Greeze power saving.
+     */
+    public static boolean shouldThawBackgroundAction(String callerPkgName, String calleePkgName) {
+        try {
+            String calleeBase = basePackage(calleePkgName);
+            if (calleeBase != null) {
+                calleeBase = calleeBase.trim();
+            }
+            if (isGmsPackage(calleeBase)) {
+                return true;
+            }
+            if (calleeBase != null && !calleeBase.isEmpty() && isInActiveWakeGrace(calleeBase, true)) {
+                return true;
+            }
+            String callerBase = basePackage(callerPkgName);
+            if (callerBase != null) {
+                callerBase = callerBase.trim();
+            }
+            if (!isGmsPackage(callerBase)) {
+                return false;
+            }
+            checkConfig();
+            ConfigSnapshot cfg = sConfig;
+            boolean allowed;
+            if (cfg.currentMode == MODE_ALL) {
+                allowed = true;
+            } else if (calleeBase == null || calleeBase.isEmpty()) {
+                allowed = (cfg.currentMode == MODE_BLACKLIST);
+            } else {
+                allowed = isPackageAllowed(calleeBase);
+            }
+            if (allowed) {
+                sGreezeThawed.incrementAndGet();
+                if (cfg.wakeGraceEnabled && calleeBase != null && !calleeBase.isEmpty()) {
+                    stampWakeGrace(calleeBase);
+                }
+                return true;
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Hooked in BroadcastQueueModernStubImpl / BroadcastQueueImpl.checkApplicationAutoStart (Vector 4).
+     * Allows both C2DM RECEIVE and REGISTRATION broadcasts to bypass HyperOS/MIUI AutoStart
+     * restrictions while honoring the configured MODE (ALL / WHITELIST / BLACKLIST).
+     */
+    public static boolean shouldAllowC2dmAutoStart(String action, String targetPkg) {
+        if (action == null || !action.startsWith(C2DM_PREFIX)) {
+            return false;
+        }
+        if (!ACTION_C2DM_RECEIVE.equals(action) && !ACTION_C2DM_REGISTRATION.equals(action)) {
+            return false;
+        }
+        try {
+            checkConfig();
+            ConfigSnapshot cfg = sConfig;
+            if (cfg.currentMode == MODE_ALL) {
+                return true;
+            }
+            String pkg = basePackage(targetPkg);
+            if (pkg != null) {
+                pkg = pkg.trim();
+            }
+            if (pkg == null || pkg.isEmpty()) {
+                return cfg.currentMode == MODE_BLACKLIST;
+            }
+            return isPackageAllowed(pkg);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -475,31 +668,43 @@ public class FcmWakeFilter {
         }
     }
 
-    private static void stampWakeGrace(String pkg) {
-        String base = basePackage(pkg);
-        if (base == null || base.isEmpty()) return;
-        long now = SystemClock.elapsedRealtime();
-        long deadline = now + WAKE_GRACE_DURATION_MS;
-        if (sWakeGraceUntil.size() >= MAX_WAKE_GRACE_ENTRIES && !sWakeGraceUntil.containsKey(base)) {
-            String oldestKey = null;
-            long oldestVal = Long.MAX_VALUE;
-            for (Iterator<Map.Entry<String, Long>> it = sWakeGraceUntil.entrySet().iterator(); it.hasNext(); ) {
-                Map.Entry<String, Long> e = it.next();
-                long v = e.getValue().longValue();
-                if (v <= now) {
-                    it.remove();
-                } else if (v < oldestVal) {
-                    oldestVal = v;
-                    oldestKey = e.getKey();
-                }
+    private static void advanceMaxWakeGrace(long deadline) {
+        while (true) {
+            long prev = sMaxWakeGraceUntil.get();
+            if (deadline <= prev) {
+                return;
             }
-            if (sWakeGraceUntil.size() >= MAX_WAKE_GRACE_ENTRIES && oldestKey != null) {
-                sWakeGraceUntil.remove(oldestKey, Long.valueOf(oldestVal));
+            if (sMaxWakeGraceUntil.compareAndSet(prev, deadline)) {
+                return;
             }
         }
-        sWakeGraceUntil.put(base, Long.valueOf(deadline));
-        if (deadline > sMaxWakeGraceUntil) {
-            sMaxWakeGraceUntil = deadline;
+    }
+
+    private static void stampWakeGrace(String pkg) {
+        String base = basePackage(pkg);
+        if (base == null || base.isEmpty() || isGmsPackage(base)) return;
+        long now = SystemClock.elapsedRealtime();
+        long deadline = now + WAKE_GRACE_DURATION_MS;
+        synchronized (sWakeGraceLock) {
+            if (sWakeGraceUntil.size() >= MAX_WAKE_GRACE_ENTRIES && !sWakeGraceUntil.containsKey(base)) {
+                String oldestKey = null;
+                long oldestVal = Long.MAX_VALUE;
+                for (Iterator<Map.Entry<String, Long>> it = sWakeGraceUntil.entrySet().iterator(); it.hasNext(); ) {
+                    Map.Entry<String, Long> e = it.next();
+                    long v = e.getValue().longValue();
+                    if (v <= now) {
+                        it.remove();
+                    } else if (v < oldestVal) {
+                        oldestVal = v;
+                        oldestKey = e.getKey();
+                    }
+                }
+                if (sWakeGraceUntil.size() >= MAX_WAKE_GRACE_ENTRIES && oldestKey != null) {
+                    sWakeGraceUntil.remove(oldestKey, Long.valueOf(oldestVal));
+                }
+            }
+            sWakeGraceUntil.put(base, Long.valueOf(deadline));
+            advanceMaxWakeGrace(deadline);
         }
     }
 
@@ -533,6 +738,18 @@ public class FcmWakeFilter {
     }
 
     /**
+     * Zero-argument ThreadLocal cleanup injected before every RETURN/THROW in MIUI 14
+     * GreezeManagerService.isRestrictBackgroundAction so stale callees can never leak
+     * even when ownLocals == 1 or inside try/catch blocks.
+     */
+    public static void clearGreezeCallee() {
+        try {
+            sPendingCallee.remove();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * Hooked at the head of GreezeManagerService.isNeedAllowRequest(...) on MIUI 14.
      * Returns:
      *   1  -> Allow thaw (stock logic then invokes thawUid)
@@ -544,7 +761,7 @@ public class FcmWakeFilter {
             PendingCallee pending = sPendingCallee.get();
             sPendingCallee.remove();
 
-            if (!GMS_PKG.equals(callerPkgName) || pending == null) {
+            if (!isGmsPackage(callerPkgName) || pending == null) {
                 return -1;
             }
             long age = SystemClock.elapsedRealtime() - pending.timestampMs;
@@ -670,17 +887,54 @@ public class FcmWakeFilter {
         }
     }
 
+    private static boolean isGmsKeepaliveAction(String action) {
+        return ACTION_GCM_RECONNECT.equals(action)
+            || ACTION_GCM_DISCONNECTED.equals(action)
+            || ACTION_GCM_CONNECTED.equals(action)
+            || ACTION_GCM_HEARTBEAT.equals(action)
+            || ACTION_MCS_HEARTBEAT.equals(action)
+            || ACTION_GTALK_HEARTBEAT.equals(action)
+            || ACTION_SEND_IDLE.equals(action)
+            || action.startsWith(GMS_GCM_PREFIX)
+            || action.startsWith(GCM_PREFIX)
+            || ACTION_C2DM_RETRY.equals(action)
+            || ACTION_C2DM_SEND.equals(action)
+            || ACTION_C2DM_REGISTER.equals(action)
+            || ACTION_C2DM_UNREGISTER.equals(action);
+    }
+
     /**
      * Called from DomesticPolicyManager / GreezeManagerService
      * during Screen-OFF broadcast evaluation.
      *
      * Returns:
-     *   1  -> C2DM RECEIVE/REGISTRATION broadcast ALLOWED to thaw process in Screen-OFF
+     *   1  -> GMS/GSF MCS keepalive, GMS CONNECTIVITY_CHANGE, or allowed C2DM RECEIVE/REGISTRATION
+     *         broadcast ALLOWED in Screen-OFF
      *   0  -> C2DM RECEIVE/REGISTRATION broadcast DENIED thaw in Screen-OFF (stays frozen)
-     *  -1  -> Non-C2DM broadcast (defer to original Greeze domestic policy)
+     *  -1  -> Unrelated broadcast (defer to original Greeze domestic policy)
      */
     public static int checkGreezeBroadcastAllow(String action, String calleePkgName) {
-        if (action == null || !action.startsWith(C2DM_PREFIX)) {
+        if (action == null) {
+            return -1;
+        }
+        String targetPkg = basePackage(calleePkgName);
+        if (targetPkg != null) {
+            targetPkg = targetPkg.trim();
+        }
+        // GMS/GSF is unconditionally shielded by shouldShieldFromFreeze() without stamping sWakeGraceUntil,
+        // so keepalive broadcasts never degrade the 0-allocation fast-path for unrelated apps.
+        // Restrict keepalive / gcm.* / c2dm retry exemptions strictly to GMS/GSF receivers (or unspecified
+        // target) so 3rd-party GcmNetworkManager jobs (e.g. ACTION_TASK_READY) cannot bypass Greeze.
+        if (isGmsKeepaliveAction(action)) {
+            if (targetPkg == null || targetPkg.isEmpty() || isGmsPackage(targetPkg)) {
+                return 1;
+            }
+            return -1;
+        }
+        if (ACTION_CONNECTIVITY_CHANGE.equals(action) && isGmsPackage(targetPkg)) {
+            return 1; // Let GMS/GSF rebuild its MCS push socket on Wi-Fi <-> cellular transitions while screen is off
+        }
+        if (!action.startsWith(C2DM_PREFIX)) {
             return -1; // Not C2DM, pass through to stock Greeze policy
         }
         try {
@@ -693,11 +947,6 @@ public class FcmWakeFilter {
             // Fast sync configuration from /data/system/fcm_wake.conf
             checkConfig();
             ConfigSnapshot cfg = sConfig;
-
-            String targetPkg = basePackage(calleePkgName);
-            if (targetPkg != null) {
-                targetPkg = targetPkg.trim();
-            }
 
             boolean allowed;
             if (cfg.currentMode == MODE_ALL) {
@@ -864,8 +1113,9 @@ public class FcmWakeFilter {
     }
 
     public static boolean isPackageInFilterSet(String pkg) {
-        if (pkg == null) return false;
+        if (pkg == null || pkg.isEmpty()) return false;
         try {
+            checkConfig();
             Set<String> set = sConfig.packageFilterSet;
             if (set.contains(pkg)) {
                 return true;
@@ -925,17 +1175,20 @@ public class FcmWakeFilter {
         if (!sLastRetryTimestamp.compareAndSet(last, now)) {
             return;
         }
-        syncConfigInternal(false);
         if (sFileObserver == null) {
             startConfigWatcher();
         }
+        syncConfigInternal(false);
     }
 
     private static void syncConfigInternal(boolean force) {
+        syncConfigFromFile(new File(CONF_PATH), force);
+    }
+
+    static void syncConfigFromFile(File confFile, boolean force) {
         synchronized (sReloadLock) {
             try {
-                File confFile = new File(CONF_PATH);
-                if (!confFile.exists()) {
+                if (confFile == null || !confFile.exists()) {
                     sConsecutiveErrors = 0;
                     if (sLastModified != 0 || force) {
                         sConfig = ConfigSnapshot.DEFAULT;
@@ -1052,15 +1305,14 @@ public class FcmWakeFilter {
                     unthrottleAlert
                 );
                 if (!wakeGrace) {
-                    sWakeGraceUntil.clear();
-                    sMaxWakeGraceUntil = 0L;
+                    synchronized (sWakeGraceLock) {
+                        sWakeGraceUntil.clear();
+                        sMaxWakeGraceUntil.set(0L);
+                    }
                 }
                 sLastModified = modified;
                 sLastLength = length;
                 sConsecutiveErrors = 0;
-                if (sFileObserver == null) {
-                    startConfigWatcher();
-                }
             } catch (Throwable t) {
                 // Failsafe fallback: preserve last valid snapshot on transient read/EACCES errors
                 // and let checkConfig bounded retry self-heal once permissions/file recover.

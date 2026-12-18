@@ -139,10 +139,46 @@
         document.querySelectorAll('[data-i18n-ph]').forEach(el => {
             el.placeholder = t(el.getAttribute('data-i18n-ph'));
         });
+        document.querySelectorAll('[data-i18n-aria]').forEach(el => {
+            el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
+        });
+        document.querySelectorAll('[data-i18n-title]').forEach(el => {
+            el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
+        });
         document.documentElement.lang = LANG;
         const sel = document.getElementById('langSelect');
         if (sel) sel.value = LANG;
         document.documentElement.classList.remove('i18n-pending');
+    }
+
+    function refreshLocalizedDynamicUI() {
+        applyI18n();
+        updateModeUI();
+        updateKeepUI();
+        updateUnfoldUI();
+        updateWakeGraceUI();
+        updateSoundFixUI();
+        updateChannelSyncUI();
+        renderGmsParityState();
+        if (romState !== null || romLoadAttempted) renderRomStatus();
+        if (installedApps.length) {
+            filterApps();
+        } else if (!isLoadingApps && statusLoadFailed) {
+            renderStatusLoadErrorInList();
+        } else if (!isLoadingApps && hasStatusData) {
+            filterApps();
+        }
+        if (notifOn !== null || notifLoadAttempted) renderNotif({ preserveWindow: true });
+        if (lastDiagData) {
+            renderDiagnostics(lastDiagData);
+        } else if (diagLoadFailed) {
+            renderDiagErrorState();
+        }
+        renderPushTestResult();
+        const diagModal = document.getElementById('diagModal');
+        if (diagModal && diagModal.classList.contains('show')) {
+            populatePushTestSelect();
+        }
     }
 
     async function setLang(code) {
@@ -156,30 +192,10 @@
             }
         }
         if (DICT[code]) {
-            applyI18n();
-            updateModeUI();
-            updateKeepUI();
-            updateUnfoldUI();
-            updateSoundFixUI();
-            updateChannelSyncUI();
-            if (currentGmsParity) updateGmsParityUI(currentGmsParity);
-            if (romState) renderRomStatus();
-            if (installedApps.length) filterApps();
-            renderNotif();
-            if (lastDiagData) renderDiagnostics(lastDiagData);
+            refreshLocalizedDynamicUI();
         }
         await loadDict(code);
-        applyI18n();
-        updateModeUI();
-        updateKeepUI();
-        updateUnfoldUI();
-        updateSoundFixUI();
-        updateChannelSyncUI();
-        if (currentGmsParity) updateGmsParityUI(currentGmsParity);
-        if (installedApps.length) filterApps(); else if (!isLoadingApps) loadStatus();
-        renderRomStatus();
-        renderNotif();
-        if (lastDiagData) renderDiagnostics(lastDiagData);
+        refreshLocalizedDynamicUI();
     }
 
     async function initI18n() {
@@ -207,6 +223,7 @@
      * Framework patch state (OTA guard)
      * ====================================================================== */
     let romState = null;
+    let romLoadAttempted = false;
 
     function joinErr(prefix, detail) {
         const p = String(prefix || '').trim();
@@ -255,9 +272,12 @@
         if (reqId !== romStatusReqId) return;
         if (res && res.success && res.data && res.data.state) {
             romState = res.data;
+            romLoadAttempted = true;
             saveStateCache({ rom_state: romState });
         } else {
             romState = null;
+            romLoadAttempted = true;
+            saveStateCache({ rom_state: null });
         }
         renderRomStatus();
     }
@@ -285,6 +305,7 @@
             document.getElementById('romStored').textContent = '—';
             document.getElementById('romLive').textContent = '—';
             hint.innerHTML = escapeHtml(t('rom.hint.unavailable'));
+            btn.disabled = true;
             setRepatchVisible(false);
             return;
         }
@@ -293,7 +314,8 @@
         document.getElementById('romStored').textContent = romState.stored || '—';
         document.getElementById('romLive').textContent =
             romState.active === 'yes' ? t('rom.live.patched') :
-            romState.active === 'partial' ? t('rom.live.partial') : t('rom.live.stock');
+            romState.active === 'partial' ? t('rom.live.partial') :
+            romState.active === 'no' ? t('rom.live.stock') : '—';
 
         const knownStates = new Set(['checking', 'ok', 'pending', 'running', 'failed', 'reboot', 'inactive', 'unknown']);
         const state = knownStates.has(romState.state) ? romState.state : 'unknown';
@@ -364,12 +386,75 @@
     let soundFixActive = false;
 
     let hasStatusData = false;
+    let statusLoadFailed = false;
+    let lastStatusLoadError = '';
+    let hasSoundFixData = false;
+    let hasChannelSyncData = false;
+
+    function setButtonBusy(btn, busy, busyKey, idleKey) {
+        if (!btn) return;
+        const spinner = btn.querySelector('.btn-spinner');
+        const label = btn.querySelector('.btn-label');
+        if (spinner) spinner.style.display = busy ? 'inline-block' : 'none';
+        const key = busy ? busyKey : idleKey;
+        if (label) {
+            if (key) {
+                label.setAttribute('data-i18n', key);
+                label.textContent = stripLeadingEmoji(t(key));
+            }
+        } else if (key) {
+            btn.textContent = stripLeadingEmoji(t(key));
+        }
+    }
+
+    function pickSoundFeatures(src) {
+        if (!src || typeof src !== 'object') return {};
+        const clean = {};
+        if (src.miui_cooldown !== undefined) clean.miui_cooldown = !!src.miui_cooldown;
+        if (src.android15_cooldown !== undefined) clean.android15_cooldown = !!src.android15_cooldown;
+        if (src.offbody_mute !== undefined) clean.offbody_mute = !!src.offbody_mute;
+        return clean;
+    }
+
+    function pickAlertFixConfig(src) {
+        if (!src || typeof src !== 'object') return {};
+        const clean = {};
+        if (src.group_alert_fix !== undefined) clean.group_alert_fix = !!src.group_alert_fix;
+        if (src.anti_mute_update !== undefined) clean.anti_mute_update = !!src.anti_mute_update;
+        if (src.unthrottle_alert !== undefined) clean.unthrottle_alert = !!src.unthrottle_alert;
+        return clean;
+    }
+
+    function pickChannelSyncConfig(src) {
+        if (!src || typeof src !== 'object') return {};
+        const clean = {};
+        if (src.auto_sync_boot !== undefined) clean.auto_sync_boot = !!src.auto_sync_boot;
+        if (src.sync_sound !== undefined) clean.sync_sound = !!src.sync_sound;
+        if (src.sync_vibration !== undefined) clean.sync_vibration = !!src.sync_vibration;
+        if (src.sync_lockscreen !== undefined) clean.sync_lockscreen = !!src.sync_lockscreen;
+        if (src.sync_float !== undefined) clean.sync_float = !!src.sync_float;
+        return clean;
+    }
+
+    function setSwitchLocked(sw, locked) {
+        if (!sw) return;
+        sw.disabled = !!locked;
+        const lbl = (sw.closest && sw.closest('.switch')) || sw.parentElement;
+        if (lbl && lbl.style) {
+            lbl.style.opacity = locked ? '0.35' : '1';
+            lbl.style.pointerEvents = locked ? 'none' : 'auto';
+        }
+    }
 
     function updateSoundFixUI(active, hasBackup, features) {
-        if (active !== undefined) soundFixActive = !!active;
+        if (active !== undefined) {
+            soundFixActive = !!active;
+            hasSoundFixData = true;
+        }
         if (hasBackup !== undefined) soundFixHasBackup = !!hasBackup;
         if (features) {
-            soundFeatures = Object.assign(soundFeatures, features);
+            soundFeatures = Object.assign(soundFeatures, pickSoundFeatures(features));
+            hasSoundFixData = true;
         }
 
         const swMiui = document.getElementById('switchMiuiCooldown');
@@ -379,9 +464,13 @@
         const btnApply = document.getElementById('btnApplySound');
         const btnRestore = document.getElementById('btnRestoreSound');
 
-        if (swMiui) swMiui.checked = !!soundFeatures.miui_cooldown;
-        if (swA15) swA15.checked = !!soundFeatures.android15_cooldown;
-        if (swOffbody) swOffbody.checked = !!soundFeatures.offbody_mute;
+        const hasSound = hasStatusData || hasSoundFixData;
+        if (swMiui) swMiui.checked = hasSound && !!soundFeatures.miui_cooldown;
+        if (swA15) swA15.checked = hasSound && !!soundFeatures.android15_cooldown;
+        if (swOffbody) swOffbody.checked = hasSound && !!soundFeatures.offbody_mute;
+        setSwitchLocked(swMiui, !hasSound);
+        setSwitchLocked(swA15, !hasSound);
+        setSwitchLocked(swOffbody, !hasSound);
 
         const countActive = (soundFeatures.miui_cooldown ? 1 : 0) +
                             (soundFeatures.android15_cooldown ? 1 : 0) +
@@ -391,9 +480,13 @@
                             (alertFixConfig.unthrottle_alert ? 1 : 0);
 
         if (badge) {
-            if (!hasStatusData && active === undefined && !features) {
+            if (!hasSound) {
                 badge.className = 'status-pill status-stopped';
-                badge.textContent = t('sound.badge.stock');
+                if (statusLoadFailed) {
+                    badge.textContent = t('parity.unknown');
+                } else {
+                    badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+                }
             } else if (countActive === 6) {
                 badge.className = 'status-pill status-running';
                 badge.textContent = t('sound.badge.active');
@@ -406,11 +499,12 @@
             }
         }
 
-        if (btnApply) {
-            btnApply.style.opacity = (countActive === 6) ? '0.75' : '1';
+        if (btnApply && !soundCardBusy) {
+            btnApply.disabled = !hasSound || (countActive === 6);
+            btnApply.style.opacity = '';
         }
         if (btnRestore) {
-            btnRestore.style.display = (countActive > 0 || soundFixHasBackup) ? 'inline-flex' : 'none';
+            btnRestore.style.display = (hasSound && (countActive > 0 || soundFixHasBackup)) ? 'inline-flex' : 'none';
         }
     }
 
@@ -418,10 +512,11 @@
         try {
             const res = await execAction('get_sound_fix_status');
             if (res && res.success && res.data) {
-                updateSoundFixUI(res.data.active, res.data.has_backup, res.data.features);
+                hasSoundFixData = true;
                 if (res.data.alert_fix) {
-                    updateAlertFixUI(res.data.alert_fix);
+                    updateAlertFixUI(res.data.alert_fix, true);
                 }
+                updateSoundFixUI(res.data.active, res.data.has_backup, res.data.features);
                 saveStateCache();
             }
         } catch (e) {
@@ -439,7 +534,7 @@
     let soundCardBusy = false;
 
     async function toggleSoundFeature(featureName, isEnabled) {
-        if (soundCardBusy) {
+        if ((!hasStatusData && !hasSoundFixData) || soundCardBusy) {
             updateSoundFixUI();
             return;
         }
@@ -448,6 +543,7 @@
         if (soundFeatureSaveInProgress) return;
 
         soundFeatureSaveInProgress = true;
+        let hadError = false;
         try {
             while (soundFeatureQueue.size > 0) {
                 const nextEntry = soundFeatureQueue.entries().next().value;
@@ -455,57 +551,62 @@
                 const enabled = nextEntry[1];
                 soundFeatureQueue.delete(feat);
 
-                const res = await execAction('set_sound_feature', { feature: feat, enabled: enabled });
-                if (res && res.success && res.data) {
-                    if (soundFeatureQueue.size === 0) {
-                        updateSoundFixUI(res.data.active, res.data.has_backup ?? true, res.data.features);
-                        saveStateCache();
-                        const soundTitles = {
-                            'miui_cooldown': t('sound.feat.miui_cooldown'),
-                            'android15_cooldown': t('sound.feat.android15_cooldown'),
-                            'offbody_mute': t('sound.feat.offbody')
-                        };
-                        showSwitchToast(soundTitles[feat] || feat, enabled);
+                try {
+                    const res = await execAction('set_sound_feature', { feature: feat, enabled: enabled });
+                    if (res && res.success && res.data) {
+                        hasSoundFixData = true;
+                        if (soundFeatureQueue.size === 0) {
+                            updateSoundFixUI(res.data.active, res.data.has_backup ?? true, res.data.features);
+                            saveStateCache();
+                            const soundTitles = {
+                                'miui_cooldown': t('sound.feat.miui_cooldown'),
+                                'android15_cooldown': t('sound.feat.android15_cooldown'),
+                                'offbody_mute': t('sound.feat.offbody')
+                            };
+                            showSwitchToast(soundTitles[feat] || feat, enabled);
+                        }
+                    } else {
+                        hadError = true;
+                        showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                     }
-                } else {
-                    soundFeatureQueue.clear();
-                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
-                    await loadSoundFixStatus();
+                } catch (e) {
+                    hadError = true;
+                    showToast(joinErr(t('alert.saveError'), e.message));
                 }
             }
-        } catch (e) {
-            soundFeatureQueue.clear();
-            showToast(joinErr(t('alert.saveError'), e.message));
-            await loadSoundFixStatus();
+            if (hadError) {
+                await loadSoundFixStatus();
+            }
         } finally {
             soundFeatureSaveInProgress = false;
         }
     }
 
     async function applySoundFix() {
-        if (soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
+        if ((!hasStatusData && !hasSoundFixData) || soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
         soundCardBusy = true;
         const btn = document.getElementById('btnApplySound');
         if (btn) {
             btn.disabled = true;
             btn.style.opacity = '0.7';
-            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + escapeHtml(stripLeadingEmoji(t('sound.btn.apply')));
+            setButtonBusy(btn, true, 'sound.btn.apply', 'sound.btn.apply');
         }
         await new Promise(r => setTimeout(r, 40));
         try {
             const res = await execAction('apply_sound_fix');
             if (res && res.success) {
+                hasSoundFixData = true;
                 showToast(t('sound.toast.applied'));
                 if (res.data) {
-                    updateSoundFixUI(res.data.active, true, res.data.features || {
-                        miui_cooldown: true,
-                        android15_cooldown: true,
-                        offbody_mute: true
-                    });
                     updateAlertFixUI(res.data.alert_fix || {
                         group_alert_fix: true,
                         anti_mute_update: true,
                         unthrottle_alert: true
+                    }, true);
+                    updateSoundFixUI(res.data.active, true, res.data.features || {
+                        miui_cooldown: true,
+                        android15_cooldown: true,
+                        offbody_mute: true
                     });
                     saveStateCache();
                 } else {
@@ -522,36 +623,39 @@
             soundCardBusy = false;
             if (btn) {
                 btn.disabled = false;
-                btn.textContent = stripLeadingEmoji(t('sound.btn.apply'));
+                btn.style.opacity = '';
+                setButtonBusy(btn, false, 'sound.btn.apply', 'sound.btn.apply');
             }
             updateSoundFixUI();
         }
     }
 
     async function restoreSoundFix() {
-        if (soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
+        if ((!hasStatusData && !hasSoundFixData) || soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
         soundCardBusy = true;
         const btn = document.getElementById('btnRestoreSound');
         if (btn) {
             btn.disabled = true;
             btn.style.opacity = '0.7';
-            btn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + escapeHtml(stripLeadingEmoji(t('sound.btn.restore')));
+            setButtonBusy(btn, true, 'sound.btn.restore', 'sound.btn.restore');
         }
         await new Promise(r => setTimeout(r, 40));
+        const hadBackup = !!soundFixHasBackup;
         try {
             const res = await execAction('restore_sound_fix');
             if (res && res.success) {
-                showToast(t('sound.toast.restored'));
+                hasSoundFixData = true;
+                showToast(hadBackup ? t('sound.toast.restored') : t('sound.toast.restored_defaults'));
                 if (res.data) {
-                    updateSoundFixUI(res.data.active, res.data.has_backup ?? false, res.data.features || {
-                        miui_cooldown: false,
-                        android15_cooldown: false,
-                        offbody_mute: false
-                    });
                     updateAlertFixUI(res.data.alert_fix || {
                         group_alert_fix: false,
                         anti_mute_update: false,
                         unthrottle_alert: false
+                    }, true);
+                    updateSoundFixUI(res.data.active, res.data.has_backup ?? false, res.data.features || {
+                        miui_cooldown: false,
+                        android15_cooldown: false,
+                        offbody_mute: false
                     });
                     saveStateCache();
                 } else {
@@ -568,8 +672,8 @@
             soundCardBusy = false;
             if (btn) {
                 btn.disabled = false;
-                btn.style.opacity = '1';
-                btn.textContent = stripLeadingEmoji(t('sound.btn.restore'));
+                btn.style.opacity = '';
+                setButtonBusy(btn, false, 'sound.btn.restore', 'sound.btn.restore');
             }
             updateSoundFixUI();
         }
@@ -586,17 +690,23 @@
     let alertFixSaveInProgress = false;
     let alertFixSavePending = false;
 
-    function updateAlertFixUI(config) {
+    function updateAlertFixUI(config, skipSoundBadge) {
         if (config) {
-            alertFixConfig = Object.assign(alertFixConfig, config);
+            alertFixConfig = Object.assign(alertFixConfig, pickAlertFixConfig(config));
         }
+        const hasSound = hasStatusData || hasSoundFixData;
         const swGroup = document.getElementById('switchGroupAlertFix');
         const swAntiMute = document.getElementById('switchAntiMuteUpdate');
         const swUnthrottleAlert = document.getElementById('switchUnthrottleAlert');
-        if (swGroup) swGroup.checked = !!alertFixConfig.group_alert_fix;
-        if (swAntiMute) swAntiMute.checked = !!alertFixConfig.anti_mute_update;
-        if (swUnthrottleAlert) swUnthrottleAlert.checked = !!alertFixConfig.unthrottle_alert;
-        updateSoundFixUI();
+        if (swGroup) swGroup.checked = hasSound && !!alertFixConfig.group_alert_fix;
+        if (swAntiMute) swAntiMute.checked = hasSound && !!alertFixConfig.anti_mute_update;
+        if (swUnthrottleAlert) swUnthrottleAlert.checked = hasSound && !!alertFixConfig.unthrottle_alert;
+        setSwitchLocked(swGroup, !hasSound);
+        setSwitchLocked(swAntiMute, !hasSound);
+        setSwitchLocked(swUnthrottleAlert, !hasSound);
+        if (!skipSoundBadge && hasSound) {
+            updateSoundFixUI();
+        }
     }
 
     let currentPkCtrl = 'unknown';
@@ -604,23 +714,87 @@
     let currentV18Active = false;
     let currentGmsParity = null;
 
-    function updateGmsParityUI(parity) {
-        if (!parity) return;
-        currentGmsParity = parity;
+    let pkGmsBusy = false;
+    let pkGmsSavePending = false;
+    let pkGmsDesiredChecked = false;
+
+    let pkBootBusy = false;
+    let pkBootSavePending = false;
+    let pkBootDesiredChecked = true;
+
+    function updateParitySummaryBadge() {
+        const parityBadge = document.getElementById('parityBadge');
+        if (!parityBadge) return;
+        if (!hasStatusData || !currentGmsParity) {
+            parityBadge.className = 'status-pill status-stopped';
+            if (statusLoadFailed) {
+                parityBadge.textContent = t('parity.unknown');
+            } else {
+                parityBadge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+            }
+            return;
+        }
+        const isPkDisarmed = currentPkCtrl === 'false';
+        const isPkNA = currentPkCtrl === 'global_na';
+        const pkReady = isPkDisarmed || isPkNA;
+        const activeCount = (pkReady ? 1 : 0) + (currentV18Active ? 1 : 0);
+        if (activeCount === 2) {
+            parityBadge.className = 'status-pill status-running';
+            parityBadge.textContent = t('parity.badge.active');
+        } else if (activeCount === 1) {
+            parityBadge.className = 'status-pill status-stopped';
+            parityBadge.textContent = t('parity.badge.partial');
+        } else {
+            parityBadge.className = 'status-pill status-neutral';
+            parityBadge.textContent = t('parity.badge.inactive');
+        }
+    }
+
+    function renderGmsParityState() {
+        if (hasStatusData && currentGmsParity) {
+            updateGmsParityUI(currentGmsParity);
+            return;
+        }
+        currentPkCtrl = 'unknown';
+        currentPkBoot = false;
+        currentV18Active = false;
+        updatePkGmsOwnUI();
+        updatePkBootOwnUI();
+        const parityBadge = document.getElementById('parityBadge');
         const pkBadge = document.getElementById('badgePkGms');
         const fsiBadge = document.getElementById('badgeVoipFsi');
-        const parityBadge = document.getElementById('parityBadge');
+        if (statusLoadFailed) {
+            [parityBadge, pkBadge, fsiBadge].forEach(el => {
+                if (el) {
+                    el.className = 'status-pill status-stopped';
+                    el.textContent = t('parity.unknown');
+                }
+            });
+        } else {
+            if (parityBadge) {
+                parityBadge.className = 'status-pill status-stopped';
+                parityBadge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+            }
+            if (pkBadge) {
+                pkBadge.className = 'status-pill status-stopped';
+                pkBadge.innerHTML = '<span class="skeleton skeleton-text" style="width: 44px; height: 11px;"></span>';
+            }
+            if (fsiBadge) {
+                fsiBadge.className = 'status-pill status-stopped';
+                fsiBadge.innerHTML = '<span class="skeleton skeleton-text" style="width: 52px; height: 11px;"></span>';
+            }
+        }
+    }
 
-        const pkCtrl = parity.powerkeeper_gms_control;
-        currentPkCtrl = pkCtrl;
-        const isPkDisarmed = pkCtrl === 'false';
-        const isPkNA = pkCtrl === 'global_na';
-        const isPkUnknown = pkCtrl === 'unknown';
-
+    function updatePkGmsOwnUI() {
+        const pkBadge = document.getElementById('badgePkGms');
         const switchPk = document.getElementById('switchPkGms');
         const lblSwitchPk = document.getElementById('lblSwitchPkGms');
+        const isPkDisarmed = currentPkCtrl === 'false';
+        const isPkNA = currentPkCtrl === 'global_na';
+        const isPkUnknown = currentPkCtrl === 'unknown';
 
-        if (switchPk) {
+        if (switchPk && !pkGmsBusy) {
             if (isPkNA || isPkUnknown) {
                 switchPk.checked = false;
                 switchPk.disabled = true;
@@ -634,29 +808,6 @@
                 if (lblSwitchPk) {
                     lblSwitchPk.style.opacity = '1';
                     lblSwitchPk.style.pointerEvents = 'auto';
-                }
-            }
-        }
-
-        const switchPkBoot = document.getElementById('switchPkGmsBoot');
-        const lblSwitchPkBoot = document.getElementById('lblSwitchPkGmsBoot');
-        const isBootApply = parity.boot_apply !== undefined ? !!parity.boot_apply : true;
-        currentPkBoot = isBootApply;
-
-        if (switchPkBoot) {
-            if (isPkNA || isPkUnknown) {
-                switchPkBoot.checked = false;
-                switchPkBoot.disabled = true;
-                if (lblSwitchPkBoot) {
-                    lblSwitchPkBoot.style.opacity = '0.35';
-                    lblSwitchPkBoot.style.pointerEvents = 'none';
-                }
-            } else {
-                switchPkBoot.checked = isBootApply;
-                switchPkBoot.disabled = false;
-                if (lblSwitchPkBoot) {
-                    lblSwitchPkBoot.style.opacity = '1';
-                    lblSwitchPkBoot.style.pointerEvents = 'auto';
                 }
             }
         }
@@ -676,24 +827,56 @@
                 pkBadge.textContent = t('parity.active');
             }
         }
+        updateParitySummaryBadge();
+    }
 
+    function updatePkBootOwnUI() {
+        const switchPkBoot = document.getElementById('switchPkGmsBoot');
+        const lblSwitchPkBoot = document.getElementById('lblSwitchPkGmsBoot');
+        const isPkNA = currentPkCtrl === 'global_na';
+        const isPkUnknown = currentPkCtrl === 'unknown';
+
+        if (switchPkBoot && !pkBootBusy) {
+            if (isPkNA || isPkUnknown) {
+                switchPkBoot.checked = false;
+                switchPkBoot.disabled = true;
+                if (lblSwitchPkBoot) {
+                    lblSwitchPkBoot.style.opacity = '0.35';
+                    lblSwitchPkBoot.style.pointerEvents = 'none';
+                }
+            } else {
+                switchPkBoot.checked = !!currentPkBoot;
+                switchPkBoot.disabled = false;
+                if (lblSwitchPkBoot) {
+                    lblSwitchPkBoot.style.opacity = '1';
+                    lblSwitchPkBoot.style.pointerEvents = 'auto';
+                }
+            }
+        }
+    }
+
+    function updateGmsParityUI(parity) {
+        if (!parity) return;
+        currentGmsParity = Object.assign({}, currentGmsParity || {}, parity);
+        if (!pkGmsBusy && parity.powerkeeper_gms_control !== undefined) {
+            currentPkCtrl = parity.powerkeeper_gms_control;
+        }
+        if (!pkBootBusy && parity.boot_apply !== undefined) {
+            currentPkBoot = !!parity.boot_apply;
+        }
         const isFsiActive = parity.v18_active !== undefined ? !!parity.v18_active : !!(parity.fsi_telegram || parity.fsi_whatsapp);
         currentV18Active = isFsiActive;
+
+        updatePkGmsOwnUI();
+        updatePkBootOwnUI();
+
+        const fsiBadge = document.getElementById('badgeVoipFsi');
         if (fsiBadge) {
             fsiBadge.className = `status-pill ${isFsiActive ? 'status-running' : 'status-stopped'}`;
             fsiBadge.textContent = isFsiActive ? t('parity.granted') : t('parity.restricted');
         }
-
-        if (parityBadge) {
-            const allParity = (isPkDisarmed || isPkNA) && isFsiActive;
-            parityBadge.className = `status-pill ${allParity ? 'status-running' : 'status-stopped'}`;
-            parityBadge.textContent = allParity ? t('parity.badge.active') : t('parity.badge.partial');
-        }
+        updateParitySummaryBadge();
     }
-
-    let pkGmsSaveInProgress = false;
-    let pkGmsSavePending = false;
-    let pkGmsDesiredChecked = false;
 
     async function onTogglePkGmsSwitch(isChecked) {
         const switchPk = document.getElementById('switchPkGms');
@@ -711,8 +894,8 @@
 
         pkGmsDesiredChecked = !!isChecked;
         pkGmsSavePending = true;
-        if (pkGmsSaveInProgress) return;
-        pkGmsSaveInProgress = true;
+        if (pkGmsBusy) return;
+        pkGmsBusy = true;
 
         // Show spinner and dim badge immediately
         if (spinPk) spinPk.style.display = 'inline-block';
@@ -730,12 +913,13 @@
 
                 if (res && res.success && res.data && res.data.powerkeeper_gms_control) {
                     currentPkCtrl = res.data.powerkeeper_gms_control;
+                    currentGmsParity = Object.assign({}, currentGmsParity || {}, {
+                        powerkeeper_gms_control: currentPkCtrl,
+                        boot_apply: currentPkBoot,
+                        v18_active: currentV18Active
+                    });
                     if (!pkGmsSavePending) {
-                        updateGmsParityUI({
-                            powerkeeper_gms_control: currentPkCtrl,
-                            boot_apply: currentPkBoot,
-                            v18_active: currentV18Active
-                        });
+                        updatePkGmsOwnUI();
                         saveStateCache();
                         if (currentPkCtrl === 'false') {
                             showToast(t('parity.toast.disarmed') || 'GMS Firewall disarmed');
@@ -755,20 +939,12 @@
             if (switchPk) switchPk.checked = (currentPkCtrl === 'false');
             showToast(t('parity.toast.error') || 'Failed to update firewall state');
         } finally {
-            pkGmsSaveInProgress = false;
+            pkGmsBusy = false;
             if (spinPk) spinPk.style.display = 'none';
             if (badgePk) badgePk.style.opacity = '1';
-            if (currentGmsParity) {
-                updateGmsParityUI(currentGmsParity);
-            } else if (lblSwitchPk) {
-                lblSwitchPk.style.opacity = (currentPkCtrl === 'global_na' || currentPkCtrl === 'unknown') ? '0.35' : '1';
-            }
+            updatePkGmsOwnUI();
         }
     }
-
-    let pkGmsBootSaveInProgress = false;
-    let pkGmsBootSavePending = false;
-    let pkGmsBootDesiredChecked = true;
 
     async function onTogglePkGmsBoot(isChecked) {
         const switchPkBoot = document.getElementById('switchPkGmsBoot');
@@ -783,10 +959,10 @@
             return;
         }
 
-        pkGmsBootDesiredChecked = !!isChecked;
-        pkGmsBootSavePending = true;
-        if (pkGmsBootSaveInProgress) return;
-        pkGmsBootSaveInProgress = true;
+        pkBootDesiredChecked = !!isChecked;
+        pkBootSavePending = true;
+        if (pkBootBusy) return;
+        pkBootBusy = true;
 
         if (spinPkBoot) spinPkBoot.style.display = 'inline-block';
         if (lblSwitchPkBoot) lblSwitchPkBoot.style.opacity = '0.6';
@@ -795,22 +971,24 @@
         await new Promise(r => setTimeout(r, 50));
 
         try {
-            while (pkGmsBootSavePending) {
-                pkGmsBootSavePending = false;
-                const targetState = pkGmsBootDesiredChecked ? 'true' : 'false';
+            while (pkBootSavePending) {
+                pkBootSavePending = false;
+                const targetState = pkBootDesiredChecked ? 'true' : 'false';
                 const res = await execAction('set_pk_gms_boot', targetState);
 
                 if (res && res.success && res.data && res.data.boot_apply !== undefined) {
                     currentPkBoot = !!res.data.boot_apply;
-                    if (res.data.powerkeeper_gms_control && res.data.powerkeeper_gms_control !== 'unknown') {
+                    currentGmsParity = Object.assign({}, currentGmsParity || {}, {
+                        powerkeeper_gms_control: currentPkCtrl,
+                        boot_apply: currentPkBoot,
+                        v18_active: currentV18Active
+                    });
+                    if (!pkGmsBusy && res.data.powerkeeper_gms_control && res.data.powerkeeper_gms_control !== 'unknown' && res.data.powerkeeper_gms_control !== currentPkCtrl) {
                         currentPkCtrl = res.data.powerkeeper_gms_control;
+                        currentGmsParity.powerkeeper_gms_control = currentPkCtrl;
+                        updatePkGmsOwnUI();
                     }
-                    if (!pkGmsBootSavePending) {
-                        updateGmsParityUI({
-                            powerkeeper_gms_control: currentPkCtrl,
-                            boot_apply: currentPkBoot,
-                            v18_active: currentV18Active
-                        });
+                    if (!pkBootSavePending) {
                         saveStateCache();
                         if (currentPkBoot) {
                             showToast(t('parity.toast.boot_enabled') || 'Apply on boot enabled');
@@ -819,24 +997,20 @@
                         }
                     }
                 } else {
-                    if (!pkGmsBootSavePending) {
+                    if (!pkBootSavePending) {
                         if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
                         showToast(t('parity.toast.error') || 'Failed to update boot apply state');
                     }
                 }
             }
         } catch (e) {
-            pkGmsBootSavePending = false;
+            pkBootSavePending = false;
             if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
             showToast(t('parity.toast.error') || 'Failed to update boot apply state');
         } finally {
-            pkGmsBootSaveInProgress = false;
+            pkBootBusy = false;
             if (spinPkBoot) spinPkBoot.style.display = 'none';
-            if (currentGmsParity) {
-                updateGmsParityUI(currentGmsParity);
-            } else if (lblSwitchPkBoot) {
-                lblSwitchPkBoot.style.opacity = (currentPkCtrl === 'global_na' || currentPkCtrl === 'unknown') ? '0.35' : '1';
-            }
+            updatePkBootOwnUI();
         }
     }
 
@@ -844,7 +1018,7 @@
     let lastAlertFixEnabled = false;
 
     async function toggleAlertFix(feature, isEnabled) {
-        if (soundCardBusy) {
+        if ((!hasStatusData && !hasSoundFixData) || soundCardBusy) {
             updateAlertFixUI();
             return;
         }
@@ -858,7 +1032,7 @@
         try {
             while (alertFixSavePending) {
                 alertFixSavePending = false;
-                const requestedConfig = Object.assign({}, alertFixConfig);
+                const requestedConfig = pickAlertFixConfig(alertFixConfig);
                 const res = await execAction('set_alert_fix', requestedConfig);
 
                 if (!res || !res.success) {
@@ -870,6 +1044,7 @@
                 }
 
                 if (!alertFixSavePending) {
+                    hasSoundFixData = true;
                     updateAlertFixUI(res.data || requestedConfig);
                     saveStateCache();
                     const alertTitles = {
@@ -904,7 +1079,8 @@
 
     function updateChannelSyncUI(config) {
         if (config) {
-            channelSyncConfig = Object.assign(channelSyncConfig, config);
+            channelSyncConfig = Object.assign(channelSyncConfig, pickChannelSyncConfig(config));
+            hasChannelSyncData = true;
         }
 
         const swBoot = document.getElementById('switchSyncBoot');
@@ -913,17 +1089,41 @@
         const swLock = document.getElementById('switchSyncLock');
         const swFloat = document.getElementById('switchSyncFloat');
         const badge = document.getElementById('syncBadge');
+        const btnRun = document.getElementById('btnRunSync');
+        const btnForce = document.getElementById('btnForceSync');
 
-        if (swBoot) swBoot.checked = !!channelSyncConfig.auto_sync_boot;
-        if (swSound) swSound.checked = !!channelSyncConfig.sync_sound;
-        if (swVib) swVib.checked = !!channelSyncConfig.sync_vibration;
-        if (swLock) swLock.checked = !!channelSyncConfig.sync_lockscreen;
-        if (swFloat) swFloat.checked = !!channelSyncConfig.sync_float;
+        const hasSync = hasStatusData || hasChannelSyncData;
+        if (swBoot) swBoot.checked = hasSync && !!channelSyncConfig.auto_sync_boot;
+        if (swSound) swSound.checked = hasSync && !!channelSyncConfig.sync_sound;
+        if (swVib) swVib.checked = hasSync && !!channelSyncConfig.sync_vibration;
+        if (swLock) swLock.checked = hasSync && !!channelSyncConfig.sync_lockscreen;
+        if (swFloat) swFloat.checked = hasSync && !!channelSyncConfig.sync_float;
+        setSwitchLocked(swBoot, !hasSync);
+        setSwitchLocked(swSound, !hasSync);
+        setSwitchLocked(swVib, !hasSync);
+        setSwitchLocked(swLock, !hasSync);
+        setSwitchLocked(swFloat, !hasSync);
+        if (btnRun && !channelSyncRunInProgress) btnRun.disabled = !hasSync;
+        if (btnForce && !channelSyncRunInProgress) btnForce.disabled = !hasSync;
+
+        const hasAnySyncPerm = !!(
+            channelSyncConfig.sync_sound ||
+            channelSyncConfig.sync_vibration ||
+            channelSyncConfig.sync_lockscreen ||
+            channelSyncConfig.sync_float
+        );
 
         if (badge) {
-            if (!hasStatusData && !config) {
+            if (!hasSync) {
                 badge.className = 'status-pill status-stopped';
-                badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+                if (statusLoadFailed) {
+                    badge.textContent = t('parity.unknown');
+                } else {
+                    badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+                }
+            } else if (!hasAnySyncPerm) {
+                badge.className = 'status-pill status-neutral';
+                badge.textContent = t('sync.badge.none');
             } else if (channelSyncConfig.auto_sync_boot) {
                 badge.className = 'status-pill status-running';
                 badge.textContent = t('sync.badge.auto');
@@ -938,6 +1138,10 @@
     let lastChannelSyncEnabled = false;
 
     async function updateChannelSyncConfig(changedFeature, isEnabled) {
+        if (!hasStatusData && !hasChannelSyncData) {
+            updateChannelSyncUI();
+            return;
+        }
         if (changedFeature) {
             lastChannelSyncFeature = changedFeature;
             lastChannelSyncEnabled = !!isEnabled;
@@ -971,7 +1175,8 @@
                     return;
                 }
 
-                channelSyncConfig = Object.assign(channelSyncConfig, res.data || newConfig);
+                channelSyncConfig = Object.assign(channelSyncConfig, pickChannelSyncConfig(res.data || newConfig));
+                hasChannelSyncData = true;
                 if (!channelSyncSavePending) {
                     updateChannelSyncUI(channelSyncConfig);
                     saveStateCache();
@@ -1001,7 +1206,7 @@
     let channelSyncRunInProgress = false;
 
     async function triggerChannelSync(force) {
-        if (channelSyncRunInProgress) return;
+        if ((!hasStatusData && !hasChannelSyncData) || channelSyncRunInProgress) return;
         channelSyncRunInProgress = true;
         const isForce = !!force;
         const btnRun = document.getElementById('btnRunSync');
@@ -1011,15 +1216,19 @@
         if (btnForce) btnForce.disabled = true;
         if (activeBtn) {
             activeBtn.style.opacity = '0.7';
-            activeBtn.innerHTML = '<span class="spinner-small" style="width: 13px; height: 13px; margin-right: 6px; border-top-color: currentColor;"></span>' + escapeHtml(t('sync.toast.started') || 'Syncing Channels…');
+            setButtonBusy(activeBtn, true, 'sync.toast.started', isForce ? 'sync.btn.force' : 'sync.btn.run');
         }
         await new Promise(r => setTimeout(r, 40));
         try {
             const res = await execAction('run_channel_sync', { force: isForce });
-            if (res && res.success) {
+            if (res && ((res.data && res.data.status === 'busy') || res.status === 'busy')) {
+                showToast(t('sync.toast.busy'));
+            } else if (res && res.success) {
                 const total = (res.data && res.data.total !== undefined) ? res.data.total : 0;
                 const synced = (res.data && res.data.synced !== undefined) ? res.data.synced : 0;
-                if (synced > 0) {
+                if (res.data && res.data.skipped) {
+                    showToast(t('sync.toast.skipped'));
+                } else if (synced > 0) {
                     showToast(t('sync.toast.synced_new', { n: synced, total: total }));
                 } else {
                     showToast(t('sync.toast.all_up_to_date', { total: total }));
@@ -1031,15 +1240,16 @@
             showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             channelSyncRunInProgress = false;
+            const canSync = hasStatusData || hasChannelSyncData;
             if (btnRun) {
-                btnRun.disabled = false;
-                btnRun.style.opacity = '1';
-                btnRun.textContent = stripLeadingEmoji(t('sync.btn.run'));
+                btnRun.disabled = !canSync;
+                btnRun.style.opacity = '';
+                setButtonBusy(btnRun, false, 'sync.toast.started', 'sync.btn.run');
             }
             if (btnForce) {
-                btnForce.disabled = false;
-                btnForce.style.opacity = '1';
-                btnForce.textContent = stripLeadingEmoji(t('sync.btn.force'));
+                btnForce.disabled = !canSync;
+                btnForce.style.opacity = '';
+                setButtonBusy(btnForce, false, 'sync.toast.started', 'sync.btn.force');
             }
         }
     }
@@ -1061,7 +1271,7 @@
     async function execAction(action, payload, opts) {
         const ksuObj = (window.ksu || (typeof ksu !== 'undefined' ? ksu : null));
         if (!ksuObj || typeof ksuObj.exec !== 'function') {
-            return { success: false, stderr: 'KernelSU bridge not available', data: null };
+            return { success: false, stderr: t('err.noBridge'), data: null };
         }
 
         const actStr = String(action || '');
@@ -1096,7 +1306,7 @@
                 resolve({
                     errno: 124,
                     stdout: '',
-                    stderr: 'Timeout',
+                    stderr: t('err.timeout'),
                     success: false,
                     data: null,
                     timedOut: true
@@ -1196,6 +1406,7 @@
     let currentMode = null;
     let savedMode = null;
     let hasLoadedStoppedStatus = false;
+    let stoppedLoadFailed = false;
     let hasLoadedFsiCapable = false;
     let viewFilter = 'ALL'; // 'ALL' | 'ENABLED' | 'DISABLED' | 'ACTIVE' | 'STOPPED'
     let installedApps = [];
@@ -1217,20 +1428,84 @@
     let unfoldApps = new Set();
     let savedUnfoldApps = new Set();
     let unfoldHookActive = null;
+    let unfoldBackend = null; // 'framework' | 'systemui' | 'none' | null
+
+    function countInstalledInSet(pkgSet) {
+        if (isLoadingApps && !installedApps.length) return pkgSet.size;
+        let n = 0;
+        for (let i = 0; i < installedApps.length; i++) {
+            if (pkgSet.has(installedApps[i])) n++;
+        }
+        return n;
+    }
     // 15s post-C2DM wake grace window (Vector 9)
-    let wakeGraceEnabled = true;
+    let wakeGraceEnabled = false;
     let wakeGraceSaveInProgress = false;
     let wakeGraceSavePending = false;
-    let wakeGraceDesired = true;
+    let wakeGraceDesired = false;
     let dualUsers = [];
     let lastPatchReport = null;
 
+    // Field-level dirty tracking so live loadStatus() never clobbers untouched fields
+    const dirtyFields = {
+        mode: false,
+        packages: false,
+        fsi: false,
+        keepMode: false,
+        keepApps: false,
+        unfoldMode: false,
+        unfoldApps: false
+    };
+
+    function resetDirtyFields() {
+        dirtyFields.mode = false;
+        dirtyFields.packages = false;
+        dirtyFields.fsi = false;
+        dirtyFields.keepMode = false;
+        dirtyFields.keepApps = false;
+        dirtyFields.unfoldMode = false;
+        dirtyFields.unfoldApps = false;
+    }
+
+    function syncDirtyFields() {
+        dirtyFields.mode = (currentMode !== savedMode);
+        dirtyFields.packages = setsDiffer(selectedApps, savedApps);
+        dirtyFields.fsi = setsDiffer(fsiApps, savedFsiApps);
+        dirtyFields.keepMode = (keepMode !== savedKeepMode);
+        dirtyFields.keepApps = setsDiffer(keepApps, savedKeepApps);
+        dirtyFields.unfoldMode = (unfoldMode !== savedUnfoldMode);
+        dirtyFields.unfoldApps = setsDiffer(unfoldApps, savedUnfoldApps);
+    }
+
     function updateWakeGraceUI() {
         const sw = document.getElementById('switchWakeGrace');
-        if (sw) sw.checked = !!wakeGraceEnabled;
+        const lbl = document.getElementById('lblSwitchWakeGrace');
+        if (!hasStatusData) {
+            if (sw) {
+                sw.checked = false;
+                sw.disabled = true;
+            }
+            if (lbl) {
+                lbl.style.opacity = '0.35';
+                lbl.style.pointerEvents = 'none';
+            }
+            return;
+        }
+        if (sw) {
+            sw.checked = !!wakeGraceEnabled;
+            sw.disabled = false;
+        }
+        if (lbl) {
+            lbl.style.opacity = '1';
+            lbl.style.pointerEvents = 'auto';
+        }
     }
 
     async function onToggleWakeGrace(isChecked) {
+        if (!hasStatusData) {
+            updateWakeGraceUI();
+            return;
+        }
         wakeGraceDesired = !!isChecked;
         wakeGraceSavePending = true;
         if (wakeGraceSaveInProgress) return;
@@ -1320,13 +1595,15 @@
     }
 
     function discardDraftChanges() {
-        currentMode = savedMode || 'ALL';
+        if (saveConfigInProgress) return;
+        currentMode = savedMode;
         selectedApps = new Set(savedApps);
         fsiApps = new Set(savedFsiApps);
         keepMode = savedKeepMode;
         keepApps = new Set(savedKeepApps);
         unfoldMode = savedUnfoldMode;
         unfoldApps = new Set(savedUnfoldApps);
+        resetDirtyFields();
         updateModeUI();
         updateKeepUI();
         updateUnfoldUI();
@@ -1335,6 +1612,8 @@
             slider.className = 'slider ' + (currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : ''));
         });
         checkDraftChanges();
+        const saveBar = document.getElementById('saveBar');
+        if (saveBar) saveBar.classList.remove('visible');
         showToast(t('save.discarded'));
     }
 
@@ -1355,14 +1634,15 @@
                 unfold_mode: savedUnfoldMode,
                 unfold_packages: Array.from(savedUnfoldApps),
                 unfold_hook_active: unfoldHookActive,
+                unfold_backend: unfoldBackend,
                 wake_grace: wakeGraceEnabled,
                 installed: installedApps,
                 stopped: Array.from(stoppedApps),
                 sound_active: soundFixActive,
                 sound_backup: soundFixHasBackup,
-                features: soundFeatures,
-                channel_sync: channelSyncConfig,
-                alert_fix: alertFixConfig,
+                features: pickSoundFeatures(soundFeatures),
+                channel_sync: pickChannelSyncConfig(channelSyncConfig),
+                alert_fix: pickAlertFixConfig(alertFixConfig),
                 rom_state: romState,
                 gms_parity: currentGmsParity,
                 ts: Date.now()
@@ -1411,8 +1691,16 @@
                 savedUnfoldApps = new Set(cache.unfold_packages);
                 unfoldApps = new Set(cache.unfold_packages);
             }
-            if (cache.unfold_hook_active !== undefined) {
-                unfoldHookActive = cache.unfold_hook_active;
+            if (cache.unfold_backend !== undefined) {
+                unfoldBackend = cache.unfold_backend;
+                if (cache.unfold_hook_active !== undefined) {
+                    unfoldHookActive = cache.unfold_hook_active;
+                } else {
+                    unfoldHookActive = (unfoldBackend === 'framework' || unfoldBackend === 'systemui') ? true : (unfoldBackend === 'none' ? false : null);
+                }
+            } else if (cache.unfold_hook_active === true) {
+                unfoldHookActive = true;
+                unfoldBackend = 'framework';
             }
             if (cache.wake_grace !== undefined) {
                 wakeGraceEnabled = !!cache.wake_grace;
@@ -1428,9 +1716,10 @@
             if (Array.isArray(cache.stopped) && cache.stopped.length) {
                 stoppedApps = new Set(cache.stopped);
                 hasLoadedStoppedStatus = true;
+                stoppedLoadFailed = false;
             }
             if (cache.features) {
-                soundFeatures = Object.assign(soundFeatures, cache.features);
+                soundFeatures = Object.assign(soundFeatures, pickSoundFeatures(cache.features));
             }
             if (cache.sound_backup !== undefined) {
                 soundFixHasBackup = !!cache.sound_backup;
@@ -1439,27 +1728,32 @@
                 soundFixActive = !!cache.sound_active;
             }
             if (cache.channel_sync) {
-                channelSyncConfig = Object.assign(channelSyncConfig, cache.channel_sync);
+                channelSyncConfig = Object.assign(channelSyncConfig, pickChannelSyncConfig(cache.channel_sync));
             }
             if (cache.alert_fix) {
-                alertFixConfig = Object.assign(alertFixConfig, cache.alert_fix);
+                alertFixConfig = Object.assign(alertFixConfig, pickAlertFixConfig(cache.alert_fix));
             }
             if (cache.rom_state) {
                 romState = cache.rom_state;
+                romLoadAttempted = true;
             }
             if (cache.gms_parity) {
                 currentGmsParity = cache.gms_parity;
-                updateGmsParityUI(cache.gms_parity);
             }
 
             hasStatusData = true;
+            statusLoadFailed = false;
+            hasSoundFixData = true;
+            hasChannelSyncData = true;
+            resetDirtyFields();
             updateModeUI();
             updateKeepUI();
             updateUnfoldUI();
             updateWakeGraceUI();
+            updateAlertFixUI(alertFixConfig, true);
             updateSoundFixUI(soundFixActive, soundFixHasBackup, soundFeatures);
             updateChannelSyncUI(channelSyncConfig);
-            updateAlertFixUI(alertFixConfig);
+            if (currentGmsParity) updateGmsParityUI(currentGmsParity);
             if (romState) renderRomStatus();
             if (installedApps.length) filterApps();
             checkDraftChanges();
@@ -1478,47 +1772,78 @@
 
     let statusReqId = 0;
 
-    async function loadStatus() {
+    function renderStatusLoadErrorInList() {
+        const listEl = document.getElementById('appList');
+        if (!listEl) return;
+        listEl.innerHTML = `<div style="text-align: center; color: var(--accent-rose-text); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('bridge.fail'))}<br><small>${escapeHtml(lastStatusLoadError)}</small></div>`;
+    }
+
+    async function loadStatus(opts) {
+        const forceReplaceDraft = !!(opts && opts.forceReplaceDraft);
         const reqId = ++statusReqId;
         try {
             const res = await execAction('load_status');
             if (reqId !== statusReqId) return;
             if (!res.success || !res.data) {
-                throw new Error(res.stderr || (res.data && res.data.message) || 'Status fetch failed');
+                throw new Error(res.stderr || (res.data && res.data.message) || t('err.statusFetch'));
             }
 
             const data = res.data;
             hasStatusData = true;
-            // Preserve unsaved user edits if user interacted with cached UI before live status arrived
-            const hadDirtyDraft = (savedMode !== null) && checkDraftChanges();
+            statusLoadFailed = false;
+            lastStatusLoadError = '';
+            hasSoundFixData = true;
+            hasChannelSyncData = true;
+            if (forceReplaceDraft) {
+                resetDirtyFields();
+            }
+            const hadSavedBefore = (savedMode !== null);
+            const keepDraftField = (field) => !forceReplaceDraft && hadSavedBefore && !!dirtyFields[field];
 
             savedMode = (data.mode || 'ALL').toUpperCase();
-            savedApps = new Set(data.packages || []);
-            if (!hadDirtyDraft) {
+            if (!keepDraftField('mode')) {
                 currentMode = savedMode;
-                selectedApps = new Set(savedApps);
+                dirtyFields.mode = false;
+            } else {
+                dirtyFields.mode = (currentMode !== savedMode);
             }
+
+            savedApps = new Set(data.packages || []);
+            if (!keepDraftField('packages')) {
+                selectedApps = new Set(savedApps);
+                dirtyFields.packages = false;
+            } else {
+                dirtyFields.packages = setsDiffer(selectedApps, savedApps);
+            }
+
             installedApps = (data.installed || []).sort();
             isLoadingApps = false;
 
             updateModeUI();
+            if (data.alert_fix) {
+                updateAlertFixUI(data.alert_fix, true);
+            }
             if (data.sound_active !== undefined) {
                 soundFixActive = !!data.sound_active;
                 updateSoundFixUI(data.sound_active, data.sound_backup, data.features);
+            } else {
+                updateSoundFixUI();
             }
             if (data.channel_sync) {
                 updateChannelSyncUI(data.channel_sync);
-            }
-            if (data.alert_fix) {
-                updateAlertFixUI(data.alert_fix);
+            } else {
+                updateChannelSyncUI();
             }
             if (data.gms_parity) {
                 updateGmsParityUI(data.gms_parity);
             }
             if (Array.isArray(data.fsi_packages)) {
                 savedFsiApps = new Set(data.fsi_packages);
-                if (!hadDirtyDraft) {
+                if (!keepDraftField('fsi')) {
                     fsiApps = new Set(data.fsi_packages);
+                    dirtyFields.fsi = false;
+                } else {
+                    dirtyFields.fsi = setsDiffer(fsiApps, savedFsiApps);
                 }
                 for (const pkg of fsiApps) {
                     fsiCapableApps.add(pkg);
@@ -1526,14 +1851,20 @@
             }
             if (data.keep_mode) {
                 savedKeepMode = String(data.keep_mode).toUpperCase();
-                if (!hadDirtyDraft) {
+                if (!keepDraftField('keepMode')) {
                     keepMode = savedKeepMode;
+                    dirtyFields.keepMode = false;
+                } else {
+                    dirtyFields.keepMode = (keepMode !== savedKeepMode);
                 }
             }
             if (Array.isArray(data.keep_packages)) {
                 savedKeepApps = new Set(data.keep_packages);
-                if (!hadDirtyDraft) {
+                if (!keepDraftField('keepApps')) {
                     keepApps = new Set(data.keep_packages);
+                    dirtyFields.keepApps = false;
+                } else {
+                    dirtyFields.keepApps = setsDiffer(keepApps, savedKeepApps);
                 }
             }
             if (data.v20_active !== undefined) {
@@ -1541,18 +1872,31 @@
             }
             if (data.unfold_mode) {
                 savedUnfoldMode = String(data.unfold_mode).toUpperCase();
-                if (!hadDirtyDraft) {
+                if (!keepDraftField('unfoldMode')) {
                     unfoldMode = savedUnfoldMode;
+                    dirtyFields.unfoldMode = false;
+                } else {
+                    dirtyFields.unfoldMode = (unfoldMode !== savedUnfoldMode);
                 }
             }
             if (Array.isArray(data.unfold_packages)) {
                 savedUnfoldApps = new Set(data.unfold_packages);
-                if (!hadDirtyDraft) {
+                if (!keepDraftField('unfoldApps')) {
                     unfoldApps = new Set(data.unfold_packages);
+                    dirtyFields.unfoldApps = false;
+                } else {
+                    dirtyFields.unfoldApps = setsDiffer(unfoldApps, savedUnfoldApps);
                 }
             }
-            if (data.v21_active !== undefined) {
-                unfoldHookActive = !!data.v21_active;
+            if (data.unfold_backend !== undefined || data.v21_active !== undefined) {
+                unfoldBackend = data.unfold_backend || (data.v21_active === true ? 'framework' : (data.v21_active === false ? 'none' : null));
+                if (data.v21_active !== undefined) {
+                    unfoldHookActive = !!data.v21_active;
+                } else if (unfoldBackend === 'framework' || unfoldBackend === 'systemui') {
+                    unfoldHookActive = true;
+                } else if (unfoldBackend === 'none') {
+                    unfoldHookActive = false;
+                }
             }
             if (data.wake_grace !== undefined) {
                 wakeGraceEnabled = !!data.wake_grace;
@@ -1570,35 +1914,87 @@
             checkDraftChanges();
             saveStateCache();
 
+            const diagModal = document.getElementById('diagModal');
+            if (diagModal && diagModal.classList.contains('show')) {
+                populatePushTestSelect();
+            }
+
             // Background fetch for stopped state
             loadStoppedStatusAsync();
         } catch (e) {
             console.error('Failed to load status:', e);
             isLoadingApps = false;
             hasStatusData = false;
-            ['modeBadge', 'keepBadge', 'unfoldBadge', 'soundBadge', 'syncBadge', 'parityBadge', 'badgePkGms', 'badgeVoipFsi'].forEach(id => {
+            statusLoadFailed = true;
+            hasSoundFixData = false;
+            hasChannelSyncData = false;
+            lastStatusLoadError = (e && e.message) ? String(e.message) : t('err.statusFetch');
+
+            // Reset cached state so setLang() / discardDraftChanges() can never resurrect stale green badges
+            currentMode = null;
+            savedMode = null;
+            installedApps = [];
+            filteredApps = [];
+            renderedCount = 0;
+            selectedApps = new Set();
+            savedApps = new Set();
+            fsiApps = new Set();
+            savedFsiApps = new Set();
+            fsiCapableApps = new Set();
+            hasLoadedFsiCapable = false;
+            keepApps = new Set();
+            savedKeepApps = new Set();
+            unfoldApps = new Set();
+            savedUnfoldApps = new Set();
+            stoppedApps = new Set();
+            hasLoadedStoppedStatus = false;
+            stoppedLoadFailed = true;
+            currentGmsParity = null;
+            currentPkCtrl = 'unknown';
+            currentPkBoot = false;
+            currentV18Active = false;
+            wakeGraceEnabled = false;
+            keepHookActive = null;
+            unfoldHookActive = null;
+            unfoldBackend = null;
+            soundFixActive = false;
+            soundFixHasBackup = false;
+            soundFeatures = { miui_cooldown: false, android15_cooldown: false, offbody_mute: false };
+            alertFixConfig = { group_alert_fix: false, anti_mute_update: false, unthrottle_alert: false };
+            channelSyncConfig = { auto_sync_boot: false, sync_sound: false, sync_vibration: false, sync_lockscreen: false, sync_float: false };
+            resetDirtyFields();
+
+            updateModeUI();
+            updateKeepUI();
+            updateUnfoldUI();
+            updateWakeGraceUI();
+            updateAlertFixUI(null, true);
+            updateSoundFixUI();
+            updateChannelSyncUI();
+            renderGmsParityState();
+            checkDraftChanges();
+
+            ['countAll', 'countEnabled', 'countDisabled', 'countActive', 'countStopped', 'countKept', 'countUnfold', 'countFsi'].forEach(id => {
                 const el = document.getElementById(id);
-                if (el && el.classList.contains('status-running')) {
-                    el.className = 'status-pill status-stopped';
-                    el.textContent = t('parity.unknown');
-                }
+                if (el) el.textContent = '—';
             });
-            showToast(joinErr(t('bridge.fail'), e.message));
-            if (!installedApps.length) {
-                document.getElementById('appList').innerHTML = 
-                    `<div style="text-align: center; color: var(--accent-rose-text); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('bridge.fail'))}<br><small>${escapeHtml(e.message)}</small></div>`;
+            const selCount = document.getElementById('selectedCount');
+            if (selCount) {
+                selCount.className = 'status-pill status-neutral';
+                selCount.textContent = '—';
             }
+            showToast(joinErr(t('bridge.fail'), lastStatusLoadError));
+            renderStatusLoadErrorInList();
         }
     }
 
     async function loadStoppedStatusAsync() {
         try {
             const res = await execAction('stopped');
-            if (res && res.success && res.data) {
-                if (Array.isArray(res.data.stopped)) {
-                    stoppedApps = new Set(res.data.stopped);
-                    hasLoadedStoppedStatus = true;
-                }
+            if (res && res.success && res.data && Array.isArray(res.data.stopped)) {
+                stoppedApps = new Set(res.data.stopped);
+                hasLoadedStoppedStatus = true;
+                stoppedLoadFailed = false;
                 if (Array.isArray(res.data.fsi_capable)) {
                     fsiCapableApps = new Set(res.data.fsi_capable);
                     for (const pkg of fsiApps) {
@@ -1616,20 +2012,30 @@
                 saveStateCache();
             } else {
                 // Keep hasLoadedStoppedStatus unchanged (never paint unverified apps green ACTIVE on failure/timeout)
-                const elActive = document.getElementById('countActive');
-                const elStopped = document.getElementById('countStopped');
                 if (!hasLoadedStoppedStatus) {
+                    stoppedLoadFailed = true;
+                    const elActive = document.getElementById('countActive');
+                    const elStopped = document.getElementById('countStopped');
                     if (elActive) elActive.textContent = '—';
                     if (elStopped) elStopped.textContent = '—';
+                    updateStoppedBadgesInDOM();
+                    if (viewFilter === 'ACTIVE' || viewFilter === 'STOPPED') {
+                        filterApps();
+                    }
                 }
             }
         } catch (e) {
             console.warn('Background stopped state fetch skipped:', e);
             if (!hasLoadedStoppedStatus) {
+                stoppedLoadFailed = true;
                 const elActive = document.getElementById('countActive');
                 const elStopped = document.getElementById('countStopped');
                 if (elActive) elActive.textContent = '—';
                 if (elStopped) elStopped.textContent = '—';
+                updateStoppedBadgesInDOM();
+                if (viewFilter === 'ACTIVE' || viewFilter === 'STOPPED') {
+                    filterApps();
+                }
             }
         }
     }
@@ -1638,9 +2044,14 @@
     function updateStoppedBadgesInDOM() {
         document.querySelectorAll('[data-badge-pkg]').forEach(badge => {
             const pkg = badge.getAttribute('data-badge-pkg');
-            const isStopped = stoppedApps.has(pkg);
-            badge.className = `status-pill ${isStopped ? 'status-stopped' : 'status-running'}`;
-            badge.textContent = isStopped ? t('pill.stopped') : t('pill.active');
+            if (hasLoadedStoppedStatus) {
+                const isStopped = stoppedApps.has(pkg);
+                badge.className = `status-pill ${isStopped ? 'status-stopped' : 'status-running'}`;
+                badge.textContent = isStopped ? t('pill.stopped') : t('pill.active');
+            } else if (stoppedLoadFailed) {
+                badge.className = 'status-pill status-neutral';
+                badge.textContent = '—';
+            }
         });
     }
 
@@ -1672,11 +2083,15 @@
             } else if (btn) {
                 btn.remove();
             }
+            const totalActions = actions.querySelectorAll('button, .switch').length;
+            item.classList.toggle('has-4-actions', totalActions >= 4);
         });
     }
 
     function setMode(mode) {
+        if (!hasStatusData) return;
         currentMode = mode;
+        dirtyFields.mode = (currentMode !== savedMode);
         updateModeUI();
         // Update slider colors dynamically for package list switches only
         document.querySelectorAll('#appList .slider').forEach(slider => {
@@ -1687,8 +2102,8 @@
 
     function setViewFilter(filter) {
         viewFilter = filter;
-        document.querySelectorAll('.filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'fsi-app'));
-        
+        document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app'));
+
         const tabEl = document.getElementById(
             filter === 'ALL' ? 'tabFilterAll' :
             filter === 'ENABLED' ? 'tabFilterEnabled' :
@@ -1696,6 +2111,7 @@
             filter === 'ACTIVE' ? 'tabFilterActive' :
             filter === 'STOPPED' ? 'tabFilterStopped' :
             filter === 'KEPT' ? 'tabFilterKept' :
+            filter === 'UNFOLD' ? 'tabFilterUnfold' :
             filter === 'FSI' ? 'tabFilterFsi' : 'tabFilterAll'
         );
         if (tabEl) {
@@ -1705,19 +2121,45 @@
             if (filter === 'ACTIVE') tabEl.classList.add('active-app');
             if (filter === 'STOPPED') tabEl.classList.add('stopped-app');
             if (filter === 'KEPT') tabEl.classList.add('kept-app');
+            if (filter === 'UNFOLD') tabEl.classList.add('unfold-app');
             if (filter === 'FSI') tabEl.classList.add('fsi-app');
         }
         filterApps();
     }
 
     function updateModeUI() {
-        if (!currentMode) return;
         const btnAll = document.getElementById('btnModeAll');
         const btnWhite = document.getElementById('btnModeWhitelist');
         const btnBlack = document.getElementById('btnModeBlacklist');
         const badge = document.getElementById('modeBadge');
         const desc = document.getElementById('modeDescription');
         const listTitle = document.getElementById('listTitle');
+
+        if (!currentMode || !hasStatusData) {
+            if (btnAll) btnAll.className = 'mode-btn';
+            if (btnWhite) btnWhite.className = 'mode-btn';
+            if (btnBlack) btnBlack.className = 'mode-btn';
+            if (listTitle) listTitle.textContent = t('list.title.all');
+            if (statusLoadFailed) {
+                if (badge) {
+                    badge.className = 'status-pill status-stopped';
+                    badge.style.background = '';
+                    badge.style.color = '';
+                    badge.textContent = t('parity.unknown');
+                }
+                if (desc) desc.textContent = t('bridge.fail');
+            } else {
+                if (badge) {
+                    badge.className = 'status-pill status-stopped';
+                    badge.style.background = '';
+                    badge.style.color = '';
+                    badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+                }
+                if (desc) desc.innerHTML = '<span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>';
+            }
+            updateCounts();
+            return;
+        }
 
         btnAll.className = 'mode-btn' + (currentMode === 'ALL' ? ' active' : '');
         btnWhite.className = 'mode-btn' + (currentMode === 'WHITELIST' ? ' active whitelist' : '');
@@ -1750,11 +2192,25 @@
     }
 
     function updateCounts() {
+        if (isLoadingApps && !installedApps.length) return;
+        if (!hasStatusData && statusLoadFailed) {
+            ['countAll', 'countEnabled', 'countDisabled', 'countActive', 'countStopped', 'countKept', 'countUnfold', 'countFsi'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.textContent = '—';
+            });
+            const selCount = document.getElementById('selectedCount');
+            if (selCount) {
+                selCount.className = 'status-pill status-neutral';
+                selCount.textContent = '—';
+            }
+            return;
+        }
         const total = installedApps.length;
         let enabled = 0;
         let stoppedCount = 0;
         let activeCount = 0;
         let keptCount = 0;
+        let unfoldCount = 0;
         let fsiCount = 0;
 
         installedApps.forEach(pkg => {
@@ -1762,6 +2218,7 @@
             if (stoppedApps.has(pkg)) stoppedCount++;
             else activeCount++;
             if (keepApps.has(pkg)) keptCount++;
+            if (unfoldApps.has(pkg)) unfoldCount++;
             if (fsiApps.has(pkg)) fsiCount++;
         });
         const disabled = Math.max(0, total - enabled);
@@ -1772,15 +2229,40 @@
         if (hasLoadedStoppedStatus) {
             document.getElementById('countActive').textContent = activeCount;
             document.getElementById('countStopped').textContent = stoppedCount;
+        } else if (stoppedLoadFailed) {
+            document.getElementById('countActive').textContent = '—';
+            document.getElementById('countStopped').textContent = '—';
         } else {
             document.getElementById('countActive').innerHTML = '<span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span>';
             document.getElementById('countStopped').innerHTML = '<span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span>';
         }
+        const effectiveKept = keepMode === 'OFF' ? 0 : (keepMode === 'ALL' ? total : keptCount);
         const elKept = document.getElementById('countKept');
-        if (elKept) elKept.textContent = keptCount;
+        if (elKept) elKept.textContent = effectiveKept;
+        const tabKept = document.getElementById('tabFilterKept');
+        if (tabKept) tabKept.style.display = (keepMode === 'SELECTED') ? '' : 'none';
+
+        const effectiveUnfold = (isUnfoldUnavailable() || unfoldMode === 'OFF') ? 0 : (unfoldMode === 'ALL' ? total : unfoldCount);
+        const elUnfold = document.getElementById('countUnfold');
+        if (elUnfold) elUnfold.textContent = effectiveUnfold;
+        const tabUnfold = document.getElementById('tabFilterUnfold');
+        if (tabUnfold) tabUnfold.style.display = (unfoldMode === 'SELECTED' && !isUnfoldUnavailable()) ? '' : 'none';
+
         const elFsi = document.getElementById('countFsi');
         if (elFsi) elFsi.textContent = fsiCount;
-        document.getElementById('selectedCount').textContent = t('pill.selected', { n: enabled });
+        const selCount = document.getElementById('selectedCount');
+        if (selCount) {
+            if (!total && statusLoadFailed) {
+                selCount.className = 'status-pill status-neutral';
+                selCount.textContent = '—';
+            } else {
+                const pillCls = (enabled > 0 && currentMode === 'WHITELIST')
+                    ? 'status-whitelist'
+                    : ((enabled > 0 && currentMode === 'BLACKLIST') ? 'status-blacklist' : 'status-neutral');
+                selCount.className = 'status-pill ' + pillCls;
+                selCount.textContent = t('pill.selected', { n: enabled });
+            }
+        }
     }
 
     function onSearchInput() {
@@ -1798,7 +2280,11 @@
         }
 
         if (installedApps.length === 0) {
-            document.getElementById('appList').innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('list.empty'))}</div>`;
+            if (statusLoadFailed && !hasStatusData) {
+                renderStatusLoadErrorInList();
+            } else {
+                document.getElementById('appList').innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('list.empty'))}</div>`;
+            }
             return;
         }
 
@@ -1808,9 +2294,10 @@
 
             if (viewFilter === 'ENABLED' && !isChecked) return false;
             if (viewFilter === 'DISABLED' && isChecked) return false;
-            if (viewFilter === 'ACTIVE' && isStopped) return false;
-            if (viewFilter === 'STOPPED' && !isStopped) return false;
-            if (viewFilter === 'KEPT' && !keepApps.has(pkg)) return false;
+            if (viewFilter === 'ACTIVE' && (!hasLoadedStoppedStatus || isStopped)) return false;
+            if (viewFilter === 'STOPPED' && (!hasLoadedStoppedStatus || !isStopped)) return false;
+            if (viewFilter === 'KEPT' && (keepMode === 'OFF' || (keepMode === 'SELECTED' && !keepApps.has(pkg)))) return false;
+            if (viewFilter === 'UNFOLD' && (isUnfoldUnavailable() || unfoldMode === 'OFF' || (unfoldMode === 'SELECTED' && !unfoldApps.has(pkg)))) return false;
             if (viewFilter === 'FSI' && !fsiApps.has(pkg)) return false;
 
             if (search && !pkg.toLowerCase().includes(search)) {
@@ -1839,7 +2326,9 @@
         const sliderClass = currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : '');
         const badgeHtml = hasLoadedStoppedStatus
             ? `<span class="status-pill ${isStopped ? 'status-stopped' : 'status-running'}" data-badge-pkg="${safePkg}">${escapeHtml(isStopped ? t('pill.stopped') : t('pill.active'))}</span>`
-            : `<span class="status-pill status-running" data-badge-pkg="${safePkg}"><span class="skeleton skeleton-text" style="width: 36px; height: 10px;"></span></span>`;
+            : (stoppedLoadFailed
+                ? `<span class="status-pill status-neutral" data-badge-pkg="${safePkg}">—</span>`
+                : `<span class="status-pill status-neutral" data-badge-pkg="${safePkg}"><span class="skeleton skeleton-text" style="width: 36px; height: 10px;"></span></span>`);
 
         const canFsi = fsiCapableApps.has(pkg) || fsiApps.has(pkg);
         let fsiBtnHtml = '';
@@ -1857,14 +2346,16 @@
         }
 
         let unfoldBtnHtml = '';
-        if (unfoldMode === 'SELECTED') {
+        if (unfoldMode === 'SELECTED' && !isUnfoldUnavailable()) {
             const isUnfold = unfoldApps.has(pkg);
             const unfoldTitle = escapeHtml(isUnfold ? t('unfold.btn.active') : t('unfold.btn.hint'));
             unfoldBtnHtml = `<button class="unfold-btn ${isUnfold ? 'unfold-active' : ''}" type="button" data-unfold-pkg="${safePkg}" title="${unfoldTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg></button>`;
         }
 
+        const actionCount = 1 + (keepBtnHtml ? 1 : 0) + (unfoldBtnHtml ? 1 : 0) + (fsiBtnHtml ? 1 : 0);
+
         return `
-            <div class="app-item ${isChecked ? 'selected' : ''}" data-pkg="${safePkg}">
+            <div class="app-item ${isChecked ? 'selected' : ''}${actionCount >= 4 ? ' has-4-actions' : ''}" data-pkg="${safePkg}">
                 <div class="app-main">
                     <div class="app-pkg-container" data-copy-pkg="${safePkg}">
                         <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
@@ -1980,6 +2471,12 @@
     }
 
     function toggleApp(pkg, forceVal) {
+        if (!hasStatusData) {
+            const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
+            const chk = el ? el.querySelector('input[type="checkbox"]') : null;
+            if (chk) chk.checked = selectedApps.has(pkg);
+            return;
+        }
         let val;
         if (typeof forceVal === 'boolean') {
             val = forceVal;
@@ -2007,6 +2504,7 @@
             }
         }
 
+        dirtyFields.packages = setsDiffer(selectedApps, savedApps);
         updateCounts();
         checkDraftChanges();
     }
@@ -2021,6 +2519,7 @@
 
     function toggleFsi(pkg, event) {
         if (event) event.stopPropagation();
+        if (!hasStatusData) return;
         const wasActive = fsiApps.has(pkg);
         if (wasActive) {
             fsiApps.delete(pkg);
@@ -2041,6 +2540,7 @@
             removeFilteredItemFromDOM(pkg, el);
         }
 
+        dirtyFields.fsi = setsDiffer(fsiApps, savedFsiApps);
         updateCounts();
         checkDraftChanges();
 
@@ -2052,48 +2552,85 @@
 
     /* === Keep notifications on recents clean (Vector 20) === */
     function setKeepMode(mode) {
+        if (!hasStatusData) return;
         keepMode = mode;
+        dirtyFields.keepMode = (keepMode !== savedKeepMode);
         updateKeepUI();
         filterApps();
         checkDraftChanges();
+        if (mode === 'SELECTED') {
+            toggleAppPanel(true);
+        }
     }
 
     function updateKeepUI() {
         const ids = { OFF: 'btnKeepOff', SELECTED: 'btnKeepSelected', ALL: 'btnKeepAll' };
+        const desc = document.getElementById('keepDescription');
+        const actions = document.getElementById('keepActions');
+        const badge = document.getElementById('keepBadge');
+
+        if (!hasStatusData) {
+            Object.keys(ids).forEach(m => {
+                const el = document.getElementById(ids[m]);
+                if (el) el.className = 'mode-btn';
+            });
+            if (actions) actions.style.display = 'none';
+            if (statusLoadFailed) {
+                if (desc) desc.textContent = '—';
+                if (badge) {
+                    badge.className = 'status-pill status-stopped';
+                    badge.textContent = t('parity.unknown');
+                }
+            } else {
+                if (desc) desc.innerHTML = '<span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>';
+                if (badge) {
+                    badge.className = 'status-pill status-stopped';
+                    badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+                }
+            }
+            return;
+        }
+
         Object.keys(ids).forEach(m => {
             const el = document.getElementById(ids[m]);
             if (el) el.className = 'mode-btn' + (keepMode === m ? (m === 'OFF' ? ' active' : ' active keep') : '');
         });
-        const desc = document.getElementById('keepDescription');
+        const keepCount = countInstalledInSet(keepApps);
         if (desc) {
-            let text = t(keepMode === 'OFF' ? 'keep.desc.off' : (keepMode === 'ALL' ? 'keep.desc.all' : 'keep.desc.selected'), { n: keepApps.size });
+            let text = t(keepMode === 'OFF' ? 'keep.desc.off' : (keepMode === 'ALL' ? 'keep.desc.all' : 'keep.desc.selected'), { n: keepCount });
             if (keepHookActive === false) text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('keep.inactive')) + '</span>';
             desc.innerHTML = text;
         }
-        const actions = document.getElementById('keepActions');
         if (actions) actions.style.display = keepMode === 'SELECTED' ? '' : 'none';
-        const badge = document.getElementById('keepBadge');
         if (badge) {
-            if (!hasStatusData) {
-                badge.className = 'status-pill status-stopped';
-                badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
-            } else if (keepHookActive === false) {
+            if (keepHookActive === false) {
                 badge.className = 'status-pill status-stopped';
                 badge.textContent = t('keep.badge.inactive');
             } else if (keepMode === 'OFF') {
                 badge.className = 'status-pill status-stopped';
                 badge.textContent = t('keep.badge.off');
+            } else if (keepMode === 'SELECTED' && keepCount === 0) {
+                badge.className = 'status-pill status-neutral';
+                badge.textContent = t('keep.badge.selected', { n: 0 });
             } else {
                 badge.className = 'status-pill status-running';
-                badge.textContent = keepMode === 'ALL' ? t('keep.badge.all') : t('keep.badge.selected', { n: keepApps.size });
+                badge.textContent = keepMode === 'ALL' ? t('keep.badge.all') : t('keep.badge.selected', { n: keepCount });
             }
+        }
+        if (keepMode !== 'SELECTED' && viewFilter === 'KEPT') {
+            viewFilter = 'ALL';
+            document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app'));
+            const tabAll = document.getElementById('tabFilterAll');
+            if (tabAll) tabAll.classList.add('active');
         }
     }
 
     function toggleKeep(pkg, event) {
         if (event) event.stopPropagation();
+        if (!hasStatusData) return;
         const isActive = !keepApps.has(pkg);
         if (isActive) keepApps.add(pkg); else keepApps.delete(pkg);
+        dirtyFields.keepApps = setsDiffer(keepApps, savedKeepApps);
         const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
         const btn = el ? el.querySelector(`.keep-btn[data-keep-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
@@ -2110,6 +2647,7 @@
     }
 
     function selectKeepRecommended() {
+        if (!hasStatusData) return;
         let count = 0;
         installedApps.forEach(pkg => {
             if (isCriticalApp(pkg) && !keepApps.has(pkg)) {
@@ -2117,6 +2655,7 @@
                 count++;
             }
         });
+        dirtyFields.keepApps = setsDiffer(keepApps, savedKeepApps);
         updateKeepUI();
         filterApps();
         checkDraftChanges();
@@ -2124,64 +2663,125 @@
     }
 
     function clearKeep() {
+        if (!hasStatusData) return;
         keepApps.clear();
+        dirtyFields.keepApps = setsDiffer(keepApps, savedKeepApps);
         updateKeepUI();
         filterApps();
         checkDraftChanges();
     }
 
     /* === Unimportant Notifications fold protection (Vector 21) === */
+    function isUnfoldUnavailable() {
+        return unfoldHookActive === false || unfoldBackend === 'none';
+    }
+
     function setUnfoldMode(mode) {
+        if (!hasStatusData || isUnfoldUnavailable()) return;
         unfoldMode = mode;
+        dirtyFields.unfoldMode = (unfoldMode !== savedUnfoldMode);
         updateUnfoldUI();
         filterApps();
         checkDraftChanges();
+        if (mode === 'SELECTED') {
+            toggleAppPanel(true);
+        }
     }
 
     function updateUnfoldUI() {
         const ids = { OFF: 'btnUnfoldOff', SELECTED: 'btnUnfoldSelected', ALL: 'btnUnfoldAll' };
+        const desc = document.getElementById('unfoldDescription');
+        const actions = document.getElementById('unfoldActions');
+        const badge = document.getElementById('unfoldBadge');
+
+        if (!hasStatusData) {
+            Object.keys(ids).forEach(m => {
+                const el = document.getElementById(ids[m]);
+                if (el) {
+                    el.className = 'mode-btn';
+                    el.disabled = false;
+                }
+            });
+            if (actions) actions.style.display = 'none';
+            if (statusLoadFailed) {
+                if (desc) desc.textContent = '—';
+                if (badge) {
+                    badge.className = 'status-pill status-stopped';
+                    badge.textContent = t('parity.unknown');
+                }
+            } else {
+                if (desc) desc.innerHTML = '<span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>';
+                if (badge) {
+                    badge.className = 'status-pill status-stopped';
+                    badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+                }
+            }
+            return;
+        }
+
+        const unfoldUnavailable = isUnfoldUnavailable();
         Object.keys(ids).forEach(m => {
             const el = document.getElementById(ids[m]);
-            if (el) el.className = 'mode-btn' + (unfoldMode === m ? (m === 'OFF' ? ' active' : ' active unfold') : '');
+            if (el) {
+                el.disabled = unfoldUnavailable;
+                el.className = 'mode-btn' + (!unfoldUnavailable && unfoldMode === m ? (m === 'OFF' ? ' active' : ' active unfold') : '');
+            }
         });
-        const desc = document.getElementById('unfoldDescription');
+        const unfoldCount = countInstalledInSet(unfoldApps);
         if (desc) {
-            let text = t(unfoldMode === 'OFF' ? 'unfold.desc.off' : (unfoldMode === 'ALL' ? 'unfold.desc.all' : 'unfold.desc.selected'), { n: unfoldApps.size });
-            if (unfoldHookActive === false) text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('keep.inactive')) + '</span>';
+            let text = t(unfoldMode === 'OFF' ? 'unfold.desc.off' : (unfoldMode === 'ALL' ? 'unfold.desc.all' : 'unfold.desc.selected'), { n: unfoldCount });
+            if (unfoldUnavailable) {
+                text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('unfold.unavailable')) + '</span>';
+            }
             desc.innerHTML = text;
         }
-        const actions = document.getElementById('unfoldActions');
-        if (actions) actions.style.display = unfoldMode === 'SELECTED' ? '' : 'none';
-        const badge = document.getElementById('unfoldBadge');
+        if (actions) actions.style.display = (!unfoldUnavailable && unfoldMode === 'SELECTED') ? '' : 'none';
         if (badge) {
-            if (unfoldHookActive === false) {
+            if (unfoldUnavailable) {
                 badge.className = 'status-pill status-stopped';
                 badge.textContent = t('keep.badge.inactive');
             } else if (unfoldMode === 'OFF') {
                 badge.className = 'status-pill status-stopped';
                 badge.textContent = t('keep.badge.off');
+            } else if (unfoldMode === 'SELECTED' && unfoldCount === 0) {
+                badge.className = 'status-pill status-neutral';
+                badge.textContent = t('keep.badge.selected', { n: 0 });
             } else {
                 badge.className = 'status-pill status-running';
-                badge.textContent = unfoldMode === 'ALL' ? t('keep.badge.all') : t('keep.badge.selected', { n: unfoldApps.size });
+                badge.textContent = unfoldMode === 'ALL' ? t('keep.badge.all') : t('keep.badge.selected', { n: unfoldCount });
             }
+        }
+        if ((unfoldUnavailable || unfoldMode !== 'SELECTED') && viewFilter === 'UNFOLD') {
+            viewFilter = 'ALL';
+            document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app'));
+            const tabAll = document.getElementById('tabFilterAll');
+            if (tabAll) tabAll.classList.add('active');
         }
     }
 
     function toggleUnfold(pkg, event) {
         if (event) event.stopPropagation();
+        if (!hasStatusData || isUnfoldUnavailable()) return;
         const isActive = !unfoldApps.has(pkg);
         if (isActive) unfoldApps.add(pkg); else unfoldApps.delete(pkg);
-        const btn = document.querySelector(`.unfold-btn[data-unfold-pkg="${CSS.escape(pkg)}"]`);
+        dirtyFields.unfoldApps = setsDiffer(unfoldApps, savedUnfoldApps);
+        const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
+        const btn = el ? el.querySelector(`.unfold-btn[data-unfold-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
             btn.classList.toggle('unfold-active', isActive);
             btn.title = isActive ? t('unfold.btn.active') : t('unfold.btn.hint');
         }
+        if (viewFilter === 'UNFOLD' && !isActive && el) {
+            removeFilteredItemFromDOM(pkg, el);
+        }
         updateUnfoldUI();
+        updateCounts();
         checkDraftChanges();
         showToast(t(isActive ? 'unfold.toast.enabled' : 'unfold.toast.disabled', { pkg }));
     }
 
     function selectUnfoldRecommended() {
+        if (!hasStatusData || isUnfoldUnavailable()) return;
         let count = 0;
         installedApps.forEach(pkg => {
             if (isCriticalApp(pkg) && !unfoldApps.has(pkg)) {
@@ -2189,6 +2789,7 @@
                 count++;
             }
         });
+        dirtyFields.unfoldApps = setsDiffer(unfoldApps, savedUnfoldApps);
         updateUnfoldUI();
         filterApps();
         checkDraftChanges();
@@ -2196,7 +2797,9 @@
     }
 
     function clearUnfold() {
+        if (!hasStatusData || isUnfoldUnavailable()) return;
         unfoldApps.clear();
+        dirtyFields.unfoldApps = setsDiffer(unfoldApps, savedUnfoldApps);
         updateUnfoldUI();
         filterApps();
         checkDraftChanges();
@@ -2208,64 +2811,65 @@
     let notifOn = null;
     let notifOff = null;
     let notifBusy = false;
-    // Apps listed while the picker is open: those that were off when it opened,
-    // so a row stays in place after its switch is turned on.
-    let notifShown = null;
+    let notifReqId = 0;
+    let notifLoadAttempted = false;
+    let notifPanelOpen = false;
+    let notifFilter = 'ALL'; // 'OFF' | 'ALL' | 'ON'
+    // Apps pinned in the OFF view while open so toggled rows stay in place
+    let notifPinned = new Set();
+    let notifFilteredEntries = [];
+    let notifRenderedCount = 0;
+    const NOTIF_CHUNK_SIZE = 40;
+    let notifSearchTimer = null;
+
+    function formatNotifEntryName(entry) {
+        const m = /^(\d+):(.+)$/.exec(String(entry || ''));
+        if (!m) return String(entry || '');
+        return m[1] === '999'
+            ? `${m[2]} (${t('notif.dual')})`
+            : `${m[2]} (${t('notif.dual')} ${m[1]})`;
+    }
 
     async function loadNotifStatus() {
+        const reqId = ++notifReqId;
+        const badge = document.getElementById('notifBadge');
+        if (badge && (!notifOn || (notifOn.size === 0 && (!notifOff || notifOff.size === 0)))) {
+            badge.className = 'status-pill status-stopped';
+            badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
+        }
         const res = await execAction('notif_status');
-        if (res.success && res.data) {
+        if (reqId !== notifReqId) return;
+        notifLoadAttempted = true;
+        if (res && res.success && res.data) {
             notifOn = new Set(res.data.on || []);
             notifOff = new Set(res.data.off || []);
         }
         renderNotif();
     }
 
-    function renderNotif() {
-        const badge = document.getElementById('notifBadge');
-        const list = document.getElementById('notifList');
-        const allOn = document.getElementById('btnNotifAllOn');
-        const pick = document.getElementById('btnNotifPick');
-        if (!badge || !list) return;
-        if (!notifOn || (notifOn.size === 0 && notifOff.size === 0)) {
-            badge.className = 'status-pill status-stopped';
-            badge.textContent = t('notif.badge.unknown');
-            if (allOn) allOn.disabled = true;
-            if (pick) {
-                pick.style.display = '';
-                pick.textContent = t('rom.refresh');
-            }
-            list.style.display = 'none';
-            return;
-        }
-        badge.className = 'status-pill ' + (notifOff.size ? 'status-stopped' : 'status-running');
-        badge.textContent = notifOff.size ? t('notif.badge', { on: notifOn.size, off: notifOff.size }) : t('notif.badge.allOn');
-        if (allOn) allOn.disabled = notifBusy || !notifOff.size;
-        if (pick) {
-            pick.style.display = (notifOff.size || notifOn.size || notifShown) ? '' : 'none';
-            pick.textContent = t(notifShown ? 'notif.pick.hide' : 'notif.pick.show');
-        }
+    function setNotifFilter(filter) {
+        notifFilter = filter;
+        notifPinned = filter === 'OFF' && notifOff ? new Set(notifOff) : new Set();
+        renderNotif();
+    }
 
-        if (!notifShown) {
-            list.style.display = 'none';
-            return;
-        }
-        list.style.display = '';
-        const pkgs = [...notifShown].sort();
-        if (!pkgs.length) {
-            list.innerHTML = `<div class="notif-empty">${escapeHtml(t('notif.empty'))}</div>`;
-            return;
-        }
-        list.innerHTML = pkgs.map(entry => {
-            const isOn = notifOn.has(entry);
-            const dualMatch = /^(\d+):(.+)$/.exec(entry);
-            const displayPkg = dualMatch ? dualMatch[2] : entry;
-            const dualBadge = dualMatch
-                ? `<span class="dual-badge">${escapeHtml(t('notif.dual'))} ${escapeHtml(dualMatch[1])}</span>`
-                : '';
-            const safeEntry = escapeHtml(entry);
-            const safePkg = escapeHtml(displayPkg);
-            return `
+    function onNotifSearchInput() {
+        if (notifSearchTimer) clearTimeout(notifSearchTimer);
+        notifSearchTimer = setTimeout(() => {
+            renderNotifListOnly();
+        }, 80);
+    }
+
+    function generateNotifItemHtml(entry) {
+        const isOn = notifOn && notifOn.has(entry);
+        const dualMatch = /^(\d+):(.+)$/.exec(entry);
+        const displayPkg = dualMatch ? dualMatch[2] : entry;
+        const dualBadge = dualMatch
+            ? `<span class="dual-badge">${escapeHtml(t('notif.dual'))}${dualMatch[1] === '999' ? '' : ' ' + escapeHtml(dualMatch[1])}</span>`
+            : '';
+        const safeEntry = escapeHtml(entry);
+        const safePkg = escapeHtml(displayPkg);
+        return `
             <div class="app-item ${isOn ? 'selected' : ''}" data-notif-pkg="${safeEntry}">
                 <div class="app-main">
                     <div class="app-pkg-container" data-copy-pkg="${safePkg}">
@@ -2279,18 +2883,141 @@
                     </label>
                 </div>
             </div>`;
-        }).join('');
+    }
+
+    function renderNextNotifChunk(chunkSize) {
+        const list = document.getElementById('notifList');
+        if (!list || notifRenderedCount >= notifFilteredEntries.length) return;
+        const step = (typeof chunkSize === 'number' && chunkSize > 0) ? chunkSize : NOTIF_CHUNK_SIZE;
+        const nextBatch = notifFilteredEntries.slice(notifRenderedCount, notifRenderedCount + step);
+        notifRenderedCount += nextBatch.length;
+        const temp = document.createElement('div');
+        temp.innerHTML = nextBatch.map(generateNotifItemHtml).join('');
+        while (temp.firstChild) {
+            list.appendChild(temp.firstChild);
+        }
+    }
+
+    function handleNotifListScroll() {
+        const list = document.getElementById('notifList');
+        if (!list) return;
+        if (list.scrollTop + list.clientHeight >= list.scrollHeight - 80) {
+            if (notifRenderedCount < notifFilteredEntries.length) {
+                renderNextNotifChunk();
+            }
+        }
+    }
+
+    function renderNotifListOnly(opts) {
+        const list = document.getElementById('notifList');
+        if (!list || !notifPanelOpen || !notifOn) return;
+
+        const preserveWindow = !!(opts && opts.preserveWindow);
+        const prevRendered = preserveWindow ? notifRenderedCount : 0;
+        const prevScrollTop = preserveWindow ? list.scrollTop : 0;
+
+        let source;
+        if (notifFilter === 'OFF') {
+            source = new Set(notifOff || []);
+            notifPinned.forEach(p => {
+                if ((notifOn && notifOn.has(p)) || (notifOff && notifOff.has(p))) source.add(p);
+            });
+        } else if (notifFilter === 'ON') {
+            source = new Set(notifOn || []);
+        } else {
+            source = new Set([...(notifOff || []), ...(notifOn || [])]);
+        }
+
+        const searchEl = document.getElementById('notifSearchInput');
+        const q = (searchEl ? searchEl.value : '').toLowerCase().trim();
+        notifFilteredEntries = [...source]
+            .filter(entry => {
+                if (!q) return true;
+                return entry.toLowerCase().includes(q);
+            })
+            .sort((a, b) => {
+                const pa = a.replace(/^\d+:/, '');
+                const pb = b.replace(/^\d+:/, '');
+                return pa.localeCompare(pb) || a.localeCompare(b);
+            });
+
+        notifRenderedCount = 0;
+        list.innerHTML = '';
+
+        if (!notifFilteredEntries.length) {
+            const emptyKey = q ? 'list.noMatch' : (notifFilter === 'OFF' ? 'notif.empty' : 'list.empty');
+            list.innerHTML = `<div class="notif-empty">${escapeHtml(t(emptyKey))}</div>`;
+            return;
+        }
+        const targetCount = preserveWindow
+            ? Math.min(notifFilteredEntries.length, Math.max(NOTIF_CHUNK_SIZE, prevRendered))
+            : NOTIF_CHUNK_SIZE;
+        renderNextNotifChunk(targetCount);
+        if (preserveWindow) {
+            list.scrollTop = prevScrollTop;
+        }
+    }
+
+    function renderNotif(opts) {
+        const badge = document.getElementById('notifBadge');
+        const panel = document.getElementById('notifPanel');
+        const allOn = document.getElementById('btnNotifAllOn');
+        const pick = document.getElementById('btnNotifPick');
+        if (!badge || !panel) return;
+        if (!notifOn || (notifOn.size === 0 && (!notifOff || notifOff.size === 0))) {
+            badge.className = 'status-pill status-stopped';
+            badge.textContent = t('notif.badge.unknown');
+            if (allOn) allOn.disabled = true;
+            if (pick) {
+                pick.style.display = '';
+                pick.textContent = t('rom.refresh');
+            }
+            panel.style.display = 'none';
+            return;
+        }
+        badge.className = 'status-pill ' + (notifOff.size ? 'status-stopped' : 'status-running');
+        badge.textContent = notifOff.size ? t('notif.badge', { on: notifOn.size, off: notifOff.size }) : t('notif.badge.allOn');
+        if (allOn) allOn.disabled = notifBusy || !notifOff.size;
+        if (pick) {
+            pick.style.display = (notifOff.size || notifOn.size || notifPanelOpen) ? '' : 'none';
+            pick.textContent = t(notifPanelOpen ? 'notif.pick.hide' : 'notif.pick.show');
+        }
+
+        const cOff = document.getElementById('countNotifOff');
+        const cAll = document.getElementById('countNotifAll');
+        const cOn = document.getElementById('countNotifOn');
+        if (cOff) cOff.textContent = notifOff.size;
+        if (cOn) cOn.textContent = notifOn.size;
+        if (cAll) cAll.textContent = notifOn.size + notifOff.size;
+
+        const tabOff = document.getElementById('tabNotifOff');
+        const tabAll = document.getElementById('tabNotifAll');
+        const tabOn = document.getElementById('tabNotifOn');
+        if (tabOff) tabOff.className = 'filter-tab' + (notifFilter === 'OFF' ? ' active notif-off' : '');
+        if (tabAll) tabAll.className = 'filter-tab' + (notifFilter === 'ALL' ? ' active' : '');
+        if (tabOn) tabOn.className = 'filter-tab' + (notifFilter === 'ON' ? ' active notif-on' : '');
+
+        if (!notifPanelOpen) {
+            panel.style.display = 'none';
+            return;
+        }
+        panel.style.display = '';
+        renderNotifListOnly(opts);
     }
 
     function toggleNotifList() {
-        if (!notifOn) {
+        if (!notifOn || (notifOn.size === 0 && (!notifOff || notifOff.size === 0))) {
             loadNotifStatus();
             return;
         }
-        if (notifShown) {
-            notifShown = null;
+        notifPanelOpen = !notifPanelOpen;
+        if (notifPanelOpen) {
+            notifFilter = notifOff.size ? 'OFF' : 'ALL';
+            notifPinned = notifFilter === 'OFF' ? new Set(notifOff) : new Set();
+            const searchEl = document.getElementById('notifSearchInput');
+            if (searchEl) searchEl.value = '';
         } else {
-            notifShown = notifOff.size ? new Set(notifOff) : new Set(notifOn);
+            notifPinned.clear();
         }
         renderNotif();
     }
@@ -2298,17 +3025,24 @@
     async function notifApply(payload) {
         if (notifBusy) return null;
         notifBusy = true;
-        renderNotif();
+        const reqId = ++notifReqId;
+        renderNotif({ preserveWindow: true });
         let res = null;
         let failedApply = false;
         try {
             res = await execAction('notif_set', payload);
-            if (res && res.success && res.data) {
-                if (!notifOn) notifOn = new Set();
-                if (!notifOff) notifOff = new Set();
-                // The reply only lists the apps it checked.
-                (res.data.on || []).forEach(pkg => { notifOff.delete(pkg); notifOn.add(pkg); });
-                (res.data.off || []).forEach(pkg => { notifOn.delete(pkg); notifOff.add(pkg); });
+            const data = res && res.data;
+            const onArr = Array.isArray(data && data.on) ? data.on : [];
+            const offArr = Array.isArray(data && data.off) ? data.off : [];
+            const hasReportedApps = (onArr.length + offArr.length) > 0;
+            if (res && res.success && data && data.status === 'ok' && hasReportedApps) {
+                if (reqId === notifReqId) {
+                    if (!notifOn) notifOn = new Set();
+                    if (!notifOff) notifOff = new Set();
+                    // The reply only lists the apps it checked.
+                    onArr.forEach(pkg => { notifOff.delete(pkg); notifOn.add(pkg); });
+                    offArr.forEach(pkg => { notifOn.delete(pkg); notifOff.add(pkg); });
+                }
             } else {
                 failedApply = true;
                 showToast(t('notif.toast.failed'));
@@ -2318,21 +3052,25 @@
             showToast(t('notif.toast.failed'));
         } finally {
             notifBusy = false;
-            renderNotif();
+            renderNotif({ preserveWindow: true });
         }
         if (failedApply) {
             loadNotifStatus();
+            return null;
         }
-        return (res && res.success) ? res.data : null;
+        return (res && res.success && res.data) ? res.data : null;
     }
 
     async function toggleNotif(pkg, enable) {
         const data = await notifApply({ state: enable ? 'on' : 'off', packages: [pkg] });
         if (data) {
-            if (data.failed > 0) {
+            const onArr = Array.isArray(data.on) ? data.on : [];
+            const offArr = Array.isArray(data.off) ? data.off : [];
+            const targetMatched = enable ? onArr.includes(pkg) : offArr.includes(pkg);
+            if (data.failed > 0 || !targetMatched) {
                 showToast(t('notif.toast.failed'));
             } else {
-                showToast(t(enable ? 'notif.toast.oneOn' : 'notif.toast.oneOff', { pkg }));
+                showToast(t(enable ? 'notif.toast.oneOn' : 'notif.toast.oneOff', { pkg: formatNotifEntryName(pkg) }));
             }
         }
     }
@@ -2362,6 +3100,7 @@
     }
 
     function selectRecommended() {
+        if (!hasStatusData) return;
         let count = 0;
         installedApps.forEach(pkg => {
             if (isCriticalApp(pkg)) {
@@ -2369,124 +3108,189 @@
                 count++;
             }
         });
+        dirtyFields.packages = setsDiffer(selectedApps, savedApps);
         filterApps();
         checkDraftChanges();
         showToast(t('toast.recommended', { n: count }));
     }
 
     function selectAll(val) {
+        if (!hasStatusData) return;
         if (val) {
             installedApps.forEach(pkg => selectedApps.add(pkg));
         } else {
             selectedApps.clear();
         }
+        dirtyFields.packages = setsDiffer(selectedApps, savedApps);
         filterApps();
         checkDraftChanges();
     }
 
     /* === Import & Export Preset / Full Profile System === */
     let modalMode = 'import_pkgs';
+    let exportProfileInProgress = false;
+    const PKG_IMPORT_PLACEHOLDER = 'com.whatsapp\norg.telegram.messenger\ncom.bKash.customerapp';
+    const PROFILE_IMPORT_PLACEHOLDER = '{\n  "version": 1,\n  "mode": "WHITELIST",\n  "packages": ["com.whatsapp"]\n}';
+
+    function updateBodyModalLock() {
+        const ioModal = document.getElementById('ioModal');
+        const diagModal = document.getElementById('diagModal');
+        const anyOpen = (ioModal && ioModal.classList.contains('show')) || (diagModal && diagModal.classList.contains('show'));
+        document.body.classList.toggle('modal-open', !!anyOpen);
+    }
+
+    function setModalI18nEl(el, key) {
+        if (!el || !key) return;
+        el.setAttribute('data-i18n', key);
+        el.textContent = t(key);
+    }
+
+    function updateIoModalI18n(titleKey, helpKey, applyKey, clearKey) {
+        const title = document.getElementById('modalTitle');
+        const helpSpan = document.getElementById('modalHelpText') || document.querySelector('#modalHelp [data-i18n]') || document.getElementById('modalHelp');
+        const clearBtn = document.getElementById('modalClearBtn');
+        const applyBtn = document.getElementById('modalApplyBtn');
+        setModalI18nEl(title, titleKey);
+        setModalI18nEl(helpSpan, helpKey);
+        if (clearKey) setModalI18nEl(clearBtn, clearKey);
+        if (applyKey) setModalI18nEl(applyBtn, applyKey);
+    }
 
     function openImportModal() {
         modalMode = 'import_pkgs';
         const modal = document.getElementById('ioModal');
         const textarea = document.getElementById('modalTextarea');
-        const title = document.getElementById('modalTitle');
-        const help = document.getElementById('modalHelp');
         const clearBtn = document.getElementById('modalClearBtn');
         const applyBtn = document.getElementById('modalApplyBtn');
 
-        title.textContent = t('modal.title.import');
-        help.textContent = t('modal.help.import');
+        updateIoModalI18n('modal.title.import', 'modal.help.import', 'modal.apply', 'modal.clear');
         textarea.readOnly = false;
+        textarea.placeholder = PKG_IMPORT_PLACEHOLDER;
         textarea.value = '';
         if (clearBtn) clearBtn.style.display = '';
-        applyBtn.textContent = t('modal.apply');
         applyBtn.style.display = 'inline-flex';
         modal.classList.add('show');
+        updateBodyModalLock();
         setTimeout(() => textarea.focus(), 100);
     }
 
     function exportToClipboard() {
-        const pkgList = Array.from(selectedApps).join('\n');
+        const installedSet = installedApps.length ? new Set(installedApps) : null;
+        const exportPkgs = installedSet
+            ? Array.from(selectedApps).filter(pkg => installedSet.has(pkg))
+            : Array.from(selectedApps);
+        const pkgList = exportPkgs.join('\n');
         if (!pkgList) {
             showToast(t('toast.noExport'));
             return;
         }
 
         copyText(pkgList).then(() => {
-            showToast(t('toast.exported', { n: selectedApps.size }));
+            showToast(t('toast.exported', { n: exportPkgs.length }));
         }).catch(() => {
             modalMode = 'export_pkgs';
             const modal = document.getElementById('ioModal');
             const textarea = document.getElementById('modalTextarea');
-            const title = document.getElementById('modalTitle');
-            const help = document.getElementById('modalHelp');
             const clearBtn = document.getElementById('modalClearBtn');
             const applyBtn = document.getElementById('modalApplyBtn');
 
-            title.textContent = t('modal.title.export');
-            help.textContent = t('modal.help.export');
+            updateIoModalI18n('modal.title.export', 'modal.help.export', 'modal.copy', 'modal.close');
             textarea.readOnly = true;
+            textarea.placeholder = '';
             textarea.value = pkgList;
-            if (clearBtn) clearBtn.style.display = 'none';
-            applyBtn.style.display = 'none';
+            if (clearBtn) clearBtn.style.display = '';
+            applyBtn.style.display = 'inline-flex';
             modal.classList.add('show');
+            updateBodyModalLock();
             textarea.select();
         });
     }
 
     async function exportFullProfile() {
-        const res = await execAction('export_profile');
-        if (!res || !res.success || !res.data || !res.data.profile) {
-            showToast(t('profile.toast.exportFail'));
-            return;
-        }
-        const jsonStr = JSON.stringify(res.data.profile, null, 2);
-        copyText(jsonStr).then(() => {
-            showToast(t('profile.toast.exported'));
-        }).catch(() => {
-            modalMode = 'export_profile';
-            const modal = document.getElementById('ioModal');
-            const textarea = document.getElementById('modalTextarea');
-            const title = document.getElementById('modalTitle');
-            const help = document.getElementById('modalHelp');
-            const clearBtn = document.getElementById('modalClearBtn');
-            const applyBtn = document.getElementById('modalApplyBtn');
+        if (exportProfileInProgress) return;
+        exportProfileInProgress = true;
+        const btn = document.getElementById('btnBackupProfile');
+        if (btn) btn.disabled = true;
+        try {
+            const res = await execAction('export_profile');
+            if (!res || !res.success || !res.data || !res.data.profile) {
+                showToast(t('profile.toast.exportFail'));
+                return;
+            }
+            const jsonStr = JSON.stringify(res.data.profile, null, 2);
+            try {
+                await copyText(jsonStr);
+                showToast(t('profile.toast.exported'));
+            } catch (e) {
+                modalMode = 'export_profile';
+                const modal = document.getElementById('ioModal');
+                const textarea = document.getElementById('modalTextarea');
+                const clearBtn = document.getElementById('modalClearBtn');
+                const applyBtn = document.getElementById('modalApplyBtn');
 
-            title.textContent = t('profile.modal.export');
-            help.textContent = t('profile.modal.exportHelp');
-            textarea.readOnly = true;
-            textarea.value = jsonStr;
-            if (clearBtn) clearBtn.style.display = 'none';
-            applyBtn.style.display = 'none';
-            modal.classList.add('show');
-            textarea.select();
-        });
+                updateIoModalI18n('profile.modal.export', 'profile.modal.exportHelp', 'modal.copy', 'modal.close');
+                textarea.readOnly = true;
+                textarea.placeholder = '';
+                textarea.value = jsonStr;
+                if (clearBtn) clearBtn.style.display = '';
+                applyBtn.style.display = 'inline-flex';
+                modal.classList.add('show');
+                updateBodyModalLock();
+                textarea.select();
+            }
+        } finally {
+            exportProfileInProgress = false;
+            if (btn) btn.disabled = false;
+        }
     }
 
     function openProfileImportModal() {
         modalMode = 'import_profile';
         const modal = document.getElementById('ioModal');
         const textarea = document.getElementById('modalTextarea');
-        const title = document.getElementById('modalTitle');
-        const help = document.getElementById('modalHelp');
         const clearBtn = document.getElementById('modalClearBtn');
         const applyBtn = document.getElementById('modalApplyBtn');
 
-        title.textContent = t('profile.modal.import');
-        help.textContent = t('profile.modal.importHelp');
+        updateIoModalI18n('profile.modal.import', 'profile.modal.importHelp', 'profile.modal.apply', 'modal.clear');
         textarea.readOnly = false;
+        textarea.placeholder = PROFILE_IMPORT_PLACEHOLDER;
         textarea.value = '';
         if (clearBtn) clearBtn.style.display = '';
-        applyBtn.textContent = t('profile.modal.apply');
         applyBtn.style.display = 'inline-flex';
         modal.classList.add('show');
+        updateBodyModalLock();
         setTimeout(() => textarea.focus(), 100);
     }
 
+    function onModalSecondaryAction() {
+        if (modalMode === 'export_pkgs' || modalMode === 'export_profile') {
+            closeModal();
+        } else {
+            clearModalText();
+        }
+    }
+
+    function copyModalText() {
+        const textarea = document.getElementById('modalTextarea');
+        if (!textarea) return;
+        const val = textarea.value || '';
+        textarea.select();
+        copyText(val).then(() => {
+            if (modalMode === 'export_profile') {
+                showToast(t('profile.toast.exported'));
+            } else {
+                const count = val ? val.split('\n').filter(Boolean).length : 0;
+                showToast(t('toast.exported', { n: count }));
+            }
+        }).catch(() => {
+            showToast(t('err.clipboardFail'));
+        });
+    }
+
     function applyModalAction() {
-        if (modalMode === 'import_profile') {
+        if (modalMode === 'export_pkgs' || modalMode === 'export_profile') {
+            copyModalText();
+        } else if (modalMode === 'import_profile') {
             applyProfileImport();
         } else {
             applyImport();
@@ -2514,9 +3318,8 @@
             if (res && res.success) {
                 closeModal();
                 showToast(t('profile.toast.imported'));
-                // Reload all live settings without retaining old dirty draft
-                savedMode = null;
-                await loadStatus();
+                // Reload all live settings cleanly without corrupting savedMode if reload fails
+                await loadStatus({ forceReplaceDraft: true });
             } else {
                 showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
@@ -2529,12 +3332,20 @@
 
     /* === Diagnostics, Live Telemetry, Push Tester & Log Viewer === */
     let lastDiagData = null;
+    let diagLoadFailed = false;
+    let lastDiagErrorMsg = '';
     let pushTestInProgress = false;
+    let lastPushTestState = null;
 
     function openDiagnosticsModal() {
         const modal = document.getElementById('diagModal');
         if (!modal) return;
+        if (!pushTestInProgress) {
+            lastPushTestState = null;
+            renderPushTestResult();
+        }
         modal.classList.add('show');
+        updateBodyModalLock();
         populatePushTestSelect();
         loadDiagnostics();
     }
@@ -2543,6 +3354,30 @@
         if (!e || e.target.id === 'diagModal' || (e.target.closest && e.target.closest('.modal-close'))) {
             const modal = document.getElementById('diagModal');
             if (modal) modal.classList.remove('show');
+            if (!pushTestInProgress) {
+                lastPushTestState = null;
+                renderPushTestResult();
+            }
+            updateBodyModalLock();
+        }
+    }
+
+    function renderDiagErrorState() {
+        const healthGrid = document.getElementById('diagHealthGrid');
+        const vecGrid = document.getElementById('diagVectorsGrid');
+        const statsGrid = document.getElementById('diagStatsGrid');
+        const logsEl = document.getElementById('diagLogs');
+        if (healthGrid) {
+            healthGrid.innerHTML = `<div class="diag-row"><span style="color: var(--accent-rose-text);">${escapeHtml(t('rom.hint.unavailable'))}</span></div>`;
+        }
+        if (vecGrid) {
+            vecGrid.innerHTML = `<span style="font-size: 0.68rem; color: var(--text-muted);">—</span>`;
+        }
+        if (statsGrid) {
+            statsGrid.innerHTML = `<div style="grid-column: 1 / -1; font-size: 0.68rem; color: var(--text-muted);">—</div>`;
+        }
+        if (logsEl) {
+            logsEl.textContent = joinErr(t('rom.hint.unavailable'), lastDiagErrorMsg);
         }
     }
 
@@ -2574,6 +3409,7 @@
 
     async function loadDiagnostics() {
         const reqId = ++diagReqId;
+        populatePushTestSelect();
         const healthGrid = document.getElementById('diagHealthGrid');
         const logsEl = document.getElementById('diagLogs');
         if (healthGrid) {
@@ -2582,15 +3418,26 @@
         if (logsEl && !lastDiagData) {
             logsEl.textContent = '…';
         }
-        const res = await execAction('diagnose');
-        if (reqId !== diagReqId) return;
-        if (res && res.success && res.data) {
-            lastDiagData = res.data;
-            renderDiagnostics(res.data);
-        } else {
-            if (healthGrid) {
-                healthGrid.innerHTML = `<div class="diag-row"><span style="color: var(--accent-rose-text);">${escapeHtml(t('rom.hint.unavailable'))}</span></div>`;
+        try {
+            const res = await execAction('diagnose');
+            if (reqId !== diagReqId) return;
+            if (res && res.success && res.data) {
+                lastDiagData = res.data;
+                diagLoadFailed = false;
+                lastDiagErrorMsg = '';
+                renderDiagnostics(res.data);
+            } else {
+                lastDiagData = null;
+                diagLoadFailed = true;
+                lastDiagErrorMsg = (res && res.data && res.data.message) || (res && res.stderr) || '';
+                renderDiagErrorState();
             }
+        } catch (e) {
+            if (reqId !== diagReqId) return;
+            lastDiagData = null;
+            diagLoadFailed = true;
+            lastDiagErrorMsg = (e && e.message) ? String(e.message) : '';
+            renderDiagErrorState();
         }
     }
 
@@ -2689,7 +3536,7 @@
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.aot'))}</span>${diagPill(aotLabel, aotCls)}</div>`
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.mount'))}</span>${diagPill(mountLabel, mountCls)}</div>`
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.mcs'))}</span>${diagPill(mcsLabel, mcsCls)}</div>`
-                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.pk'))}</span>${diagPill(pkLabel + (diag.gms_wall_rules && diag.gms_wall_rules !== 'unknown' ? ` (wall:${diag.gms_wall_rules})` : ''), pkCls)}</div>`
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.pk'))}</span>${diagPill(pkLabel + (diag.gms_wall_rules && diag.gms_wall_rules !== 'unknown' ? ` (${t('diag.val.wall_rules', { n: diag.gms_wall_rules })})` : ''), pkCls)}</div>`
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.gms'))}</span>${diagPill(gmsLabel, gmsCls)}</div>`
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.dual'))}</span>${diagPill(dualLabel, diag.dual_users ? 'status-running' : 'status-stopped')}</div>`;
             if (diag.conflicts) {
@@ -2753,11 +3600,36 @@
         }
     }
 
+    function renderPushTestResult() {
+        const resEl = document.getElementById('pushTestResult');
+        if (!resEl) return;
+        if (!lastPushTestState) {
+            resEl.style.display = 'none';
+            resEl.textContent = '';
+            return;
+        }
+        resEl.style.display = '';
+        if (lastPushTestState.type === 'testing') {
+            resEl.style.color = 'var(--text-sub)';
+            resEl.textContent = t('diag.push.testing', { pkg: lastPushTestState.pkg });
+        } else if (lastPushTestState.type === 'woke') {
+            resEl.style.color = 'var(--accent-green-text)';
+            resEl.textContent = t('diag.push.woke', { ms: lastPushTestState.ms })
+                + (lastPushTestState.output ? '\n' + lastPushTestState.output : '');
+        } else if (lastPushTestState.type === 'stopped') {
+            resEl.style.color = 'var(--accent-amber-text)';
+            resEl.textContent = t('diag.push.stopped')
+                + (lastPushTestState.output ? '\n' + lastPushTestState.output : '');
+        } else {
+            resEl.style.color = 'var(--accent-rose-text)';
+            resEl.textContent = joinErr(t('diag.push.error'), lastPushTestState.errMsg);
+        }
+    }
+
     async function runPushTest() {
         if (pushTestInProgress) return;
         const sel = document.getElementById('pushTestSelect');
         const btn = document.getElementById('btnRunPushTest');
-        const resEl = document.getElementById('pushTestResult');
         const pkg = sel ? sel.value : '';
         if (!pkg) {
             showToast(t('toast.noInput'));
@@ -2768,49 +3640,52 @@
             btn.disabled = true;
             btn.style.opacity = '0.7';
         }
-        if (resEl) {
-            resEl.style.display = '';
-            resEl.style.color = 'var(--text-sub)';
-            resEl.textContent = t('diag.push.testing', { pkg });
-        }
+        lastPushTestState = { type: 'testing', pkg: pkg };
+        renderPushTestResult();
         try {
             const res = await execAction('test_push', { package: pkg });
             if (res && res.success && res.data) {
                 const woke = !!res.data.woke_from_stopped;
                 const ms = res.data.latency_ms ?? 0;
-                if (resEl) {
-                    resEl.style.color = woke ? 'var(--accent-green-text)' : 'var(--accent-amber-text)';
-                    resEl.textContent = (woke
-                        ? t('diag.push.woke', { ms })
-                        : t('diag.push.stopped')) + (res.data.output ? '\n' + res.data.output : '');
-                }
+                lastPushTestState = {
+                    type: woke ? 'woke' : 'stopped',
+                    ms: ms,
+                    output: res.data.output || ''
+                };
+                renderPushTestResult();
             } else {
-                if (resEl) {
-                    resEl.style.color = 'var(--accent-rose-text)';
-                    resEl.textContent = t('diag.push.error') + ' ' + ((res && res.data && res.data.message) || (res && res.stderr) || '');
-                }
+                lastPushTestState = {
+                    type: 'error',
+                    errMsg: (res && res.data && res.data.message) || (res && res.stderr) || ''
+                };
+                renderPushTestResult();
             }
         } catch (e) {
-            if (resEl) {
-                resEl.style.color = 'var(--accent-rose-text)';
-                resEl.textContent = t('diag.push.error') + ' ' + e.message;
-            }
+            lastPushTestState = {
+                type: 'error',
+                errMsg: (e && e.message) ? String(e.message) : ''
+            };
+            renderPushTestResult();
         } finally {
             pushTestInProgress = false;
             if (btn) {
                 btn.disabled = false;
-                btn.style.opacity = '1';
+                btn.style.opacity = '';
             }
         }
     }
 
     function copyDiagnosticReport() {
-        const d = lastDiagData || {};
+        if (!lastDiagData) {
+            showToast(t('rom.hint.unavailable'));
+            return;
+        }
+        const d = lastDiagData;
         const diag = d.diag || {};
         const lines = [
             '=== XNotifyFix Diagnostic Report ===',
             'Firmware: ' + ((romState && romState.current) || 'unknown') + ' (Patched: ' + ((romState && romState.stored) || 'unknown') + ')',
-            'Mode: ' + (savedMode || 'ALL') + ' | Keep: ' + savedKeepMode + ' (' + savedKeepApps.size + ') | Unfold: ' + savedUnfoldMode + ' (' + savedUnfoldApps.size + ') | WakeGrace: ' + wakeGraceEnabled,
+            'Mode: ' + (savedMode || 'ALL') + ' | Keep: ' + savedKeepMode + ' (' + countInstalledInSet(savedKeepApps) + ') | Unfold: ' + savedUnfoldMode + ' (' + countInstalledInSet(savedUnfoldApps) + ') | WakeGrace: ' + wakeGraceEnabled,
             'Framework: services=' + (diag.live_services || '?') + ', miui=' + (diag.live_miui || '?'),
             'Mount: ' + (diag.mount_mode || '?') + ' (metamodule=' + (diag.metamodule || 'none') + ', conflicts=' + (diag.conflicts || 'none') + ')',
             'AOT: ' + (diag.aot_status || '?') + ' (odex=' + (diag.aot_odex_count || '0') + ')',
@@ -2818,12 +3693,13 @@
             'PowerKeeper: gms_control=' + (diag.pk_gms_control || '?') + ', gms_wall_rules=' + (diag.gms_wall_rules || '?') + ', boot_apply=' + currentPkBoot,
             'Dual Users: ' + (diag.dual_users || 'none') + ' | Boot Attempts: ' + (diag.boot_attempts || '0')
         ];
-        if (d.patch_report && d.patch_report.vectors) {
-            const vs = Object.keys(d.patch_report.vectors).map(k => {
-                const entry = d.patch_report.vectors[k] || {};
+        const report = (d && d.patch_report) || lastPatchReport || null;
+        if (report && report.vectors) {
+            const vs = Object.keys(report.vectors).map(k => {
+                const entry = report.vectors[k] || {};
                 return k + ':' + (entry.status || '?') + (entry.note ? ' (' + entry.note + ')' : '');
             }).join(', ');
-            lines.push('Vectors (' + (d.patch_report.strategy || '?') + '): ' + vs);
+            lines.push('Vectors (' + (report.strategy || '?') + '): ' + vs);
         }
         if (d.stats) {
             lines.push('Stats: ' + JSON.stringify(d.stats));
@@ -2841,7 +3717,9 @@
 
     function closeModal(e) {
         if (!e || e.target.id === 'ioModal' || (e.target.closest && e.target.closest('.modal-close'))) {
-            document.getElementById('ioModal').classList.remove('show');
+            const modal = document.getElementById('ioModal');
+            if (modal) modal.classList.remove('show');
+            updateBodyModalLock();
         }
     }
 
@@ -2851,6 +3729,7 @@
     }
 
     function applyImport() {
+        if (!hasStatusData) return;
         const rawText = document.getElementById('modalTextarea').value;
         if (!rawText.trim()) {
             showToast(t('toast.noInput'));
@@ -2868,6 +3747,7 @@
             }
         });
 
+        dirtyFields.packages = setsDiffer(selectedApps, savedApps);
         filterApps();
         checkDraftChanges();
         closeModal();
@@ -2889,7 +3769,7 @@
                 const ok = document.execCommand('copy');
                 document.body.removeChild(el);
                 if (ok) resolve();
-                else reject(new Error('Clipboard copy failed'));
+                else reject(new Error(t('err.clipboardFail')));
             } catch (err) {
                 document.body.removeChild(el);
                 reject(err);
@@ -2900,21 +3780,24 @@
     let saveConfigInProgress = false;
 
     async function saveConfiguration() {
-        if (saveConfigInProgress) return;
+        if (saveConfigInProgress || !hasStatusData || !currentMode) return;
         saveConfigInProgress = true;
         const saveBtn = document.querySelector('#saveBar .save-btn');
+        const discardBtn = document.getElementById('btnDiscardDraft');
         if (saveBtn) {
             saveBtn.disabled = true;
             saveBtn.style.opacity = '0.7';
         }
+        if (discardBtn) {
+            discardBtn.disabled = true;
+        }
         try {
             const payload = {
-                mode: currentMode || 'ALL',
+                mode: currentMode,
                 packages: Array.from(selectedApps),
                 fsi_packages: Array.from(fsiApps),
                 keep_mode: keepMode,
                 keep_packages: Array.from(keepApps),
-                wake_grace: wakeGraceEnabled,
                 unfold_mode: unfoldMode,
                 unfold_packages: Array.from(unfoldApps)
             };
@@ -2928,6 +3811,7 @@
                 savedKeepApps = new Set(payload.keep_packages);
                 savedUnfoldMode = payload.unfold_mode;
                 savedUnfoldApps = new Set(payload.unfold_packages);
+                syncDirtyFields();
                 checkDraftChanges();
                 saveStateCache();
                 showToast(t('toast.saved'));
@@ -2940,7 +3824,10 @@
             saveConfigInProgress = false;
             if (saveBtn) {
                 saveBtn.disabled = false;
-                saveBtn.style.opacity = '1';
+                saveBtn.style.opacity = '';
+            }
+            if (discardBtn) {
+                discardBtn.disabled = false;
             }
         }
     }
@@ -3031,6 +3918,19 @@
                 }
             });
         }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape') return;
+            const diagModal = document.getElementById('diagModal');
+            if (diagModal && diagModal.classList.contains('show')) {
+                closeDiagModal();
+                return;
+            }
+            const ioModal = document.getElementById('ioModal');
+            if (ioModal && ioModal.classList.contains('show')) {
+                closeModal();
+            }
+        });
     }
 
     function toggleAppPanel(forceOpen) {
@@ -3079,9 +3979,10 @@
         updateKeepUI();
         updateUnfoldUI();
         updateWakeGraceUI();
+        updateAlertFixUI(null, true);
         updateSoundFixUI();
         updateChannelSyncUI();
-        if (currentGmsParity) updateGmsParityUI(currentGmsParity);
+        renderGmsParityState();
         if (romState) renderRomStatus();
         loadStatus();
         refreshRomStatus();

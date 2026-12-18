@@ -30,20 +30,29 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11n;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction12x;
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21s;
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22c;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction23x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c;
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
 import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.hyperos.fcm.patcher.common.AlignedJarRepacker;
 import com.hyperos.fcm.patcher.common.DexUtils;
 import com.hyperos.fcm.patcher.common.LinkageVerifier;
+import com.hyperos.fcm.patcher.common.PatchResult;
 import com.hyperos.fcm.patcher.hyperos.os3.android16.cn.Hyperos3A16CnMiuiServicesPatcher;
 import com.hyperos.fcm.patcher.hyperos.os3.android16.cn.Hyperos3A16CnServicesPatcher;
+import com.hyperos.fcm.patcher.miui14.v14.android13.global.Miui14A13GlobalMiuiServicesPatcher;
 
 import java.io.*;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -308,6 +317,7 @@ public class PatcherUnitTest {
         Map<String, Long> graceMap = (Map<String, Long>) graceMapField.get(null);
         Field maxGraceField = FcmWakeFilter.class.getDeclaredField("sMaxWakeGraceUntil");
         maxGraceField.setAccessible(true);
+        AtomicLong maxGraceAtomic = (AtomicLong) maxGraceField.get(null);
         try {
             long baseNow = 100_000L;
             for (int i = 0; i < 66; i++) {
@@ -323,12 +333,12 @@ public class PatcherUnitTest {
                 && FcmWakeFilter.shouldShieldFromFreeze("com.evict.pkg64")
                 && FcmWakeFilter.shouldShieldFromFreeze("com.evict.pkg65"));
             // sMaxWakeGraceUntil fast-path: expired max deadline exits false immediately
-            maxGraceField.setLong(null, 1L);
+            maxGraceAtomic.set(1L);
             expectTrue("sMaxWakeGraceUntil expired fast-path returns false", !FcmWakeFilter.shouldShieldFromFreeze("com.evict.pkg65"));
         } finally {
             System.clearProperty("xnf.test.elapsedRealtime");
             graceMap.clear();
-            maxGraceField.setLong(null, 0L);
+            maxGraceAtomic.set(0L);
         }
 
         // Phase 3: Vector 21 UNFOLD_NOTIF / UNFOLD_PKG + Locale.ROOT
@@ -493,6 +503,337 @@ public class PatcherUnitTest {
         } finally {
             System.clearProperty("xnf.test.callingUid");
         }
+
+        // GMS MCS/GCM/C2DM keepalive + GMS CONNECTIVITY_CHANGE under restrictive empty MODE_WHITELIST:
+        // must always return 1 (Screen-OFF allowed) WITHOUT polluting sWakeGraceUntil with GMS_PKG
+        // (GMS/GSF is unconditionally shielded in shouldShieldFromFreeze).
+        installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.emptySet(), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+            true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+        expectInt("empty WHITELIST denies regular C2DM for unlisted app", 0,
+            FcmWakeFilter.checkGreezeBroadcastAllow(C2DM, "com.example.unlisted"));
+        expectInt("non-keepalive GMS action defers to stock Greeze (-1)", -1,
+            FcmWakeFilter.checkGreezeBroadcastAllow("com.google.android.gms.OTHER_ALARM", "com.google.android.gms"));
+
+        String[] gmsKeepaliveActions = {
+            "com.google.android.intent.action.GCM_RECONNECT",
+            "com.google.android.gcm.DISCONNECTED",
+            "com.google.android.gcm.CONNECTED",
+            "com.google.android.gms.gcm.HEARTBEAT_ALARM",
+            "com.google.android.intent.action.MCS_HEARTBEAT",
+            "com.google.android.intent.action.GTALK_HEARTBEAT",
+            "com.google.android.intent.action.SEND_IDLE",
+            "com.google.android.gms.gcm.ACTION_SCHEDULE",
+            "com.google.android.gms.gcm.ACTION_CHECK_QUEUE",
+            "com.google.android.gms.gcm.ACTION_TASK_READY",
+            "com.google.android.c2dm.intent.RETRY",
+            "com.google.android.c2dm.intent.SEND"
+        };
+        expectEq("ACTION_GCM_RECONNECT constant value", gmsKeepaliveActions[0], FcmWakeFilter.ACTION_GCM_RECONNECT);
+        expectEq("ACTION_GCM_DISCONNECTED constant value", gmsKeepaliveActions[1], FcmWakeFilter.ACTION_GCM_DISCONNECTED);
+        expectEq("ACTION_GCM_CONNECTED constant value", gmsKeepaliveActions[2], FcmWakeFilter.ACTION_GCM_CONNECTED);
+        expectEq("ACTION_GCM_HEARTBEAT constant value", gmsKeepaliveActions[3], FcmWakeFilter.ACTION_GCM_HEARTBEAT);
+        expectEq("ACTION_MCS_HEARTBEAT constant value", gmsKeepaliveActions[4], FcmWakeFilter.ACTION_MCS_HEARTBEAT);
+        expectEq("ACTION_GTALK_HEARTBEAT constant value", gmsKeepaliveActions[5], FcmWakeFilter.ACTION_GTALK_HEARTBEAT);
+
+        String[] gmsKeepaliveCallees = {
+            "com.google.android.gms", "com.google.android.gms.persistent",
+            "com.google.android.gms:persistent", "com.google.android.gsf",
+            "com.google.process.gapps", null
+        };
+        try {
+            long kaNow = 250_000L;
+            for (String kaAction : gmsKeepaliveActions) {
+                for (String kaCallee : gmsKeepaliveCallees) {
+                    kaNow += 100L;
+                    graceMap.clear();
+                    maxGraceAtomic.set(0L);
+                    System.setProperty("xnf.test.elapsedRealtime", Long.toString(kaNow));
+                    int res = FcmWakeFilter.checkGreezeBroadcastAllow(kaAction, kaCallee);
+                    expectInt("GMS keepalive " + kaAction + " callee=" + kaCallee + " returns 1 under empty WHITELIST", 1, res);
+                    expectTrue("GMS keepalive " + kaAction + " does NOT pollute sWakeGraceUntil fast-path",
+                        graceMap.isEmpty() && maxGraceAtomic.get() == 0L);
+                }
+            }
+
+            // CONNECTIVITY_CHANGE allowed ONLY for GMS/GSF (battery-friendly for 3rd-party apps)
+            expectInt("CONNECTIVITY_CHANGE for GMS dotted persistent returns 1", 1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("android.net.conn.CONNECTIVITY_CHANGE", "com.google.android.gms.persistent"));
+            expectInt("CONNECTIVITY_CHANGE for GMS colon persistent returns 1", 1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("android.net.conn.CONNECTIVITY_CHANGE", "com.google.android.gms:persistent"));
+            expectInt("CONNECTIVITY_CHANGE for GSF returns 1", 1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("android.net.conn.CONNECTIVITY_CHANGE", "com.google.android.gsf"));
+            expectInt("CONNECTIVITY_CHANGE for 3rd-party app defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("android.net.conn.CONNECTIVITY_CHANGE", "com.other.app"));
+            expectInt("CONNECTIVITY_CHANGE for null callee defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("android.net.conn.CONNECTIVITY_CHANGE", null));
+
+            // Dotted GMS/GSF process names & pkgList shielding (critical for com.google.android.gms.persistent!)
+            expectTrue("shouldShieldFromFreeze protects dotted com.google.android.gms.persistent",
+                FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms.persistent"));
+            expectTrue("shouldShieldFromFreeze protects com.google.android.gms.unstable",
+                FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms.unstable"));
+            expectTrue("shouldShieldFromFreeze protects com.google.process.gapps",
+                FcmWakeFilter.shouldShieldFromFreeze("com.google.process.gapps"));
+            expectTrue("shouldShieldFromFreeze protects com.google.process.gservices",
+                FcmWakeFilter.shouldShieldFromFreeze("com.google.process.gservices"));
+            expectTrue("shouldShieldFromFreeze protects com.google.android.gsf",
+                FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gsf"));
+            expectTrue("shouldShieldFromFreeze does NOT match spoofed com.google.android.gmsfake",
+                !FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gmsfake"));
+            expectTrue("shouldShieldProcessFromFreeze shields dotted GMS process",
+                FcmWakeFilter.shouldShieldProcessFromFreeze("com.google.android.gms.persistent", null));
+            expectTrue("shouldShieldProcessFromFreeze shields via pkgList when custom processName differs",
+                FcmWakeFilter.shouldShieldProcessFromFreeze("custom.proc.name", new String[] { "com.unrelated", "com.google.android.gms" }));
+            expectTrue("shouldShieldProcessFromFreeze returns false for unrelated process & pkgList",
+                !FcmWakeFilter.shouldShieldProcessFromFreeze("com.other.proc", new String[] { "com.other.app" }));
+
+            // MEDIUM #3 (#208): 3rd-party callee receiving GMS/GCM keepalive or GcmNetworkManager ACTION_TASK_READY must NOT bypass Greeze!
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+            expectInt("3rd-party ACTION_TASK_READY defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("com.google.android.gms.gcm.ACTION_TASK_READY", "com.other.app"));
+            expectInt("3rd-party GCM_RECONNECT defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow(FcmWakeFilter.ACTION_GCM_RECONNECT, "com.other.app"));
+            expectInt("3rd-party gcm.CONNECTED defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow(FcmWakeFilter.ACTION_GCM_CONNECTED, "com.other.app"));
+            expectInt("3rd-party c2dm.RETRY defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow("com.google.android.c2dm.intent.RETRY", "com.other.app"));
+            expectInt("spoofed com.google.android.gmsfake GCM_RECONNECT defers to stock Greeze (-1)", -1,
+                FcmWakeFilter.checkGreezeBroadcastAllow(FcmWakeFilter.ACTION_GCM_RECONNECT, "com.google.android.gmsfake"));
+            expectTrue("3rd-party keepalive checks do not stamp wake grace", graceMap.isEmpty());
+
+            // WAKE_GRACE=0 still allows GMS keepalive (1) without stamping wake grace
+            installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.emptySet(), Collections.emptySet(),
+                FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+                false, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+            expectInt("GMS keepalive with WAKE_GRACE=0 still returns 1", 1,
+                FcmWakeFilter.checkGreezeBroadcastAllow(FcmWakeFilter.ACTION_GCM_HEARTBEAT, "com.google.android.gms.persistent"));
+            expectTrue("GMS keepalive with WAKE_GRACE=0 does not stamp wake grace", graceMap.isEmpty());
+        } finally {
+            System.clearProperty("xnf.test.elapsedRealtime");
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+        }
+
+        // V4 AutoStart filter: RECEIVE + REGISTRATION honor MODE (ALL / WHITELIST / BLACKLIST)
+        installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false);
+        expectTrue("V4 MODE_ALL allows C2DM RECEIVE", FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM, "com.any.app"));
+        expectTrue("V4 MODE_ALL allows C2DM REGISTRATION", FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM_REG, "com.any.app"));
+        expectTrue("V4 rejects non-C2DM action", !FcmWakeFilter.shouldAllowC2dmAutoStart("android.intent.action.BOOT_COMPLETED", "com.any.app"));
+        expectTrue("V4 null-safe", !FcmWakeFilter.shouldAllowC2dmAutoStart(null, null));
+
+        installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.example.chat"), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false);
+        expectTrue("V4 WHITELIST allows listed RECEIVE", FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM, "com.example.chat"));
+        expectTrue("V4 WHITELIST allows listed REGISTRATION", FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM_REG, "com.example.chat"));
+        expectTrue("V4 WHITELIST blocks unlisted RECEIVE", !FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM, "com.example.blocked"));
+        expectTrue("V4 WHITELIST blocks unlisted REGISTRATION", !FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM_REG, "com.example.blocked"));
+
+        installTestSnapshot(FcmWakeFilter.MODE_BLACKLIST, Collections.singleton("com.spam.app"), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false);
+        expectTrue("V4 BLACKLIST blocks listed REGISTRATION", !FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM_REG, "com.spam.app"));
+        expectTrue("V4 BLACKLIST allows unlisted REGISTRATION", FcmWakeFilter.shouldAllowC2dmAutoStart(C2DM_REG, "com.good.app"));
+
+        // V7 FLAG_INSISTENT (4) protection: silent updates MUST still cancel insistent looping alerts
+        installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true /* antiMute */, false);
+        expectTrue("V7 ANTI_MUTE_UPDATE=1 cancels FLAG_INSISTENT (4) via 2-arg overload",
+            FcmWakeFilter.shouldCancelEffectsOnUpdate(true, FcmWakeFilter.FLAG_INSISTENT));
+        expectTrue("V7 ANTI_MUTE_UPDATE=1 cancels FLAG_INSISTENT (4) via 1-arg int overload",
+            FcmWakeFilter.shouldCancelEffectsOnUpdate(FcmWakeFilter.FLAG_INSISTENT | 0x10));
+        expectTrue("V7 ANTI_MUTE_UPDATE=1 blocks non-insistent cancel via 1-arg int overload",
+            !FcmWakeFilter.shouldCancelEffectsOnUpdate(0));
+        expectTrue("V7 stockCancel=false stays false even with FLAG_INSISTENT",
+            !FcmWakeFilter.shouldCancelEffectsOnUpdate(false, FcmWakeFilter.FLAG_INSISTENT));
+
+        // V19 shouldExemptAlarm & 2c shouldThawBackgroundAction (battery-friendly: GMS/GSF + active wake grace only)
+        installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.example.chat"), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+            true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+        try {
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+            System.setProperty("xnf.test.elapsedRealtime", "300000");
+            expectTrue("shouldExemptAlarm always exempts GMS", FcmWakeFilter.shouldExemptAlarm("com.google.android.gms:persistent"));
+            expectTrue("shouldExemptAlarm always exempts GSF", FcmWakeFilter.shouldExemptAlarm("com.google.android.gsf"));
+            expectTrue("shouldExemptAlarm false for unrelated 3rd-party app", !FcmWakeFilter.shouldExemptAlarm("com.example.chat"));
+            expectTrue("shouldExemptAlarm null-safe", !FcmWakeFilter.shouldExemptAlarm(null));
+
+            expectTrue("shouldThawBackgroundAction allows GMS callee", FcmWakeFilter.shouldThawBackgroundAction("com.any", "com.google.android.gms"));
+            expectTrue("shouldThawBackgroundAction denies non-GMS caller to non-grace callee",
+                !FcmWakeFilter.shouldThawBackgroundAction("com.random.caller", "com.example.chat"));
+            expectTrue("shouldThawBackgroundAction denies GMS caller to WHITELIST-blocked callee",
+                !FcmWakeFilter.shouldThawBackgroundAction("com.google.android.gms", "com.example.blocked"));
+            expectTrue("shouldThawBackgroundAction allows GMS caller to WHITELIST-allowed callee and stamps wake grace",
+                FcmWakeFilter.shouldThawBackgroundAction("com.google.android.gms", "com.example.chat:push"));
+            expectTrue("shouldExemptAlarm true during 15s post-wake grace window",
+                FcmWakeFilter.shouldExemptAlarm("com.example.chat"));
+            expectTrue("shouldShieldProcessFromFreeze shields 3rd-party app via pkgList during 15s wake grace",
+                FcmWakeFilter.shouldShieldProcessFromFreeze("custom.dotted.worker", new String[] { "com.example.chat" }));
+            expectTrue("shouldThawBackgroundAction allows non-GMS caller while callee is inside 15s wake grace",
+                FcmWakeFilter.shouldThawBackgroundAction("com.android.providers.media", "com.example.chat"));
+
+            // After 15s grace expires, app returns to stock battery-saving policy
+            System.setProperty("xnf.test.elapsedRealtime", "320000");
+            expectTrue("shouldExemptAlarm false once 15s grace expires", !FcmWakeFilter.shouldExemptAlarm("com.example.chat"));
+        } finally {
+            System.clearProperty("xnf.test.elapsedRealtime");
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+        }
+
+        // clearGreezeCallee() zero-arg helper clears ThreadLocal
+        FcmWakeFilter.noteGreezeCallee("com.example.chat");
+        FcmWakeFilter.clearGreezeCallee();
+        expectInt("clearGreezeCallee() clears ThreadLocal so checkGreezeAllowRequest -> -1", -1,
+            FcmWakeFilter.checkGreezeAllowRequest("com.google.android.gms"));
+
+        // HIGH #5a/#5d: Multi-thread stress test on stampWakeGrace + AtomicLong sMaxWakeGraceUntil + 64-entry bound
+        installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+            true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+        try {
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+            int threads = 8;
+            int perThread = 120;
+            ExecutorService pool = Executors.newFixedThreadPool(threads);
+            CountDownLatch startLatch = new CountDownLatch(1);
+            CountDownLatch doneLatch = new CountDownLatch(threads);
+            final boolean[] sizeExceeded = { false };
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                pool.submit(() -> {
+                    try {
+                        startLatch.await();
+                        for (int i = 0; i < perThread; i++) {
+                            FcmWakeFilter.applyFlags(new Intent(C2DM).setPackage("com.stress.t" + tid + ".p" + i));
+                            if (graceMap.size() > 64) {
+                                sizeExceeded[0] = true;
+                            }
+                            FcmWakeFilter.shouldShieldFromFreeze("com.stress.t" + tid + ".p" + i);
+                        }
+                    } catch (Throwable ignored) {
+                        sizeExceeded[0] = true;
+                    } finally {
+                        doneLatch.countDown();
+                    }
+                });
+            }
+            startLatch.countDown();
+            expectTrue("multi-thread wake-grace stress completes in 10s", doneLatch.await(10, TimeUnit.SECONDS));
+            pool.shutdownNow();
+            expectTrue("multi-thread wake-grace map NEVER exceeds 64 entries", !sizeExceeded[0] && graceMap.size() <= 64);
+            long maxInMap = 0L;
+            for (Long v : graceMap.values()) {
+                if (v != null && v.longValue() > maxInMap) maxInMap = v.longValue();
+            }
+            expectTrue("AtomicLong sMaxWakeGraceUntil >= every deadline in map after concurrent writes",
+                maxGraceAtomic.get() >= maxInMap && maxInMap > 0L);
+        } finally {
+            graceMap.clear();
+            maxGraceAtomic.set(0L);
+        }
+
+        // HIGH #5c / MEDIUM #11: Real file I/O config parsing + transient read error preservation + recovery
+        File confDir = Files.createTempDirectory("xnf_conf_io_").toFile();
+        try {
+            java.lang.reflect.Method syncFileMethod = FcmWakeFilter.class.getDeclaredMethod(
+                "syncConfigFromFile", File.class, boolean.class);
+            syncFileMethod.setAccessible(true);
+            File realConf = new File(confDir, "fcm_wake.conf");
+            String confContent = "# test config\n"
+                + "MODE=WHITELIST\n"
+                + "WAKE_GRACE=1\n"
+                + "GROUP_ALERT_BYPASS=1\n"
+                + "ANTI_MUTE_UPDATE=0\n"
+                + "UNTHROTTLE_ALERT=1\n"
+                + "KEEP_NOTIF=SELECTED\n"
+                + "KEEP_PKG=com.io.keep\n"
+                + "UNFOLD_NOTIF=SELECTED\n"
+                + "UNFOLD_PKG=com.io.unfold\n"
+                + "FSI_PKG=com.io.fsi\n"
+                + "com.io.allowed\n";
+            Files.write(realConf.toPath(), confContent.getBytes(StandardCharsets.UTF_8));
+            obsField.set(null, realWatcher); // keep checkConfig() from touching /data/system
+            syncFileMethod.invoke(null, realConf, true);
+            expectTrue("syncConfigFromFile loaded WHITELIST package", FcmWakeFilter.isPackageAllowed("com.io.allowed"));
+            expectTrue("syncConfigFromFile blocked unlisted package", !FcmWakeFilter.isPackageAllowed("com.io.other"));
+            expectTrue("syncConfigFromFile loaded UNTHROTTLE_ALERT=1", FcmWakeFilter.shouldBypassAlertRateLimit("com.io.allowed"));
+            expectTrue("syncConfigFromFile loaded GROUP_ALERT_BYPASS=1", !FcmWakeFilter.shouldSuppressGrouping(true));
+            expectTrue("syncConfigFromFile loaded ANTI_MUTE_UPDATE=0", FcmWakeFilter.shouldCancelEffectsOnUpdate(true));
+            expectTrue("syncConfigFromFile loaded KEEP_PKG", FcmWakeFilter.shouldKeepNotificationsOnClean("com.io.keep"));
+            expectTrue("syncConfigFromFile loaded UNFOLD_PKG", FcmWakeFilter.shouldPreventFold("com.io.unfold"));
+            expectTrue("syncConfigFromFile loaded FSI_PKG", FcmWakeFilter.shouldBypassFullScreenIntent("com.io.fsi"));
+
+            // Simulate transient read error (reading a directory as file throws IOException)
+            // Must preserve last valid snapshot and mark sLastModified=-1 / sConsecutiveErrors>0.
+            Object validSnap = cfgField.get(null);
+            syncFileMethod.invoke(null, confDir, true);
+            expectTrue("syncConfigFromFile preserves last valid snapshot on read error", cfgField.get(null) == validSnap);
+            expectTrue("syncConfigFromFile sets sLastModified=-1 on error for bounded retry", lastModField.getLong(null) == -1L);
+            Field errField = FcmWakeFilter.class.getDeclaredField("sConsecutiveErrors");
+            errField.setAccessible(true);
+            expectTrue("syncConfigFromFile increments sConsecutiveErrors on error", errField.getInt(null) > 0);
+
+            // Recovery: reading valid file again resets sConsecutiveErrors to 0
+            syncFileMethod.invoke(null, realConf, false);
+            expectInt("syncConfigFromFile resets sConsecutiveErrors on recovery", 0, errField.getInt(null));
+        } finally {
+            deleteRecursively(confDir);
+        }
+
+        // isPackageInFilterSet must call checkConfig() and reflect updated config snapshots (incl. Locale.ROOT)
+        Field lastRetryField = FcmWakeFilter.class.getDeclaredField("sLastRetryTimestamp");
+        lastRetryField.setAccessible(true);
+        AtomicLong lastRetry = (AtomicLong) lastRetryField.get(null);
+        Field consecErrsField = FcmWakeFilter.class.getDeclaredField("sConsecutiveErrors");
+        consecErrsField.setAccessible(true);
+        Locale savedLocale3 = Locale.getDefault();
+        try {
+            Locale.setDefault(new Locale("tr", "TR"));
+            installTestSnapshot(FcmWakeFilter.MODE_WHITELIST,
+                new HashSet<>(Arrays.asList("com.stale.filter.app", "com.example.UPPER")),
+                Collections.emptySet(), FcmWakeFilter.KEEP_OFF, Collections.emptySet(),
+                false, true, false, true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+            expectTrue("isPackageInFilterSet returns true for listed pkg",
+                FcmWakeFilter.isPackageInFilterSet("com.stale.filter.app"));
+            expectTrue("isPackageInFilterSet matches Locale.ROOT under tr_TR",
+                FcmWakeFilter.isPackageInFilterSet("com.example.upper"));
+            expectTrue("isPackageInFilterSet returns false for empty string",
+                !FcmWakeFilter.isPackageInFilterSet(""));
+
+            // Updating snapshot immediately reflects added/removed packages
+            installTestSnapshot(FcmWakeFilter.MODE_WHITELIST,
+                Collections.singleton("com.fresh.filter.app"),
+                Collections.emptySet(), FcmWakeFilter.KEEP_OFF, Collections.emptySet(),
+                false, true, false, true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+            expectTrue("isPackageInFilterSet sees newly added pkg in updated config",
+                FcmWakeFilter.isPackageInFilterSet("com.fresh.filter.app"));
+            expectTrue("isPackageInFilterSet drops removed pkg in updated config",
+                !FcmWakeFilter.isPackageInFilterSet("com.stale.filter.app"));
+
+            // Invalidate watcher/timestamp so checkConfig() MUST run on next isPackageInFilterSet call
+            Object staleSnap = cfgField.get(null);
+            obsField.set(null, null);
+            lastModField.setLong(null, -1L);
+            lastRetry.set(0L);
+            consecErrsField.setInt(null, 0);
+            System.setProperty("xnf.test.elapsedRealtime", "600000");
+
+            boolean afterReload = FcmWakeFilter.isPackageInFilterSet("com.fresh.filter.app");
+            expectTrue("isPackageInFilterSet calls checkConfig() and clears stale package on reload", !afterReload);
+            expectTrue("isPackageInFilterSet checkConfig() replaced stale ConfigSnapshot", cfgField.get(null) != staleSnap);
+            expectTrue("isPackageInFilterSet checkConfig() updated sLastModified from -1 to 0", lastModField.getLong(null) == 0L);
+            expectTrue("isPackageInFilterSet checkConfig() advanced sLastRetryTimestamp", lastRetry.get() == 600_000L);
+        } finally {
+            Locale.setDefault(savedLocale3);
+            System.clearProperty("xnf.test.elapsedRealtime");
+        }
     }
 
     private static void testPatcherSafetyRegressions() throws Exception {
@@ -648,6 +989,339 @@ public class PatcherUnitTest {
         gateLive.replaceInstruction(1, new BuilderInstruction21t(Opcode.IF_NEZ, 1, skipLive));
         expectTrue("canHookClearGate rejects when condReg is still LIVE after clearIdx",
             !((Boolean) canHookGate.invoke(null, gateLive, gateLive.getInstructions(), 2, 2)));
+
+        // 8. HIGH #6: isRegisterDeadAt try.end == startIdx boundary bug fix
+        // Try covers [0, 1); startIdx=1 == try.end; catch handler at index 2 reads v0.
+        // Because dexlib2 addInstruction(1, ...) puts new instructions inside try [0, 1), v0 must be LIVE (false)!
+        ImmutableExceptionHandler boundaryHandler = new ImmutableExceptionHandler("Ljava/lang/Throwable;", 2);
+        ImmutableTryBlock boundaryTry = new ImmutableTryBlock(0, 1, Collections.singletonList(boundaryHandler));
+        MutableMethodImplementation mutTryEnd = new MutableMethodImplementation(new ImmutableMethodImplementation(
+            2,
+            Arrays.asList(
+                new ImmutableInstruction10x(Opcode.NOP),          // idx 0 (inside try)
+                new ImmutableInstruction10x(Opcode.RETURN_VOID),  // idx 1 (== try.end)
+                new ImmutableInstruction11x(Opcode.RETURN, 0)),   // idx 2 (catch handler reads v0)
+            Collections.singletonList(boundaryTry), null));
+        expectTrue("isRegisterDeadAt treats startIdx == try.end catch-read as LIVE",
+            !((Boolean) isDeadMethod.invoke(null, mutTryEnd, 1, 0)));
+
+        // LOW #13: isWideOpReg rB for INT_TO_LONG / FLOAT_TO_DOUBLE must be false (narrow source!)
+        expectTrue("isWideOpReg(INT_TO_LONG, rB) is false", !DexUtils.isWideOpReg(Opcode.INT_TO_LONG, 1));
+        expectTrue("isWideOpReg(FLOAT_TO_DOUBLE, rB) is false", !DexUtils.isWideOpReg(Opcode.FLOAT_TO_DOUBLE, 1));
+        expectTrue("isWideOpReg(LONG_TO_INT, rB) is true", DexUtils.isWideOpReg(Opcode.LONG_TO_INT, 1));
+
+        // 9. CRITICAL #1 & HIGH #4: hookPoliteNotificationFeature + hookShouldSkipFrequentlyVib + wrapMuteReasons + hookIsForceStopEnable
+        java.lang.reflect.Method hookPolite = Hyperos3A16CnServicesPatcher.class.getDeclaredMethod(
+            "hookPoliteNotificationFeature", Method.class);
+        hookPolite.setAccessible(true);
+        Method mockPolite = new ImmutableMethod(
+            "Lcom/android/server/notification/NotificationAttentionHelper;", "isPoliteNotificationFeatureEnabled",
+            Collections.singletonList(new ImmutableMethodParameter("Lcom/android/server/notification/NotificationRecord;", Collections.emptySet(), "r")),
+            "Z", AccessFlags.PRIVATE.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(4, Arrays.asList(
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        Method patchedPolite = (Method) hookPolite.invoke(null, mockPolite);
+        expectTrue("hookPoliteNotificationFeature patches isPoliteNotificationFeatureEnabled",
+            patchedPolite != null && methodCalls(patchedPolite, "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit"));
+
+        java.lang.reflect.Method hookVib = Hyperos3A16CnMiuiServicesPatcher.class.getDeclaredMethod(
+            "hookShouldSkipFrequentlyVib", Method.class);
+        hookVib.setAccessible(true);
+        Method mockVib = new ImmutableMethod(
+            "Lcom/android/server/notification/NotificationManagerServiceImpl;", "shouldSkipFrequentlyVib",
+            Arrays.asList(
+                new ImmutableMethodParameter("Lcom/android/server/notification/NotificationRecord;", Collections.emptySet(), "r"),
+                new ImmutableMethodParameter("Lcom/android/server/notification/NotificationUsageStats$AggregatedStats;", Collections.emptySet(), "s")),
+            "Z", AccessFlags.PRIVATE.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(6, Arrays.asList(
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        Method patchedVib = (Method) hookVib.invoke(null, mockVib);
+        expectTrue("hookShouldSkipFrequentlyVib patches 15s VibRateLimiter gate",
+            patchedVib != null && methodCalls(patchedVib, "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit"));
+
+        // wrapMuteReasons: wraps both suppressAlertingDueToGrouping & isAlertRateLimited, skips resReg == pkgReg
+        java.lang.reflect.Method wrapMute = Hyperos3A16CnServicesPatcher.class.getDeclaredMethod(
+            "wrapMuteReasons", Method.class, String[].class);
+        wrapMute.setAccessible(true);
+        Method mockMute = new ImmutableMethod(
+            "Lcom/android/server/notification/NotificationAttentionHelper;", "shouldMuteNotificationLocked",
+            Collections.emptyList(), "I", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(5, Arrays.asList(
+                new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0,
+                    new ImmutableMethodReference("Landroid/app/Notification;", "suppressAlertingDueToGrouping", Collections.emptyList(), "Z")),
+                new ImmutableInstruction11x(Opcode.MOVE_RESULT, 1),
+                new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 3, 0, 0, 0,
+                    new ImmutableMethodReference("Lcom/android/server/notification/NotificationUsageStats;", "isAlertRateLimited", Collections.singletonList("Ljava/lang/String;"), "Z")),
+                new ImmutableInstruction11x(Opcode.MOVE_RESULT, 1),
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        String[] muteNote = new String[1];
+        Method patchedMute = (Method) wrapMute.invoke(null, mockMute, muteNote);
+        expectTrue("wrapMuteReasons wraps both grouping and rate-limit sites",
+            patchedMute != null
+            && methodCalls(patchedMute, "Lcom/android/server/am/FcmWakeFilter;", "shouldSuppressGrouping")
+            && methodCalls(patchedMute, "Lcom/android/server/am/FcmWakeFilter;", "filterAlertRateLimited"));
+
+        // V20 hookIsForceStopEnable
+        java.lang.reflect.Method hookForceStop = Hyperos3A16CnMiuiServicesPatcher.class.getDeclaredMethod(
+            "hookIsForceStopEnable", Method.class);
+        hookForceStop.setAccessible(true);
+        Method mockForceStop = new ImmutableMethod(
+            "Lcom/android/server/am/ProcessManagerService;", "isForceStopEnable",
+            Arrays.asList(
+                new ImmutableMethodParameter("Lcom/android/server/am/ProcessRecord;", Collections.emptySet(), "app"),
+                new ImmutableMethodParameter("I", Collections.emptySet(), "policy")),
+            "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(5, Arrays.asList(
+                new ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 3,
+                    new ImmutableFieldReference("Lcom/android/server/am/ProcessRecord;", "info", "Landroid/content/pm/ApplicationInfo;")),
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        Method patchedForceStop = (Method) hookForceStop.invoke(null, mockForceStop);
+        expectTrue("hookIsForceStopEnable injects shouldKeepNotificationsOnClean",
+            patchedForceStop != null && methodCalls(patchedForceStop, "Lcom/android/server/am/FcmWakeFilter;", "shouldKeepNotificationsOnClean"));
+
+        // 10. HIGH #3: DexUtils.patchCheckApplicationAutoStart injects shouldAllowC2dmAutoStart & zeroes IS_INTERNATIONAL_BUILD
+        Method mockAutoStart = new ImmutableMethod(
+            "Lcom/android/server/am/BroadcastQueueModernStubImpl;", "checkApplicationAutoStart",
+            Arrays.asList(
+                new ImmutableMethodParameter("Lcom/android/server/am/BroadcastQueue;", Collections.emptySet(), "q"),
+                new ImmutableMethodParameter("Lcom/android/server/am/BroadcastRecord;", Collections.emptySet(), "r"),
+                new ImmutableMethodParameter("Landroid/content/pm/ResolveInfo;", Collections.emptySet(), "info")),
+            "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(8, Arrays.asList(
+                new ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 6,
+                    new ImmutableFieldReference("Lcom/android/server/am/BroadcastRecord;", "intent", "Landroid/content/Intent;")),
+                new ImmutableInstruction22c(Opcode.IGET_OBJECT, 1, 7,
+                    new ImmutableFieldReference("Landroid/content/pm/ResolveInfo;", "activityInfo", "Landroid/content/pm/ActivityInfo;")),
+                new ImmutableInstruction22c(Opcode.IGET_OBJECT, 1, 1,
+                    new ImmutableFieldReference("Landroid/content/pm/ActivityInfo;", "applicationInfo", "Landroid/content/pm/ApplicationInfo;")),
+                new ImmutableInstruction22c(Opcode.IGET_OBJECT, 1, 1,
+                    new ImmutableFieldReference("Landroid/content/pm/ApplicationInfo;", "packageName", "Ljava/lang/String;")),
+                new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 2,
+                    new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                new ImmutableInstruction11x(Opcode.RETURN, 2)), null, null));
+        String[] v4Note = new String[1];
+        Method patchedV4 = DexUtils.patchCheckApplicationAutoStart(mockAutoStart, "BroadcastQueueModernStubImpl", v4Note);
+        expectTrue("patchCheckApplicationAutoStart injects shouldAllowC2dmAutoStart",
+            patchedV4 != null && methodCalls(patchedV4, "Lcom/android/server/am/FcmWakeFilter;", "shouldAllowC2dmAutoStart"));
+        boolean v4StillReadsIntl = false;
+        if (patchedV4 != null && patchedV4.getImplementation() != null) {
+            for (Instruction ins : patchedV4.getImplementation().getInstructions()) {
+                if (ins instanceof ReferenceInstruction && ((ReferenceInstruction) ins).getReference().toString().contains("IS_INTERNATIONAL_BUILD")) {
+                    v4StillReadsIntl = true;
+                }
+            }
+        }
+        expectTrue("patchCheckApplicationAutoStart eliminates IS_INTERNATIONAL_BUILD read", !v4StillReadsIntl);
+
+        // 11. MEDIUM #7 & #8: Synthetic JAR tests for V17/V18 targetReg==paramReg guard,
+        // MIUI 14 clearGreezeCallee on ownLocals==1 & try/throw, and duplicate shadowing detection
+        File synDir = Files.createTempDirectory("xnf_syn_patch_").toFile();
+        try {
+            // Minimal synthetic FcmWakeFilter DEX JAR containing the methods referenced by hooks
+            ClassDef stubFilter = simpleClass("Lcom/android/server/am/FcmWakeFilter;",
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "noteGreezeCallee", Collections.singletonList("Ljava/lang/String;"), "V", 1),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "clearGreezeCallee", Collections.emptyList(), "V", 1),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "checkGreezeAllowRequest", Collections.singletonList("Ljava/lang/String;"), "I", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldAllowC2dmAutoStart", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "Z", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldAllowRunningCompatibility", Collections.singletonList("Landroid/content/ComponentName;"), "Z", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldBypassFullScreenIntent", Collections.singletonList("Ljava/lang/String;"), "Z", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "checkGreezeBroadcastAllow", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "I", 2));
+            File fakePatcherJar = buildDexJar(new File(synDir, "fake_patcher.jar"), entry("classes.dex", stubFilter));
+
+            // 11a. MIUI 14 isRestrictBackgroundAction with ownLocals==1 + try-block RETURN + THROW -> all exits must call clearGreezeCallee()
+            ImmutableExceptionHandler eh = new ImmutableExceptionHandler("Ljava/lang/Throwable;", 2);
+            ImmutableTryBlock tb = new ImmutableTryBlock(0, 2, Collections.singletonList(eh));
+            Method miui14Bg = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "isRestrictBackgroundAction",
+                Arrays.asList(
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(7 /* 6 param regs + 1 ownLocal */, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0),    // RETURN inside try with ownLocals==1!
+                    new ImmutableInstruction11x(Opcode.THROW, 0)),    // THROW exit!
+                    Collections.singletonList(tb), null));
+            Method miui14NeedAllow = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "isNeedAllowRequest",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(6, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            ClassDef miui14Greeze = simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", miui14Bg, miui14NeedAllow);
+            ClassDef miui14Bq = simpleClass("Lcom/android/server/am/BroadcastQueueImpl;", mockAutoStart);
+
+            File miui14Src = buildDexJar(new File(synDir, "miui14_src.jar"), entry("classes.dex", miui14Greeze, miui14Bq));
+            File miui14Dst = new File(synDir, "miui14_dst.jar");
+            PatchResult miui14Res = Miui14A13GlobalMiuiServicesPatcher.patchMiuiServicesJar(miui14Src, miui14Dst, synDir, fakePatcherJar);
+            expectTrue("MIUI 14 synthetic patch succeeds", miui14Res.success && miui14Res.v2_screenoff_thaw && miui14Res.v4_autostart_bypass);
+            expectTrue("MIUI 14 synthetic output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(miui14Dst, FILTER_PREFIX, miui14Src));
+            int clearCalls = countMethodCallsInJar(miui14Dst, "Lcom/miui/server/greeze/GreezeManagerService;",
+                "isRestrictBackgroundAction", "Lcom/android/server/am/FcmWakeFilter;", "clearGreezeCallee");
+            expectInt("MIUI 14 clearGreezeCallee injected before BOTH try-RETURN (ownLocals==1) and THROW", 2, clearCalls);
+
+            // 11b. MIUI 14 duplicate GreezeManagerService shadowing: classes.dex unpatchable, classes2.dex patchable -> MUST FAIL!
+            ClassDef unpatchableGreeze = simpleClass("Lcom/miui/server/greeze/GreezeManagerService;");
+            File shadowedSrc = buildDexJar(new File(synDir, "miui14_shadowed.jar"),
+                entry("classes.dex", unpatchableGreeze, miui14Bq),
+                entry("classes2.dex", miui14Greeze));
+            File shadowedDst = new File(synDir, "miui14_shadowed_dst.jar");
+            PatchResult shadowRes = Miui14A13GlobalMiuiServicesPatcher.patchMiuiServicesJar(shadowedSrc, shadowedDst, synDir, fakePatcherJar);
+            expectTrue("MIUI 14 rejects shadowed unpatched GreezeManagerService in classes.dex", !shadowRes.success);
+
+            // 11c. MEDIUM #7: V17/V18 must skip when targetReg == paramReg or SGET_BOOLEAN is inside a try block
+            Method v17Collide = new ImmutableMethod(
+                "Lcom/android/server/am/ActivityManagerServiceImpl;", "checkRunningCompatibility",
+                Arrays.asList(
+                    new ImmutableMethodParameter("Landroid/content/ComponentName;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(6, Arrays.asList(
+                    // p0=v1(this), p1=v2(ComponentName) -> targetReg==v2 collides with compReg!
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 2,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction11x(Opcode.RETURN, 2)), null, null));
+            Method v18InTry = new ImmutableMethod(
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(5, Arrays.asList(
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)),
+                    Collections.singletonList(new ImmutableTryBlock(0, 2, Collections.singletonList(
+                        new ImmutableExceptionHandler("Ljava/lang/Throwable;", 1)))), null));
+            Method h3IsAllow = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "isAllowBroadcast",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(8, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method h3Trigger = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "triggerGMSLimitAction",
+                Collections.emptyList(), "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(2, Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            File v17v18Src = buildDexJar(new File(synDir, "v17v18_guard.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/am/ActivityManagerServiceImpl;", v17Collide),
+                    simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18InTry)));
+            File v17v18Dst = new File(synDir, "v17v18_guard_dst.jar");
+            PatchResult v17v18Res = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v17v18Src, v17v18Dst, synDir, fakePatcherJar);
+            expectTrue("V17 safely skips when targetReg == compReg", v17v18Res.success && !v17v18Res.v17_running_compat);
+            expectTrue("V18 safely skips when SGET_BOOLEAN is inside try block", v17v18Res.success && !v17v18Res.v18_fullscreen_intent);
+
+            // 11d. MEDIUM #11: DexUtils.writeDexWithSpill handles >65535 methods by spilling unprotected classes
+            List<ClassDef> overflowClasses = new ArrayList<>();
+            overflowClasses.add(simpleClass("Lcom/protected/KeepMe;", staticVoidMethod("Lcom/protected/KeepMe;", "keep", 1,
+                Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID)))));
+            // Create 70 classes x 1000 methods = 70,000 methods (> 65,535 Dalvik 16-bit limit)
+            for (int ci = 0; ci < 70; ci++) {
+                String cType = "Lcom/spill/Bulk" + ci + ";";
+                List<Method> ms = new ArrayList<>(1000);
+                for (int mi = 0; mi < 1000; mi++) {
+                    ms.add(staticVoidMethod(cType, "m" + mi, 1,
+                        Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID))));
+                }
+                overflowClasses.add(new ImmutableClassDef(cType, AccessFlags.PUBLIC.getValue(), "Ljava/lang/Object;",
+                    Collections.emptyList(), null, Collections.emptySet(), Collections.emptyList(), ms));
+            }
+            List<ClassDef> spilled = new ArrayList<>();
+            byte[] primaryBytes = DexUtils.writeDexWithSpill(
+                synDir, "spill_test_", "classes.dex", "classes2.dex",
+                overflowClasses, spilled, Opcodes.getDefault(),
+                t -> "Lcom/protected/KeepMe;".equals(t));
+            expectTrue("writeDexWithSpill succeeds on 70K-method overflow DEX", primaryBytes != null && primaryBytes.length > 0);
+            expectTrue("writeDexWithSpill spilled unprotected tail classes", !spilled.isEmpty());
+            boolean keptProtected = false;
+            for (ClassDef c : overflowClasses) {
+                if ("Lcom/protected/KeepMe;".equals(c.getType())) keptProtected = true;
+            }
+            expectTrue("writeDexWithSpill preserved protected class in primary DEX", keptProtected);
+        } finally {
+            deleteRecursively(synDir);
+        }
+    }
+
+    private static boolean methodCalls(Method m, String targetClass, String targetMethod) {
+        if (m == null || m.getImplementation() == null) return false;
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if (ins instanceof ReferenceInstruction) {
+                Object ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof com.android.tools.smali.dexlib2.iface.reference.MethodReference) {
+                    com.android.tools.smali.dexlib2.iface.reference.MethodReference mr =
+                        (com.android.tools.smali.dexlib2.iface.reference.MethodReference) ref;
+                    if (targetClass.equals(mr.getDefiningClass()) && targetMethod.equals(mr.getName())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int countMethodCallsInJar(File jar, String clsType, String methodName, String callCls, String callName) throws Exception {
+        com.android.tools.smali.dexlib2.iface.MultiDexContainer<? extends com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile> c =
+            com.android.tools.smali.dexlib2.DexFileFactory.loadDexContainer(jar, null);
+        int count = 0;
+        for (String en : c.getDexEntryNames()) {
+            for (ClassDef cd : c.getEntry(en).getDexFile().getClasses()) {
+                if (!clsType.equals(cd.getType())) continue;
+                for (Method m : cd.getMethods()) {
+                    if (!methodName.equals(m.getName()) || m.getImplementation() == null) continue;
+                    for (Instruction ins : m.getImplementation().getInstructions()) {
+                        if (ins instanceof ReferenceInstruction) {
+                            Object ref = ((ReferenceInstruction) ins).getReference();
+                            if (ref instanceof com.android.tools.smali.dexlib2.iface.reference.MethodReference) {
+                                com.android.tools.smali.dexlib2.iface.reference.MethodReference mr =
+                                    (com.android.tools.smali.dexlib2.iface.reference.MethodReference) ref;
+                                if (callCls.equals(mr.getDefiningClass()) && callName.equals(mr.getName())) {
+                                    count++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    private static Method staticMethod(String defClass, String name, List<String> paramTypes, String retType, int regs) {
+        List<MethodParameter> params = new ArrayList<>();
+        for (String pt : paramTypes) {
+            params.add(new ImmutableMethodParameter(pt, Collections.emptySet(), null));
+        }
+        List<ImmutableInstruction> insns = "V".equals(retType)
+            ? Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID))
+            : Arrays.asList(new ImmutableInstruction11n(Opcode.CONST_4, 0, 0), new ImmutableInstruction11x(Opcode.RETURN, 0));
+        return new ImmutableMethod(defClass, name, params, retType,
+            AccessFlags.PUBLIC.getValue() | AccessFlags.STATIC.getValue(),
+            Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(Math.max(regs, params.size() + 1), insns, null, null));
     }
 
     /**

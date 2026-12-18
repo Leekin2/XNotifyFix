@@ -104,11 +104,20 @@ ui_print "- Device: $(getprop ro.product.model) ($(getprop ro.product.manufactur
 ui_print "- OS Target: $OS_TYPE ($REGION_TYPE, $INCREMENTAL, Android $(getprop ro.build.version.release) / SDK $API_LEVEL)"
 ui_print "- Found stock services.jar ($(ls -lh "$SERVICES_STOCK" | awk '{print $5}'))"
 ui_print "- Found stock miui-services.jar ($(ls -lh "$MIUI_SERVICES_STOCK" | awk '{print $5}'))"
-if [ -f /data/adb/modules/nomount/metamount.sh ] && [ ! -f /data/adb/modules/nomount/disable ] && [ ! -f /data/adb/modules/nomount/remove ] && [ ! -f /data/adb/nomount/disable ]; then
-    ui_print "- NoMount detected: the patched framework will be redirected by NoMount (no mounts) after reboot"
-fi
 _mm_dir="$(active_metamodule_dir 2>/dev/null)"
-[ -n "$_mm_dir" ] && ui_print "- Metamodule: ${_mm_dir##*/} (the framework is handed to it when supported)"
+if [ -n "$_mm_dir" ]; then
+    if metamodule_will_mount "/data/adb/modules/fcm_notification_fix"; then
+        if [ "$METAMODULE_ID" = "nomount" ]; then
+            ui_print "- NoMount detected: the patched framework will be redirected by NoMount (no mounts) after reboot"
+        else
+            ui_print "- Metamodule: ${_mm_dir##*/} (the framework will be handed to it on reboot)"
+        fi
+    elif [ -n "${METAMODULE_SKIP_REASON:-}" ]; then
+        ui_print "- Metamodule: ${_mm_dir##*/} (${METAMODULE_SKIP_REASON}; using in-memory stealth mount)"
+    else
+        ui_print "- Metamodule: ${_mm_dir##*/} (using in-memory stealth mount)"
+    fi
+fi
 _fw_conflicts="$(framework_jar_conflicts 2>/dev/null)"
 if [ -n "$_fw_conflicts" ]; then
     ui_print ""
@@ -148,8 +157,13 @@ if [ -f "$OLD_MOD_DIR/stock/services.jar" ] && [ -f "$OLD_MOD_DIR/stock/miui-ser
 fi
 
 # Carry forward stock settings backup and defaults marker across updates
-[ -f "$OLD_MOD_DIR/stock_settings.conf" ] && cp -f "$OLD_MOD_DIR/stock_settings.conf" "$MODPATH/stock_settings.conf" 2>/dev/null || true
+if [ -f "$OLD_MOD_DIR/stock_settings.conf" ]; then
+    if cp -f "$OLD_MOD_DIR/stock_settings.conf" "$MODPATH/stock_settings.conf" 2>/dev/null; then
+        chmod 0600 "$MODPATH/stock_settings.conf" 2>/dev/null || true
+    fi
+fi
 [ -f "$OLD_MOD_DIR/.defaults_applied" ] && cp -f "$OLD_MOD_DIR/.defaults_applied" "$MODPATH/.defaults_applied" 2>/dev/null || true
+[ -f "$OLD_MOD_DIR/.metamodule_bypass" ] && cp -f "$OLD_MOD_DIR/.metamodule_bypass" "$MODPATH/.metamodule_bypass" 2>/dev/null || true
 
 # Decide which jar copies the patch engine should read
 SERVICES_READ="$SERVICES_STOCK"
@@ -362,7 +376,12 @@ fi
 
 # 7.6 Backup PowerKeeper stock configuration at install time
 if command -v content >/dev/null 2>&1 && [ "$(getprop sys.boot_completed)" = "1" ]; then
-    _has_pk_gms=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>/dev/null | grep -o 'value=' | head -n1 || true)
+    _has_pk_gms=""
+    _pk_q_rc=0
+    _pk_q_out=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc --where "name='gms_control'" 2>&1) || _pk_q_rc=$?
+    if content_op_ok "$_pk_q_rc" "$_pk_q_out"; then
+        _has_pk_gms=$(printf '%s\n' "$_pk_q_out" | LC_ALL=C grep -io 'value=' | head -n1 || true)
+    fi
     if [ "$ROM_REGION" = "cn" ] || [ -n "$_has_pk_gms" ]; then
         ui_print "- Backing up stock PowerKeeper configuration..."
         STOCK_CONF="$MODPATH/stock_settings.conf"
@@ -382,7 +401,7 @@ fi
 # Record the firmware this patch was built against - the OTA guard compares it
 # with the running build on every boot.
 get_rom_fingerprint > "$MODPATH/rom.fingerprint"
-rm -f "$MODPATH/repatch_pending" "$MODPATH/repatch_failed" "$MODPATH/repatch_reboot" "$MODPATH/repatch_running"
+rm -f "$MODPATH/repatch_pending" "$MODPATH/repatch_failed" "$MODPATH/repatch_reboot" "$MODPATH/repatch_running" "$MODPATH/boot_attempts" "$MODPATH/.delegated_metamodule"
 touch "$MODPATH/skip_mount"
 
 # 8. Apply File Permissions and SELinux Attributes

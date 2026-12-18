@@ -22,13 +22,16 @@ if [ "$(getprop sys.boot_completed)" != "1" ]; then
   # already be alive even if sys.boot_completed lagged past 300s. Clear boot_attempts
   # if pm responds so the boot-loop guard does not false-disable the module.
   if pm path android >/dev/null 2>&1; then
-    rm -f "$MODDIR/boot_attempts" 2>/dev/null
+    rm -f "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule" 2>/dev/null
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
   else
     exit 0
   fi
 else
   # Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
-  rm -f "$MODDIR/boot_attempts" 2>/dev/null
+  # and transient delegation marker (keeping any sticky .metamodule_bypass intact).
+  rm -f "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule" 2>/dev/null
+  command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
 fi
 
 # Wait briefly for PackageManager & SettingsProvider binder readiness (bounded at 10s)
@@ -114,93 +117,129 @@ fi
 
 # First boot: backup stock settings and GMS state if not already recorded. The
 # key check also lets service.sh complete a PowerKeeper-only backup created by
-# an early WebUI request without overwriting it.
-if [ ! -f "$STOCK_CONF" ] || ! grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
+# an early WebUI request without overwriting it. Never apply module defaults or
+# create .defaults_applied unless this stock backup actually succeeded.
+_stock_backup_ready=0
+if [ -f "$STOCK_CONF" ] && grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
+    _stock_backup_ready=1
+else
     _stock_locked=0
-    if command -v acquire_file_lock >/dev/null 2>&1 && acquire_file_lock "${STOCK_CONF}.lock" 30; then
-        _stock_locked=1
-    fi
-    if [ ! -f "$STOCK_CONF" ] || ! grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
-        STOCK_TMP="$MODDIR/stock_settings.conf.tmp.$$"
-        rm -f "$STOCK_TMP" 2>/dev/null
-        if [ -f "$STOCK_CONF" ]; then
-            tr -d '\000' < "$STOCK_CONF" > "$STOCK_TMP" 2>/dev/null || : > "$STOCK_TMP"
+    _stock_lock_ok=1
+    if command -v acquire_file_lock >/dev/null 2>&1; then
+        if acquire_file_lock "${STOCK_CONF}.lock" 30; then
+            _stock_locked=1
         else
-            : > "$STOCK_TMP"
+            _stock_lock_ok=0
         fi
-
-        _stock_backup_ok=1
-        for entry in $SETTINGS_LIST; do
-            [ -z "$entry" ] && continue
-            ns="${entry%%:*}"
-            k="${entry#*:}"
-            _sg_rc=0
-            val=$(settings get "$ns" "$k" 2>/dev/null) || _sg_rc=$?
-            if [ "$_sg_rc" -ne 0 ]; then
-                # SettingsProvider failed/unavailable: never record a corrupt "null"
-                # that would later delete stock settings on uninstall; retry next boot.
-                _stock_backup_ok=0
-                break
+    fi
+    if [ "$_stock_lock_ok" -eq 1 ]; then
+        if [ -f "$STOCK_CONF" ] && grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
+            _stock_backup_ready=1
+        else
+            _svc_pid="$$"
+            if command -v _resolve_self_pid >/dev/null 2>&1; then
+                _resolve_self_pid
+                _svc_pid="$_SELF_PID"
             fi
-            val=$(printf '%s' "$val" | tr -d '\r')
-            [ -z "$val" ] && val="null"
-            echo "${ns}:${k}=${val}" >> "$STOCK_TMP"
-        done
-
-        if [ "$_stock_backup_ok" -eq 1 ]; then
-            # Backup initial GMS Doze user-whitelist state (only if cmd deviceidle responded)
-            _wl_out="$(cmd deviceidle whitelist 2>/dev/null || true)"
-            if [ -n "$_wl_out" ]; then
-                if printf '%s\n' "$_wl_out" | grep -Eq '^user,com\.google\.android\.gms(,|$)'; then
-                    echo "gms_user_whitelisted=1" >> "$STOCK_TMP"
+            STOCK_TMP="$MODDIR/stock_settings.conf.tmp.${_svc_pid}"
+            rm -f "$STOCK_TMP" 2>/dev/null
+            if [ -f "$STOCK_CONF" ]; then
+                if [ -r "$STOCK_CONF" ]; then
+                    tr -d '\000' < "$STOCK_CONF" 2>/dev/null | awk '{ print }' > "$STOCK_TMP" 2>/dev/null || : > "$STOCK_TMP"
                 else
-                    echo "gms_user_whitelisted=0" >> "$STOCK_TMP"
+                    : > "$STOCK_TMP"
                 fi
+            else
+                : > "$STOCK_TMP"
             fi
 
-            # Backup initial GMS AppOps state for surgical restoration on uninstall.
-            # read_appop_mode is the same reader the per-app FSI backup uses, so both
-            # sides record modes by identical rules.
-            for op in $GMS_APPOPS; do
-                [ -z "$op" ] && continue
-                op_mode=$(read_appop_mode com.google.android.gms "$op")
-                echo "gms_appop:${op}=${op_mode}" >> "$STOCK_TMP"
+            _stock_backup_ok=1
+            for entry in $SETTINGS_LIST; do
+                [ -z "$entry" ] && continue
+                ns="${entry%%:*}"
+                k="${entry#*:}"
+                _sg_rc=0
+                val=$(settings get "$ns" "$k" 2>/dev/null) || _sg_rc=$?
+                if [ "$_sg_rc" -ne 0 ]; then
+                    # SettingsProvider failed/unavailable: never record a corrupt "null"
+                    # that would later delete stock settings on uninstall; retry next boot.
+                    _stock_backup_ok=0
+                    break
+                fi
+                val=$(printf '%s' "$val" | tr -d '\r')
+                [ -z "$val" ] && val="null"
+                echo "${ns}:${k}=${val}" >> "$STOCK_TMP"
             done
 
-            chmod 0600 "$STOCK_TMP" 2>/dev/null
-            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$STOCK_TMP"
-            if mv -f "$STOCK_TMP" "$STOCK_CONF" 2>/dev/null; then
-                command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+            if [ "$_stock_backup_ok" -eq 1 ]; then
+                # Backup initial GMS Doze user-whitelist state (only if cmd deviceidle responded)
+                if ! grep -q '^gms_user_whitelisted=' "$STOCK_TMP" 2>/dev/null; then
+                    _wl_rc=0
+                    _wl_out="$(cmd deviceidle whitelist 2>/dev/null)" || _wl_rc=$?
+                    if [ "$_wl_rc" -eq 0 ] && [ -n "$_wl_out" ]; then
+                        if printf '%s\n' "$_wl_out" | grep -Eq '^user,com\.google\.android\.gms(,|$)'; then
+                            echo "gms_user_whitelisted=1" >> "$STOCK_TMP"
+                        else
+                            echo "gms_user_whitelisted=0" >> "$STOCK_TMP"
+                        fi
+                    fi
+                fi
+
+                # Backup initial GMS AppOps state for surgical restoration on uninstall.
+                # read_appop_mode is the same reader the per-app FSI backup uses, so both
+                # sides record modes by identical rules.
+                for op in $GMS_APPOPS; do
+                    [ -z "$op" ] && continue
+                    grep -q "^gms_appop:${op}=" "$STOCK_TMP" 2>/dev/null && continue
+                    op_mode=$(read_appop_mode com.google.android.gms "$op")
+                    echo "gms_appop:${op}=${op_mode}" >> "$STOCK_TMP"
+                done
+
+                chmod 0600 "$STOCK_TMP" 2>/dev/null
+                command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$STOCK_TMP"
+                if mv -f "$STOCK_TMP" "$STOCK_CONF" 2>/dev/null; then
+                    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+                    _stock_backup_ready=1
+                else
+                    rm -f "$STOCK_TMP" 2>/dev/null
+                fi
             else
                 rm -f "$STOCK_TMP" 2>/dev/null
             fi
-        else
-            rm -f "$STOCK_TMP" 2>/dev/null
         fi
     fi
     [ "$_stock_locked" -eq 1 ] && release_file_lock "${STOCK_CONF}.lock"
 fi
 
-# Capture both PowerKeeper userTable rows before any service or WebUI path can
-# change them. If the provider is unavailable, disarm_powerkeeper_gms (called
-# with require-backup below) will retry and leave PowerKeeper untouched if
-# backup still cannot succeed.
-if command -v ensure_powerkeeper_backup >/dev/null 2>&1; then
-    _pk_retries=0
-    while [ "$_pk_retries" -lt 5 ]; do
-        if ensure_powerkeeper_backup "$STOCK_CONF"; then
-            break
+# Capture both PowerKeeper userTable rows without blocking Direct Boot.
+# When user 0 CE storage is already unlocked, perform one quick synchronous
+# backup pass; if CE is still locked (PIN not entered) or the provider is not
+# ready yet, do not stall synchronously — apply_pk_boot_disarm below waits
+# boundedly for CE unlock and enforces require-backup before any mutation.
+if command -v ensure_powerkeeper_backup >/dev/null 2>&1 && \
+   [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ]; then
+    if [ -z "${ROM_REGION:-}" ] && command -v detect_rom_profile >/dev/null 2>&1; then
+        detect_rom_profile
+    fi
+    _has_pk_gms=""
+    if command -v content >/dev/null 2>&1; then
+        _pk_p_rc=0
+        _pk_p_out=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+            --where "name='gms_control'" 2>&1) || _pk_p_rc=$?
+        if command -v content_op_ok >/dev/null 2>&1 && content_op_ok "$_pk_p_rc" "$_pk_p_out"; then
+            _has_pk_gms=$(printf '%s\n' "$_pk_p_out" | LC_ALL=C grep -io 'value=' | head -n1 || true)
         fi
-        sleep 2
-        _pk_retries=$((_pk_retries + 1))
-    done
+    fi
+    if [ "${ROM_REGION:-}" = "cn" ] || [ -n "$_has_pk_gms" ]; then
+        ensure_powerkeeper_backup "$STOCK_CONF" || true
+    fi
 fi
 
 # Wake screen / Light up screen on notification and notification privacy settings
-# Applied only once on initial module setup to preserve subsequent user modifications.
-# Best-effort marker: if at least one key succeeded, mark applied so a single renamed
-# or unsupported ROM key never overwrites user settings on every subsequent reboot.
-if [ ! -f "$MODDIR/.defaults_applied" ]; then
+# Applied only once on initial module setup AFTER stock settings backup succeeded,
+# preserving both original stock recovery on uninstall and later user tweaks.
+if [ ! -f "$MODDIR/.defaults_applied" ] && [ "$_stock_backup_ready" -eq 1 ] && \
+   [ -f "$STOCK_CONF" ] && grep -q '^secure:notification_animation_style=' "$STOCK_CONF" 2>/dev/null; then
     DEFAULTS_APPLIED=0
     settings put secure notification_animation_style screen_on 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
     settings put system wake_up_for_notification 1 2>/dev/null && DEFAULTS_APPLIED=$((DEFAULTS_APPLIED + 1))
@@ -328,11 +367,57 @@ apply_pk_boot_disarm() {
     [ "$_pk_boot" = "true" ] || return 0
     command -v disarm_powerkeeper_gms >/dev/null 2>&1 || return 0
 
-    # Retries at boot completion (+0s), +5s, and +15s (+10s after the +5s pass)
+    # Strictly bounded, two-phase wait for Direct Boot CE unlock or live
+    # PowerKeeper provider readiness (zero background CPU; max ~300s total:
+    # 20 x 3s = 60s fast polling + 24 x 10s = 240s slow backoff, then exit).
+    _pk_fast_n="${XNF_PK_FAST_TRIES:-20}"
+    _pk_fast_s="${XNF_PK_FAST_SLEEP:-3}"
+    _pk_slow_n="${XNF_PK_SLOW_TRIES:-24}"
+    _pk_slow_s="${XNF_PK_SLOW_SLEEP:-10}"
+    _pk_ready=0
+    _pk_check_ready() {
+        if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ]; then
+            return 0
+        fi
+        if command -v content >/dev/null 2>&1; then
+            _pkr_rc=0
+            _pkr_out=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+              --where "name='gms_control'" 2>&1) || _pkr_rc=$?
+            if command -v content_op_ok >/dev/null 2>&1 && \
+               content_op_ok "$_pkr_rc" "$_pkr_out" && \
+               printf '%s\n' "$_pkr_out" | LC_ALL=C grep -iq 'value='; then
+                return 0
+            fi
+        fi
+        return 1
+    }
+    _pk_ce_wait=0
+    while [ "$_pk_ce_wait" -lt "$_pk_fast_n" ]; do
+        if _pk_check_ready; then
+            _pk_ready=1
+            break
+        fi
+        sleep "$_pk_fast_s"
+        _pk_ce_wait=$((_pk_ce_wait + 1))
+    done
+    if [ "$_pk_ready" -eq 0 ]; then
+        _pk_ce_wait=0
+        while [ "$_pk_ce_wait" -lt "$_pk_slow_n" ]; do
+            if _pk_check_ready; then
+                _pk_ready=1
+                break
+            fi
+            sleep "$_pk_slow_s"
+            _pk_ce_wait=$((_pk_ce_wait + 1))
+        done
+    fi
+    [ "$_pk_ready" -eq 1 ] || return 0
+
+    # Retries at +0s, +5s, and +15s (+10s after the +5s pass)
     # to prevent PowerKeeper's delayed startup on China ROM from overriding the
     # disarmed state. Uses the single shared implementation in common.sh and
     # requires a valid backup before mutating PowerKeeper.
-    for _delay in 0 5 10; do
+    for _delay in ${XNF_PK_PASS_DELAYS:-0 5 10}; do
         [ "$_delay" -gt 0 ] && sleep "$_delay"
         disarm_powerkeeper_gms "$STOCK_CONF" require-backup || true
     done
@@ -345,16 +430,39 @@ apply_pk_boot_disarm() {
 # on keyguard and have sound/vibration silenced due to CN whitelist fallback.
 # We delegate startup synchronization directly to the backend exec handler.
 sync_notification_channels() {
-    sleep 5
-    # Wait boundedly (max 20s) for user 0 CE storage unlock (Direct Boot) so
-    # boot_sync and MCS socket reconnect run with full user notification state.
+    _sync_init="${XNF_SYNC_INIT_SLEEP:-5}"
+    [ "$_sync_init" -gt 0 ] && sleep "$_sync_init"
+    # Strictly bounded, two-phase wait for user 0 CE storage unlock (Direct Boot)
+    # (zero background CPU; max ~300s: 20 x 2s = 40s fast + 26 x 10s = 260s slow).
+    _ce_fast_n="${XNF_SYNC_FAST_TRIES:-20}"
+    _ce_fast_s="${XNF_SYNC_FAST_SLEEP:-2}"
+    _ce_slow_n="${XNF_SYNC_SLOW_TRIES:-26}"
+    _ce_slow_s="${XNF_SYNC_SLOW_SLEEP:-10}"
     _ce_wait=0
-    while [ "$_ce_wait" -lt 10 ]; do
+    while [ "$_ce_wait" -lt "$_ce_fast_n" ]; do
         [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ] && break
-        sleep 2
+        sleep "$_ce_fast_s"
         _ce_wait=$((_ce_wait + 1))
     done
-    if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ]; then
+    if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" != "true" ]; then
+        _ce_wait=0
+        while [ "$_ce_wait" -lt "$_ce_slow_n" ]; do
+            [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ] && break
+            sleep "$_ce_slow_s"
+            _ce_wait=$((_ce_wait + 1))
+        done
+    fi
+    if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" != "true" ]; then
+        # User 0 CE storage is still locked (PIN not entered): skip boot_sync so
+        # failed Direct Boot calls are never poisoned into fcm_synced_channels.txt.
+        return 0
+    fi
+    if [ -n "${GMS_USERS:-}" ]; then
+        for _u in $GMS_USERS; do
+            am broadcast --user "$_u" -a com.google.android.intent.action.GCM_RECONNECT \
+                -p com.google.android.gms >/dev/null 2>&1 || true
+        done
+    else
         am broadcast --user 0 -a com.google.android.intent.action.GCM_RECONNECT \
             -p com.google.android.gms >/dev/null 2>&1 || true
     fi
@@ -416,6 +524,10 @@ sync_notification_channels </dev/null >/dev/null 2>&1 &
 
 # Show how many apps may post notifications on the module card. Read only.
 if command -v notif_scan >/dev/null 2>&1 && command -v notif_update_description >/dev/null 2>&1; then
-    ( sleep 30; notif_scan | notif_update_description "$MODDIR" ) </dev/null >/dev/null 2>&1 &
+    (
+        _card_sleep="${XNF_CARD_SLEEP:-30}"
+        [ "$_card_sleep" -gt 0 ] && sleep "$_card_sleep"
+        notif_scan | notif_update_description "$MODDIR"
+    ) </dev/null >/dev/null 2>&1 &
 fi
 

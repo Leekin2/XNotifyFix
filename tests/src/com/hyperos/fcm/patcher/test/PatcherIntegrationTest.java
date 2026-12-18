@@ -50,7 +50,8 @@ public class PatcherIntegrationTest {
 
         String fixturesPath = args.length > 0 ? args[0] : "tests/fixtures";
         String patcherJarPath = args.length > 1 ? args[1] : "module/tools/patcher.jar";
-        String outDirPath = args.length > 2 ? args[2] : "/tmp/fcm_test_runs";
+        String outDirPath = args.length > 2 ? args[2]
+            : new File(System.getProperty("java.io.tmpdir"), "fcm_test_runs").getPath();
 
         File fixturesDir = new File(fixturesPath);
         File patcherJar = new File(patcherJarPath);
@@ -424,7 +425,8 @@ public class PatcherIntegrationTest {
             boolean hasNotifAttention = false;
             boolean foundVector5 = false;
             boolean foundVector7 = false;
-            boolean hasPlaySound = false;
+            boolean playSoundLeftStock = true;
+            boolean hasV14Target = false;
             boolean foundVector14 = false;
             boolean hasAurogonFilter = false;
             boolean foundVector9 = false;
@@ -461,7 +463,12 @@ public class PatcherIntegrationTest {
                                     && countFcmFilterCalls(m, "shouldCancelEffectsOnUpdate") >= 2) {
                                 foundVector7 = true;
                             } else if ("playSound".equals(m.getName()) && m.getImplementation() != null) {
-                                hasPlaySound = true;
+                                // CRITICAL #1 non-regression: playSound must NEVER bypass Silent/Vibrate/DND/in-call focus!
+                                if (callsFcmFilter(m)) {
+                                    playSoundLeftStock = false;
+                                }
+                            } else if ("isPoliteNotificationFeatureEnabled".equals(m.getName()) && m.getImplementation() != null) {
+                                hasV14Target = true;
                                 if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
                                     foundVector14 = true;
                                 }
@@ -541,7 +548,9 @@ public class PatcherIntegrationTest {
                         for (Method m : cd.getMethods()) {
                             if ("checkApplicationAutoStart".equals(m.getName()) && m.getImplementation() != null) {
                                 if (!readsIsInternationalBuild(m)
-                                        && (containsLiteralOne(m) || containsString(m, "com.google.android.c2dm.intent.RECEIVE"))) {
+                                        && (callsFcmFilter(m, "shouldAllowC2dmAutoStart")
+                                            || containsLiteralOne(m)
+                                            || containsString(m, "com.google.android.c2dm.intent.RECEIVE"))) {
                                     foundVector4 = true;
                                 }
                             }
@@ -558,13 +567,19 @@ public class PatcherIntegrationTest {
                         }
                     }
 
-                    // Vector 18 & Vector 21: NotificationManagerServiceImpl / NotificationFilterHelper
+                    // Vector 14 (VibRateLimiter), Vector 18 & Vector 21: NotificationManagerServiceImpl / NotificationFilterHelper
                     if ("Lcom/android/server/notification/NotificationManagerServiceImpl;".equals(type)
                             || "Lcom/android/server/notification/NotificationFilterHelper;".equals(type)) {
                         for (Method m : cd.getMethods()) {
                             if ("checkFullScreenIntent".equals(m.getName())
                                     && callsFcmFilter(m, "shouldBypassFullScreenIntent")) {
                                 foundVector18 = true;
+                            }
+                            if ("shouldSkipFrequentlyVib".equals(m.getName()) && m.getImplementation() != null) {
+                                hasV14Target = true;
+                                if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
+                                    foundVector14 = true;
+                                }
                             }
                             if (isEligibleUnfoldTarget(m)) {
                                 hasFoldPredicate = true;
@@ -615,12 +630,12 @@ public class PatcherIntegrationTest {
 
             boolean ok = foundVector1 && foundVector2 && foundVector4;
             if (isHyperos) {
-                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved;
+                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved && playSoundLeftStock;
                 if (hasNotifAttention) {
                     ok = ok && foundVector5 && foundVector7;
-                    if (hasPlaySound) {
-                        ok = ok && foundVector14;
-                    }
+                }
+                if (hasV14Target) {
+                    ok = ok && foundVector14;
                 }
                 if (hasAurogonFilter) {
                     ok = ok && foundVector9;
@@ -640,7 +655,8 @@ public class PatcherIntegrationTest {
                 + ", V3=" + foundVector3 + ", V4=" + foundVector4
                 + ", V5=" + foundVector5 + ", V7=" + foundVector7
                 + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
-                + ", V14=" + foundVector14 + (hasPlaySound ? "" : "(n/a)")
+                + ", V14=" + foundVector14 + (hasV14Target ? "" : "(n/a)")
+                + ", playSoundStock=" + playSoundLeftStock
                 + ", V17=" + foundVector17 + ", V18=" + foundVector18
                 + ", V19=" + foundVector19 + ", V20=" + foundVector20
                 + ", V21=" + foundVector21 + (hasFoldPredicate ? "" : "(n/a)")
@@ -651,9 +667,9 @@ public class PatcherIntegrationTest {
                     + ", V3=" + foundVector3 + ", V4=" + foundVector4
                     + ", V5=" + foundVector5 + ", V7=" + foundVector7
                     + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
-                    + ", V14=" + foundVector14 + ", V17=" + foundVector17
-                    + ", V18=" + foundVector18 + ", V19=" + foundVector19
-                    + ", V20=" + foundVector20 + ", V21=" + foundVector21
+                    + ", V14=" + foundVector14 + ", playSoundStock=" + playSoundLeftStock
+                    + ", V17=" + foundVector17 + ", V18=" + foundVector18
+                    + ", V19=" + foundVector19 + ", V20=" + foundVector20 + ", V21=" + foundVector21
                     + ", isGmsApp=" + foundIsGmsAppStub + "]. ";
             }
             return ok;

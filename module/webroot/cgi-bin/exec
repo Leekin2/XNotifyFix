@@ -1,4 +1,5 @@
 #!/system/bin/sh
+export LC_ALL=C
 # ==============================================================================
 # HyperOS FCM Whitelist & Wake Filter - KernelSU CGI Backend
 # ==============================================================================
@@ -22,40 +23,410 @@ MODDIR="${0%/*}/../.."
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 STOCK_CONF="$MODDIR/stock_settings.conf"
 
+get_current_pid() {
+    _CUR_PID=""
+    if [ -r /proc/self/stat ]; then
+        read -r _CUR_PID _ < /proc/self/stat 2>/dev/null || true
+    fi
+    case "$_CUR_PID" in
+        ''|*[!0-9]*)
+            _CUR_PID=$(sh -c 'echo $PPID' 2>/dev/null | tr -cd '0-9')
+            ;;
+    esac
+    case "$_CUR_PID" in
+        ''|*[!0-9]*) _CUR_PID="$$" ;;
+    esac
+}
+
+acquire_local_lock() {
+    _all_dir="$1"
+    _all_tries="${2:-30}"
+    [ -n "$_all_dir" ] || return 1
+    case "$_all_dir" in
+        */*) [ -d "${_all_dir%/*}" ] || return 1 ;;
+    esac
+    get_current_pid
+    _all_my_pid="$_CUR_PID"
+    _all_empty=0
+    while [ "$_all_tries" -gt 0 ]; do
+        if mkdir "$_all_dir" 2>/dev/null; then
+            printf '%s\n' "$_all_my_pid" > "$_all_dir/pid" 2>/dev/null || true
+            return 0
+        fi
+        _all_tries=$((_all_tries - 1))
+        _all_pid=$(cat "$_all_dir/pid" 2>/dev/null | tr -cd '0-9')
+        if [ -n "$_all_pid" ]; then
+            _all_empty=0
+            if ! kill -0 "$_all_pid" 2>/dev/null; then
+                _all_stale="${_all_dir}.stale.${_all_my_pid}"
+                if mv "$_all_dir" "$_all_stale" 2>/dev/null; then
+                    rm -rf "$_all_stale" 2>/dev/null || true
+                fi
+                continue
+            fi
+        else
+            # Give the lock holder a brief window to write its PID before treating as stale.
+            _all_empty=$((_all_empty + 1))
+            if [ "$_all_empty" -ge 5 ]; then
+                _all_stale="${_all_dir}.stale.${_all_my_pid}"
+                if mv "$_all_dir" "$_all_stale" 2>/dev/null; then
+                    rm -rf "$_all_stale" 2>/dev/null || true
+                fi
+                _all_empty=0
+                continue
+            fi
+        fi
+        if ! sleep 0.05 2>/dev/null; then
+            sleep 1
+            _all_tries=$((_all_tries - 5))
+        fi
+    done
+    return 1
+}
+
+release_local_lock() {
+    _rll_dir="$1"
+    [ -n "$_rll_dir" ] && [ -d "$_rll_dir" ] || return 0
+    get_current_pid
+    _rll_pid=$(cat "$_rll_dir/pid" 2>/dev/null | tr -cd '0-9')
+    if [ "$_rll_pid" = "$_CUR_PID" ]; then
+        rm -rf "$_rll_dir" 2>/dev/null || true
+    fi
+}
+
+content_call_ok() {
+    _cco_out=""
+    _cco_rc=0
+    _cco_out=$("$@" 2>&1) || _cco_rc=$?
+    [ "$_cco_rc" -eq 0 ] || return 1
+    [ -n "$_cco_out" ] || return 1
+    if printf '%s\n' "$_cco_out" | grep -Eqi 'IllegalStateException|SecurityException|Could not find provider|Error while accessing provider|Unknown method|NullPointerException|RemoteException|Exception|Error:|Failed'; then
+        return 1
+    fi
+    if ! printf '%s\n' "$_cco_out" | grep -Fq 'Result:'; then
+        return 1
+    fi
+    return 0
+}
+
+pm_path_works() {
+    command -v pm >/dev/null 2>&1 || return 1
+    pm path android 2>/dev/null | grep -q '^package:'
+}
+
+pkg_is_installed() {
+    _pi_pkg="$1"
+    [ -n "$_pi_pkg" ] || return 1
+    pm path "$_pi_pkg" 2>/dev/null | grep -q '^package:'
+}
+
 json_escape() {
     printf '%s' "$1" | awk '
         {
             if (NR > 1) printf " ";
             gsub(/[\r\t]/, " ");
             gsub(/[[:cntrl:]]/, "");
-            gsub(/\\/, "\\\\");
+            gsub(/\\/, "&&");
             gsub(/"/, "\\\"");
             printf "%s", $0;
         }
     '
 }
 
+json_is_valid_object() {
+    [ -n "$RAW_BODY" ] || return 1
+    printf '%s\n' "$RAW_BODY" | awk '
+        function skip_ws(    c) {
+            while (pos <= len) {
+                c = substr(s, pos, 1);
+                if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++;
+                else break;
+            }
+        }
+        function read_str(    c, e, hex) {
+            if (substr(s, pos, 1) != "\"") return 0;
+            pos++;
+            while (pos <= len) {
+                c = substr(s, pos, 1);
+                if (c == "\"") { pos++; return 1; }
+                if (c == "\\") {
+                    pos++;
+                    if (pos > len) return 0;
+                    e = substr(s, pos, 1);
+                    if (index("\"\\/bfnrt", e) > 0) {
+                        pos++;
+                    } else if (e == "u") {
+                        hex = substr(s, pos + 1, 4);
+                        if (length(hex) != 4 || hex !~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) return 0;
+                        pos += 5;
+                    } else {
+                        return 0;
+                    }
+                } else if (c ~ /^[\001-\037]$/) {
+                    return 0;
+                } else {
+                    pos++;
+                }
+            }
+            return 0;
+        }
+        function read_num(    c) {
+            if (substr(s, pos, 1) == "-") pos++;
+            if (pos > len) return 0;
+            c = substr(s, pos, 1);
+            if (c == "0") {
+                pos++;
+            } else if (c ~ /^[1-9]$/) {
+                pos++;
+                while (pos <= len && substr(s, pos, 1) ~ /^[0-9]$/) pos++;
+            } else {
+                return 0;
+            }
+            if (pos <= len && substr(s, pos, 1) == ".") {
+                pos++;
+                if (pos > len || substr(s, pos, 1) !~ /^[0-9]$/) return 0;
+                while (pos <= len && substr(s, pos, 1) ~ /^[0-9]$/) pos++;
+            }
+            if (pos <= len && (substr(s, pos, 1) == "e" || substr(s, pos, 1) == "E")) {
+                pos++;
+                if (pos <= len && (substr(s, pos, 1) == "+" || substr(s, pos, 1) == "-")) pos++;
+                if (pos > len || substr(s, pos, 1) !~ /^[0-9]$/) return 0;
+                while (pos <= len && substr(s, pos, 1) ~ /^[0-9]$/) pos++;
+            }
+            return 1;
+        }
+        {
+            s = (NR == 1 ? $0 : s "\n" $0);
+        }
+        END {
+            len = length(s);
+            pos = 1;
+            sp = 0;
+            skip_ws();
+            if (pos > len || substr(s, pos, 1) != "{") exit 1;
+            pos++;
+            sp = 1;
+            st[1] = "O";
+            state = "O_FIRST";
+            while (1) {
+                skip_ws();
+                if (state == "DONE") {
+                    if (pos <= len) exit 1;
+                    exit 0;
+                }
+                if (pos > len) exit 1;
+                c = substr(s, pos, 1);
+                if (state == "O_FIRST") {
+                    if (c == "}") {
+                        pos++; sp--;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == "\"") {
+                        if (!read_str()) exit 1;
+                        state = "O_COLON";
+                    } else {
+                        exit 1;
+                    }
+                } else if (state == "O_NEXT") {
+                    if (c == "}") {
+                        pos++; sp--;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == ",") {
+                        pos++;
+                        state = "O_KEY";
+                    } else {
+                        exit 1;
+                    }
+                } else if (state == "O_KEY") {
+                    if (c != "\"" || !read_str()) exit 1;
+                    state = "O_COLON";
+                } else if (state == "O_COLON") {
+                    if (c != ":") exit 1;
+                    pos++;
+                    state = "VAL";
+                } else if (state == "A_FIRST") {
+                    if (c == "]") {
+                        pos++; sp--;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else {
+                        state = "VAL";
+                    }
+                } else if (state == "A_NEXT") {
+                    if (c == "]") {
+                        pos++; sp--;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == ",") {
+                        pos++;
+                        state = "VAL";
+                    } else {
+                        exit 1;
+                    }
+                } else if (state == "VAL") {
+                    if (c == "{") {
+                        pos++; sp++;
+                        if (sp > 64) exit 1;
+                        st[sp] = "O";
+                        state = "O_FIRST";
+                    } else if (c == "[") {
+                        pos++; sp++;
+                        if (sp > 64) exit 1;
+                        st[sp] = "A";
+                        state = "A_FIRST";
+                    } else if (c == "\"") {
+                        if (!read_str()) exit 1;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == "t" && substr(s, pos, 4) == "true") {
+                        pos += 4;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == "f" && substr(s, pos, 5) == "false") {
+                        pos += 5;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == "n" && substr(s, pos, 4) == "null") {
+                        pos += 4;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else if (c == "-" || c ~ /^[0-9]$/) {
+                        if (!read_num()) exit 1;
+                        state = (sp == 0 ? "DONE" : (st[sp] == "O" ? "O_NEXT" : "A_NEXT"));
+                    } else {
+                        exit 1;
+                    }
+                } else {
+                    exit 1;
+                }
+            }
+        }
+    '
+}
+
 read_json_payload() {
-    if [ -n "$1" ]; then
-        RAW_BODY="$1"
-    else
+    if [ "${HAS_ARG2:-0}" -eq 0 ] && [ -z "$1" ] && [ ! -t 0 ]; then
         RAW_BODY="$(cat 2>/dev/null)"
+    else
+        RAW_BODY="${1:-}"
     fi
-    NORM_BODY=$(printf '%s' "$RAW_BODY" | tr '\r\n' '  ' | awk '{ gsub(/"[ \t]*:[ \t]*/, "\":"); print }')
+    NORM_BODY=$(printf '%s\n' "$RAW_BODY" | awk '
+        {
+            s = (NR == 1 ? $0 : s "\n" $0);
+        }
+        END {
+            len = length(s);
+            in_str = 0;
+            esc = 0;
+            out = "";
+            for (i = 1; i <= len; i++) {
+                c = substr(s, i, 1);
+                if (in_str) {
+                    out = out c;
+                    if (esc) {
+                        esc = 0;
+                    } else if (c == "\\") {
+                        esc = 1;
+                    } else if (c == "\"") {
+                        in_str = 0;
+                    }
+                } else {
+                    if (c == "\"") {
+                        in_str = 1;
+                        out = out c;
+                    } else if (c != " " && c != "\t" && c != "\r" && c != "\n") {
+                        out = out c;
+                    }
+                }
+            }
+            print out;
+        }
+    ')
+}
+
+json_has_key() {
+    printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
+        {
+            pat = "\"" k "\":";
+            pos = 1;
+            while (1) {
+                rel = index(substr($0, pos), pat);
+                if (rel == 0) break;
+                idx = pos + rel - 1;
+                prev = (idx > 1) ? substr($0, idx - 1, 1) : "";
+                if (prev == "" || prev ~ /[{, \t]/) {
+                    found = 1;
+                    exit;
+                }
+                pos = idx + 1;
+            }
+        }
+        END { exit(found ? 0 : 1); }
+    '
+}
+
+is_valid_pkg_name_strict() {
+    [ -n "$1" ] || return 1
+    printf '%s' "$1" | awk '
+        BEGIN { ok = 0 }
+        NR == 1 && $0 ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ { ok = 1; next }
+        { ok = 0; exit 1 }
+        END { exit(ok ? 0 : 1) }
+    '
 }
 
 json_get_str() {
     printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
+        function decode_esc(ch, rest_s, idx_pos,    hex, hi, hd, code) {
+            if (ch == "\"" || ch == "\\" || ch == "/") return ch;
+            if (ch == "b") return "\b";
+            if (ch == "f") return "\f";
+            if (ch == "n") return "\n";
+            if (ch == "r") return "\r";
+            if (ch == "t") return "\t";
+            if (ch == "u") {
+                hex = substr(rest_s, idx_pos + 1, 4);
+                if (length(hex) == 4 && hex ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) {
+                    code = 0;
+                    for (hi = 1; hi <= 4; hi++) {
+                        hd = index("0123456789abcdef", tolower(substr(hex, hi, 1))) - 1;
+                        code = code * 16 + hd;
+                    }
+                    if (code >= 1 && code <= 127) return sprintf("%c", code);
+                }
+                return "\\u" hex;
+            }
+            return "\\" ch;
+        }
         {
-            pat = "\"" k "\":\"";
-            idx = index($0, pat);
-            if (idx > 0) {
-                rest = substr($0, idx + length(pat));
-                q = index(rest, "\"");
-                if (q > 0) {
-                    print substr(rest, 1, q - 1);
+            pat = "\"" k "\":";
+            pos = 1;
+            while (1) {
+                rel = index(substr($0, pos), pat);
+                if (rel == 0) break;
+                idx = pos + rel - 1;
+                prev = (idx > 1) ? substr($0, idx - 1, 1) : "";
+                if (prev == "" || prev ~ /[{, \t]/) {
+                    rest = substr($0, idx + length(pat));
+                    sub(/^[ \t]+/, "", rest);
+                    if (substr(rest, 1, 1) != "\"") exit;
+                    rlen = length(rest);
+                    val = "";
+                    esc = 0;
+                    for (i = 2; i <= rlen; i++) {
+                        c = substr(rest, i, 1);
+                        if (esc) {
+                            val = val decode_esc(c, rest, i);
+                            if (c == "u") i += 4;
+                            esc = 0;
+                        } else if (c == "\\") {
+                            esc = 1;
+                        } else if (c == "\"") {
+                            after = substr(rest, i + 1);
+                            if (after == "" || after ~ /^[ \t]*[,}\]]/) {
+                                printf "%s\n", val;
+                            }
+                            exit;
+                        } else {
+                            val = val c;
+                        }
+                    }
                     exit;
                 }
+                pos = idx + 1;
             }
         }
     '
@@ -65,13 +436,22 @@ json_get_bool() {
     printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
         {
             pat = "\"" k "\":";
-            idx = index($0, pat);
-            if (idx > 0) {
-                rest = substr($0, idx + length(pat));
-                if (substr(rest, 1, 4) == "true") { print "true"; exit; }
-                if (substr(rest, 1, 5) == "false") { print "false"; exit; }
-                if (substr(rest, 1, 6) == "\"true\"") { print "true"; exit; }
-                if (substr(rest, 1, 7) == "\"false\"") { print "false"; exit; }
+            pos = 1;
+            while (1) {
+                rel = index(substr($0, pos), pat);
+                if (rel == 0) break;
+                idx = pos + rel - 1;
+                prev = (idx > 1) ? substr($0, idx - 1, 1) : "";
+                if (prev == "" || prev ~ /[{, \t]/) {
+                    rest = substr($0, idx + length(pat));
+                    sub(/^[ \t]+/, "", rest);
+                    if (rest ~ /^true([ \t,}\]]|$)/) { print "true"; exit; }
+                    if (rest ~ /^false([ \t,}\]]|$)/) { print "false"; exit; }
+                    if (rest ~ /^"true"([ \t,}\]]|$)/) { print "true"; exit; }
+                    if (rest ~ /^"false"([ \t,}\]]|$)/) { print "false"; exit; }
+                    exit;
+                }
+                pos = idx + 1;
             }
         }
     '
@@ -79,7 +459,38 @@ json_get_bool() {
 
 json_has_array() {
     printf '%s\n' "$NORM_BODY" | awk -v k="$1" '
-        { if (index($0, "\"" k "\":[") > 0) { found = 1; exit; } }
+        {
+            pat = "\"" k "\":[";
+            pos = 1;
+            while (1) {
+                rel = index(substr($0, pos), pat);
+                if (rel == 0) break;
+                idx = pos + rel - 1;
+                prev = (idx > 1) ? substr($0, idx - 1, 1) : "";
+                if (prev == "" || prev ~ /[{, \t]/) {
+                    rest = substr($0, idx + length(pat));
+                    rlen = length(rest);
+                    in_s = 0; esc = 0; depth = 1;
+                    for (i = 1; i <= rlen; i++) {
+                        c = substr(rest, i, 1);
+                        if (in_s) {
+                            if (esc) esc = 0;
+                            else if (c == "\\") esc = 1;
+                            else if (c == "\"") in_s = 0;
+                        } else {
+                            if (c == "\"") in_s = 1;
+                            else if (c == "[") depth++;
+                            else if (c == "]") {
+                                depth--;
+                                if (depth == 0) { found = 1; exit; }
+                            }
+                        }
+                    }
+                    exit;
+                }
+                pos = idx + 1;
+            }
+        }
         END { exit(found ? 0 : 1); }
     '
 }
@@ -88,25 +499,95 @@ json_get_pkg_array() {
     _jg_key="$1"
     _jg_uid="${2:-0}"
     printf '%s\n' "$NORM_BODY" | awk -v k="$_jg_key" -v allow_uid="$_jg_uid" '
+        function decode_esc(ch, rest_s, idx_pos,    hex, hi, hd, code) {
+            if (ch == "\"" || ch == "\\" || ch == "/") return ch;
+            if (ch == "b") return "\b";
+            if (ch == "f") return "\f";
+            if (ch == "n") return "\n";
+            if (ch == "r") return "\r";
+            if (ch == "t") return "\t";
+            if (ch == "u") {
+                hex = substr(rest_s, idx_pos + 1, 4);
+                if (length(hex) == 4 && hex ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) {
+                    code = 0;
+                    for (hi = 1; hi <= 4; hi++) {
+                        hd = index("0123456789abcdef", tolower(substr(hex, hi, 1))) - 1;
+                        code = code * 16 + hd;
+                    }
+                    if (code >= 1 && code <= 127) return sprintf("%c", code);
+                }
+                return "\\u" hex;
+            }
+            return "\\" ch;
+        }
         {
             pat = "\"" k "\":[";
-            idx = index($0, pat);
-            if (idx > 0) {
-                rest = substr($0, idx + length(pat));
-                end = index(rest, "]");
-                if (end > 0) {
-                    arr = substr(rest, 1, end - 1);
-                    n = split(arr, parts, ",");
-                    for (i = 1; i <= n; i++) {
-                        v = parts[i];
-                        gsub(/[" \t\r\n]/, "", v);
-                        if (allow_uid == "1") {
-                            if (v ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/) print v;
+            pos = 1;
+            while (1) {
+                rel = index(substr($0, pos), pat);
+                if (rel == 0) break;
+                idx = pos + rel - 1;
+                prev = (idx > 1) ? substr($0, idx - 1, 1) : "";
+                if (prev == "" || prev ~ /[{, \t]/) {
+                    rest = substr($0, idx + length(pat));
+                    rlen = length(rest);
+                    i = 1;
+                    depth = 1;
+                    while (i <= rlen && depth > 0) {
+                        c = substr(rest, i, 1);
+                        if (c == " " || c == "\t" || c == "\r" || c == "\n" || c == ",") {
+                            i++;
+                            continue;
+                        }
+                        if (c == "]") {
+                            depth--;
+                            i++;
+                            break;
+                        }
+                        if (c == "\"" && depth == 1) {
+                            i++;
+                            val = "";
+                            esc = 0;
+                            closed = 0;
+                            while (i <= rlen) {
+                                sc = substr(rest, i, 1);
+                                if (esc) {
+                                    val = val decode_esc(sc, rest, i);
+                                    if (sc == "u") i += 4;
+                                    esc = 0;
+                                    i++;
+                                } else if (sc == "\\") {
+                                    esc = 1;
+                                    i++;
+                                } else if (sc == "\"") {
+                                    closed = 1;
+                                    i++;
+                                    break;
+                                } else {
+                                    val = val sc;
+                                    i++;
+                                }
+                            }
+                            if (closed) {
+                                if (allow_uid == "1") {
+                                    if (val ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[val]++) print val;
+                                } else {
+                                    if (val ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[val]++) print val;
+                                }
+                            }
+                        } else if (c == "[" || c == "{") {
+                            depth++;
+                            i++;
+                        } else if (c == "}") {
+                            depth--;
+                            i++;
                         } else {
-                            if (v ~ /^[A-Za-z0-9._-]+$/) print v;
+                            i++;
                         }
                     }
+                    exit;
                 }
+                pos = idx + 1;
             }
         }
     '
@@ -115,7 +596,55 @@ json_get_pkg_array() {
 read_pk_gms_control() {
     content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
         --where "name='gms_control'" 2>/dev/null \
-        | grep -io 'value=[a-z]*' | head -n1 | cut -d= -f2 | tr '[:upper:]' '[:lower:]'
+        | grep -io 'value=[a-z]*' | head -n1 | cut -d= -f2 | tr 'A-Z' 'a-z'
+}
+
+read_pk_gms_control_effective() {
+    _rpk_val=$(read_pk_gms_control)
+    if [ -n "$_rpk_val" ]; then
+        printf '%s' "$_rpk_val"
+        return 0
+    fi
+    _IS_GLOBAL=0
+    _ROM_INC_UP=$(getprop ro.build.version.incremental 2>/dev/null | tr 'a-z' 'A-Z')
+    _BUILD_REG=$(getprop ro.miui.build.region 2>/dev/null | tr -d ' \r\n' | tr 'A-Z' 'a-z')
+    [ -z "$_BUILD_REG" ] && _BUILD_REG=$(getprop ro.vendor.miui.region 2>/dev/null | tr -d ' \r\n' | tr 'A-Z' 'a-z')
+    case "$_ROM_INC_UP" in
+        *MIXM*|*EUXM*|*INXM*|*IDXM*|*RUXM*|*TRXM*|*TWXM*|*JPXM*|*KRXM*)
+            _IS_GLOBAL=1
+            ;;
+        *CNXM*)
+            _IS_GLOBAL=0
+            ;;
+        *)
+            if [ -n "$_BUILD_REG" ] && [ "$_BUILD_REG" != "cn" ]; then
+                _IS_GLOBAL=1
+            elif [ "$_BUILD_REG" != "cn" ]; then
+                _GLOB_PROP=$(getprop ro.product.mod_device 2>/dev/null | grep -i 'global' || \
+                             getprop ro.miui.customized.region 2>/dev/null | grep -i 'global' || \
+                             getprop ro.build.characteristics 2>/dev/null | grep -i 'global')
+                [ -n "$_GLOB_PROP" ] && _IS_GLOBAL=1
+            fi
+            ;;
+    esac
+    if [ "$_IS_GLOBAL" -eq 1 ]; then
+        printf 'global_na'
+    else
+        printf 'unknown'
+    fi
+}
+
+read_wake_mode() {
+    _rwm="ALL"
+    if [ -f "$CONF_FILE" ]; then
+        _rwm_raw=$(grep -i "^MODE=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'a-z' 'A-Z')
+        case "$_rwm_raw" in
+            WHITELIST|SELECTED) _rwm="WHITELIST" ;;
+            BLACKLIST|BLOCK) _rwm="BLACKLIST" ;;
+            ALL) _rwm="ALL" ;;
+        esac
+    fi
+    printf '%s' "$_rwm"
 }
 
 read_json_file_or_null() {
@@ -137,13 +666,16 @@ acquire_conf_lock() {
         acquire_file_lock "${CONF_FILE}.lock" 30
         return $?
     fi
-    return 0
+    acquire_local_lock "${CONF_FILE}.lock" 30
+    return $?
 }
 
 release_conf_lock() {
     if command -v release_file_lock >/dev/null 2>&1; then
         release_file_lock "${CONF_FILE}.lock"
+        return 0
     fi
+    release_local_lock "${CONF_FILE}.lock"
 }
 
 now_ms() {
@@ -195,56 +727,20 @@ jar_symbol_called() {
 append_synced_cache() {
     _asc_line="$1"
     _asc_locked=0
-    if command -v acquire_file_lock >/dev/null 2>&1; then
-        acquire_file_lock "${SYNCED_CACHE_FILE}.lock" 10 && _asc_locked=1
-    fi
+    acquire_local_lock "${SYNCED_CACHE_FILE}.lock" 10 && _asc_locked=1
     printf '%s\n' "$_asc_line" >> "$SYNCED_CACHE_FILE" 2>/dev/null || true
-    if [ "$_asc_locked" -eq 1 ] && command -v release_file_lock >/dev/null 2>&1; then
-        release_file_lock "${SYNCED_CACHE_FILE}.lock"
+    if [ "$_asc_locked" -eq 1 ]; then
+        release_local_lock "${SYNCED_CACHE_FILE}.lock"
     fi
 }
 
 acquire_sound_lock() {
-    _retries=30
-    _empty_polls=0
-    while [ "$_retries" -gt 0 ]; do
-        if mkdir "$SOUND_LOCK_DIR" 2>/dev/null; then
-            echo "$$" > "$SOUND_LOCK_DIR/pid" 2>/dev/null || true
-            return 0
-        fi
-        _retries=$((_retries - 1))
-        _lock_pid=$(cat "$SOUND_LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')
-        if [ -n "$_lock_pid" ]; then
-            _empty_polls=0
-            if ! kill -0 "$_lock_pid" 2>/dev/null; then
-                _stale_dir="${SOUND_LOCK_DIR}.stale.$$"
-                if mv "$SOUND_LOCK_DIR" "$_stale_dir" 2>/dev/null; then
-                    rm -rf "$_stale_dir" 2>/dev/null || true
-                fi
-                continue
-            fi
-        else
-            # Give the lock holder a brief window to write its PID before treating as stale.
-            _empty_polls=$((_empty_polls + 1))
-            if [ "$_empty_polls" -ge 5 ]; then
-                _stale_dir="${SOUND_LOCK_DIR}.stale.$$"
-                if mv "$SOUND_LOCK_DIR" "$_stale_dir" 2>/dev/null; then
-                    rm -rf "$_stale_dir" 2>/dev/null || true
-                fi
-                _empty_polls=0
-                continue
-            fi
-        fi
-        sleep 0.05 2>/dev/null || sleep 1
-    done
-    return 1
+    acquire_local_lock "$SOUND_LOCK_DIR" 30
+    return $?
 }
 
 release_sound_lock() {
-    _lock_pid=$(cat "$SOUND_LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')
-    if [ "$_lock_pid" = "$$" ]; then
-        rm -rf "$SOUND_LOCK_DIR" 2>/dev/null
-    fi
+    release_local_lock "$SOUND_LOCK_DIR"
 }
 
 read_pk_boot_config() {
@@ -263,8 +759,8 @@ disarm_powerkeeper_gms() {
     # Backup is best-effort; disarm should proceed even if backup fails (e.g. first run before stock state exists)
     command -v ensure_powerkeeper_backup >/dev/null 2>&1 && ensure_powerkeeper_backup "$_pk_conf"
     _pk_disarm_status=0
-    content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-      --method PUT_misc --arg gms_control --extra value:s:false >/dev/null 2>&1 || _pk_disarm_status=1
+    content_call_ok content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+      --method PUT_misc --arg gms_control --extra value:s:false || _pk_disarm_status=1
     for _pair in "com.google.android.gms:noRestrict" "com.android.vending:miuiAuto"; do
       _p="${_pair%%:*}"
       _bg="${_pair#*:}"
@@ -282,22 +778,117 @@ disarm_powerkeeper_gms() {
 }
 fi
 
+filter_installed_unfold_pkgs() {
+    UNFOLD_SKIPPED=""
+    [ -n "$UNFOLD_NEW" ] || return 0
+    pm_path_works || return 0
+    _fiu_kept=""
+    for _fiu_pkg in $UNFOLD_NEW; do
+        [ -n "$_fiu_pkg" ] || continue
+        if pkg_is_installed "$_fiu_pkg"; then
+            if [ -n "$_fiu_kept" ]; then
+                _fiu_kept="${_fiu_kept}
+${_fiu_pkg}"
+            else
+                _fiu_kept="$_fiu_pkg"
+            fi
+        else
+            if [ -n "$UNFOLD_SKIPPED" ]; then
+                UNFOLD_SKIPPED="${UNFOLD_SKIPPED},${_fiu_pkg}"
+            else
+                UNFOLD_SKIPPED="$_fiu_pkg"
+            fi
+        fi
+    done
+    UNFOLD_NEW="$_fiu_kept"
+}
+
+apply_unfold_policy_safe() {
+    _aup_conf="$1"
+    _aup_old_mode="$2"
+    _aup_new_mode="$3"
+    _aup_old_pkgs="$4"
+    _aup_new_pkgs="$5"
+    _aup_rc=0
+    _aup_check_pm=0
+    pm_path_works && _aup_check_pm=1
+    if command -v apply_unfold_policy >/dev/null 2>&1; then
+        apply_unfold_policy "$_aup_conf" "$_aup_old_mode" "$_aup_new_mode" "$_aup_old_pkgs" "$_aup_new_pkgs" >/dev/null 2>&1 || _aup_rc=$?
+        # Repair drift on SELECTED -> SELECTED for packages that stayed in the list
+        # (common.sh skips already-present packages when mode did not change).
+        if [ "$_aup_new_mode" = "SELECTED" ] && [ "$_aup_old_mode" = "SELECTED" ] && [ -n "$_aup_new_pkgs" ]; then
+            for _upkg in $_aup_new_pkgs; do
+                [ -n "$_upkg" ] || continue
+                if [ -n "$_aup_old_pkgs" ] && printf '%s\n' "$_aup_old_pkgs" | grep -Fqx -- "$_upkg"; then
+                    if [ "$_aup_check_pm" -eq 1 ] && ! pkg_is_installed "$_upkg"; then
+                        continue
+                    fi
+                    if command -v backup_unfold_pkg_importance >/dev/null 2>&1; then
+                        backup_unfold_pkg_importance "$_aup_conf" "$_upkg" >/dev/null 2>&1 || _aup_rc=1
+                    fi
+                    if command -v set_pkg_fold_importance >/dev/null 2>&1; then
+                        set_pkg_fold_importance "$_upkg" 1 >/dev/null 2>&1 || _aup_rc=1
+                    else
+                        content_call_ok content call --uri content://statusbar.notification --method setFoldImportance \
+                            --extra package:s:"$_upkg" --extra foldImportance:i:1 || _aup_rc=1
+                    fi
+                fi
+            done
+        fi
+        return "$_aup_rc"
+    fi
+    # Safe inline fallback when invoked standalone without common.sh
+    if [ "$_aup_new_mode" = "ALL" ]; then
+        settings put global user_fold 0 >/dev/null 2>&1 || _aup_rc=1
+    elif [ "$_aup_old_mode" = "ALL" ]; then
+        settings put global user_fold 1 >/dev/null 2>&1 || _aup_rc=1
+    fi
+    if [ "$_aup_new_mode" = "SELECTED" ]; then
+        if [ -n "$_aup_new_pkgs" ]; then
+            for _upkg in $_aup_new_pkgs; do
+                [ -z "$_upkg" ] && continue
+                if [ "$_aup_check_pm" -eq 1 ] && ! pkg_is_installed "$_upkg"; then
+                    continue
+                fi
+                content_call_ok content call --uri content://statusbar.notification --method setFoldImportance \
+                    --extra package:s:"$_upkg" --extra foldImportance:i:1 || _aup_rc=1
+            done
+        fi
+        if [ -n "$_aup_old_pkgs" ]; then
+            for _upkg in $_aup_old_pkgs; do
+                [ -z "$_upkg" ] && continue
+                if [ -z "$_aup_new_pkgs" ] || ! printf '%s\n' "$_aup_new_pkgs" | grep -Fqx -- "$_upkg"; then
+                    content_call_ok content call --uri content://statusbar.notification --method setFoldImportance \
+                        --extra package:s:"$_upkg" --extra foldImportance:i:0 || _aup_rc=1
+                fi
+            done
+        fi
+    elif [ "$_aup_new_mode" = "OFF" ] && [ -n "$_aup_old_pkgs" ]; then
+        for _upkg in $_aup_old_pkgs; do
+            [ -z "$_upkg" ] && continue
+            content_call_ok content call --uri content://statusbar.notification --method setFoldImportance \
+                --extra package:s:"$_upkg" --extra foldImportance:i:0 || _aup_rc=1
+        done
+    fi
+    return "$_aup_rc"
+}
+
 read_alert_fix_config() {
     ALERT_GROUP_FIX=false
     ALERT_ANTI_MUTE_UPDATE=true
     ALERT_UNTHROTTLE_ALERT=false
     if [ -f "$CONF_FILE" ]; then
-        _v_grp=$(grep -i "^GROUP_ALERT_BYPASS=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')
+        _v_grp=$(grep -i "^GROUP_ALERT_BYPASS=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'A-Z' 'a-z')
         case "$_v_grp" in
             1|true) ALERT_GROUP_FIX=true ;;
             0|false) ALERT_GROUP_FIX=false ;;
         esac
-        _v_mute=$(grep -i "^ANTI_MUTE_UPDATE=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')
+        _v_mute=$(grep -i "^ANTI_MUTE_UPDATE=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'A-Z' 'a-z')
         case "$_v_mute" in
             0|false) ALERT_ANTI_MUTE_UPDATE=false ;;
             1|true) ALERT_ANTI_MUTE_UPDATE=true ;;
         esac
-        _v_ualt=$(grep -i "^UNTHROTTLE_ALERT=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')
+        _v_ualt=$(grep -i "^UNTHROTTLE_ALERT=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'A-Z' 'a-z')
         case "$_v_ualt" in
             1|true) ALERT_UNTHROTTLE_ALERT=true ;;
             0|false) ALERT_UNTHROTTLE_ALERT=false ;;
@@ -308,7 +899,7 @@ read_alert_fix_config() {
 read_fsi_packages() {
     FSI_PKGS=""
     if [ -f "$CONF_FILE" ]; then
-        FSI_PKGS=$(grep -i "^FSI_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
+        FSI_PKGS=$(grep -i "^FSI_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d ' \r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++')
     fi
 }
 
@@ -317,12 +908,13 @@ read_keep_config() {
     KEEP_MODE="SELECTED"
     KEEP_PKGS=""
     if [ -f "$CONF_FILE" ]; then
-        _km=$(grep -i "^KEEP_NOTIF=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d '\r' | tr '[:lower:]' '[:upper:]')
+        _km=$(grep -i "^KEEP_NOTIF=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$_km" in
             OFF|0) KEEP_MODE="OFF" ;;
+            SELECTED) KEEP_MODE="SELECTED" ;;
             ALL) KEEP_MODE="ALL" ;;
         esac
-        KEEP_PKGS=$(grep -i "^KEEP_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
+        KEEP_PKGS=$(grep -i "^KEEP_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d ' \r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++')
     fi
     KEEP_JSON=$(echo "$KEEP_PKGS" | awk 'NF{if(n++) printf ","; printf "\"%s\"", $0}' | awk '{printf "[%s]", $0}')
     [ -z "$KEEP_JSON" ] && KEEP_JSON="[]"
@@ -332,7 +924,7 @@ read_keep_config() {
 read_wake_grace_config() {
     WAKE_GRACE=true
     if [ -f "$CONF_FILE" ]; then
-        _wg=$(grep -i "^WAKE_GRACE=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')
+        _wg=$(grep -i "^WAKE_GRACE=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'A-Z' 'a-z')
         case "$_wg" in
             0|false) WAKE_GRACE=false ;;
             1|true) WAKE_GRACE=true ;;
@@ -341,9 +933,11 @@ read_wake_grace_config() {
 }
 
 write_wake_grace_config() {
-    _wg_locked=0
-    acquire_conf_lock && _wg_locked=1
-    TMP_CONF="$CONF_FILE.tmp.$$"
+    if ! acquire_conf_lock; then
+        return 2
+    fi
+    get_current_pid
+    TMP_CONF="$CONF_FILE.tmp.${_CUR_PID}"
     if [ -f "$CONF_FILE" ]; then
         grep -v -i "^WAKE_GRACE=" "$CONF_FILE" > "$TMP_CONF"
     else
@@ -354,9 +948,10 @@ write_wake_grace_config() {
     chmod 0644 "$TMP_CONF" 2>/dev/null || true
     chown system:system "$TMP_CONF" 2>/dev/null || true
     chcon u:object_r:system_data_file:s0 "$TMP_CONF" 2>/dev/null || true
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_CONF"
     _wg_rc=0
     mv -f "$TMP_CONF" "$CONF_FILE" 2>/dev/null || { rm -f "$TMP_CONF" 2>/dev/null; _wg_rc=1; }
-    [ "$_wg_locked" -eq 1 ] && release_conf_lock
+    release_conf_lock
     return "$_wg_rc"
 }
 
@@ -365,13 +960,13 @@ read_unfold_config() {
     UNFOLD_MODE="OFF"
     UNFOLD_PKGS=""
     if [ -f "$CONF_FILE" ]; then
-        _um=$(grep -i "^UNFOLD_NOTIF=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr '[:lower:]' '[:upper:]')
+        _um=$(grep -i "^UNFOLD_NOTIF=" "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$_um" in
-            SELECTED) UNFOLD_MODE="SELECTED" ;;
-            ALL) UNFOLD_MODE="ALL" ;;
+            SELECTED|1) UNFOLD_MODE="SELECTED" ;;
+            ALL|2) UNFOLD_MODE="ALL" ;;
             OFF|0) UNFOLD_MODE="OFF" ;;
         esac
-        UNFOLD_PKGS=$(grep -i "^UNFOLD_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
+        UNFOLD_PKGS=$(grep -i "^UNFOLD_PKG=" "$CONF_FILE" 2>/dev/null | cut -d= -f2 | tr -d ' \r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++')
     fi
     UNFOLD_JSON=$(echo "$UNFOLD_PKGS" | awk 'NF{if(n++) printf ","; printf "\"%s\"", $0}' | awk '{printf "[%s]", $0}')
     [ -z "$UNFOLD_JSON" ] && UNFOLD_JSON="[]"
@@ -400,9 +995,11 @@ format_fsi_packages_json() {
 # recorded state.
 
 write_alert_fix_config() {
-    _af_locked=0
-    acquire_conf_lock && _af_locked=1
-    TMP_CONF="$CONF_FILE.tmp.$$"
+    if ! acquire_conf_lock; then
+        return 2
+    fi
+    get_current_pid
+    TMP_CONF="$CONF_FILE.tmp.${_CUR_PID}"
     if [ -f "$CONF_FILE" ]; then
         grep -v -i "^GROUP_ALERT_FIX=" "$CONF_FILE" | grep -v -i "^GROUP_ALERT_BYPASS=" | grep -v -i "^ANTI_MUTE_UPDATE=" | grep -v -i "^PROMOTE_HIGH_PRIORITY=" | grep -v -i "^PROMOTE_PRIORITY=" | grep -v -i "^UNTHROTTLE_ALERT=" > "$TMP_CONF"
     else
@@ -417,9 +1014,10 @@ write_alert_fix_config() {
     chmod 0644 "$TMP_CONF" 2>/dev/null || true
     chown system:system "$TMP_CONF" 2>/dev/null || true
     chcon u:object_r:system_data_file:s0 "$TMP_CONF" 2>/dev/null || true
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_CONF"
     _af_rc=0
     mv -f "$TMP_CONF" "$CONF_FILE" 2>/dev/null || { rm -f "$TMP_CONF" 2>/dev/null; _af_rc=1; }
-    [ "$_af_locked" -eq 1 ] && release_conf_lock
+    release_conf_lock
     return "$_af_rc"
 }
 
@@ -427,51 +1025,54 @@ read_sound_settings() {
     _SYS=$(settings list system 2>/dev/null)
     _GLOB=$(settings list global 2>/dev/null)
 
-    if [ -z "$_SYS" ] && [ -z "$_GLOB" ]; then
+    if [ -z "$_SYS" ]; then
         V_RNM_MUTE=$(settings get system random_note_mode_mute_time_interval_ms 2>/dev/null | tr -d '\r\n')
         V_RNM_SEQ_TIME=$(settings get system random_note_mode_sequence_time_interval_ms 2>/dev/null | tr -d '\r\n')
         V_RNM_SEQ_NUM=$(settings get system random_note_mode_sequence_sound_number 2>/dev/null | tr -d '\r\n')
-        V_NOTIF_COOL_EN=$(settings get system notification_cooldown_enabled 2>/dev/null | tr -d '\r\n')
-        if [ -z "$V_NOTIF_COOL_EN" ] || [ "$V_NOTIF_COOL_EN" = "null" ]; then
-            V_NOTIF_COOL_EN=$(settings get global notification_cooldown_enabled 2>/dev/null | tr -d '\r\n')
-        fi
-        V_NOTIF_COOL_ALL=$(settings get system notification_cooldown_all 2>/dev/null | tr -d '\r\n')
-        if [ -z "$V_NOTIF_COOL_ALL" ] || [ "$V_NOTIF_COOL_ALL" = "null" ]; then
-            V_NOTIF_COOL_ALL=$(settings get global notification_cooldown_all 2>/dev/null | tr -d '\r\n')
-        fi
-        V_NOTIF_COOL_VIB=$(settings get system notification_cooldown_vibrate_unlocked 2>/dev/null | tr -d '\r\n')
-        if [ -z "$V_NOTIF_COOL_VIB" ] || [ "$V_NOTIF_COOL_VIB" = "null" ]; then
-            V_NOTIF_COOL_VIB=$(settings get global notification_cooldown_vibrate_unlocked 2>/dev/null | tr -d '\r\n')
-        fi
-        V_MUTE_OFF_BODY=$(settings get global obtain_mute_when_off_body 2>/dev/null | tr -d '\r\n')
-        if [ -z "$V_MUTE_OFF_BODY" ] || [ "$V_MUTE_OFF_BODY" = "null" ]; then
-            V_MUTE_OFF_BODY=$(settings get system obtain_mute_when_off_body 2>/dev/null | tr -d '\r\n')
-        fi
-        return
+        V_NOTIF_COOL_EN_SYS=$(settings get system notification_cooldown_enabled 2>/dev/null | tr -d '\r\n')
+        V_NOTIF_COOL_ALL_SYS=$(settings get system notification_cooldown_all 2>/dev/null | tr -d '\r\n')
+        V_NOTIF_COOL_VIB_SYS=$(settings get system notification_cooldown_vibrate_unlocked 2>/dev/null | tr -d '\r\n')
+        V_MUTE_OFF_BODY_SYS=$(settings get system obtain_mute_when_off_body 2>/dev/null | tr -d '\r\n')
+    else
+        V_RNM_MUTE=$(printf '%s\n' "$_SYS" | grep "^random_note_mode_mute_time_interval_ms=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_RNM_SEQ_TIME=$(printf '%s\n' "$_SYS" | grep "^random_note_mode_sequence_time_interval_ms=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_RNM_SEQ_NUM=$(printf '%s\n' "$_SYS" | grep "^random_note_mode_sequence_sound_number=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_EN_SYS=$(printf '%s\n' "$_SYS" | grep "^notification_cooldown_enabled=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_ALL_SYS=$(printf '%s\n' "$_SYS" | grep "^notification_cooldown_all=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_VIB_SYS=$(printf '%s\n' "$_SYS" | grep "^notification_cooldown_vibrate_unlocked=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_MUTE_OFF_BODY_SYS=$(printf '%s\n' "$_SYS" | grep "^obtain_mute_when_off_body=" | head -n1 | cut -d= -f2- | tr -d '\r')
     fi
 
-    V_RNM_MUTE=$(printf '%s\n' "$_SYS" | grep "^random_note_mode_mute_time_interval_ms=" | head -n1 | cut -d= -f2- | tr -d '\r')
-    V_RNM_SEQ_TIME=$(printf '%s\n' "$_SYS" | grep "^random_note_mode_sequence_time_interval_ms=" | head -n1 | cut -d= -f2- | tr -d '\r')
-    V_RNM_SEQ_NUM=$(printf '%s\n' "$_SYS" | grep "^random_note_mode_sequence_sound_number=" | head -n1 | cut -d= -f2- | tr -d '\r')
+    if [ -z "$_GLOB" ]; then
+        V_NOTIF_COOL_EN_GLOB=$(settings get global notification_cooldown_enabled 2>/dev/null | tr -d '\r\n')
+        V_NOTIF_COOL_ALL_GLOB=$(settings get global notification_cooldown_all 2>/dev/null | tr -d '\r\n')
+        V_NOTIF_COOL_VIB_GLOB=$(settings get global notification_cooldown_vibrate_unlocked 2>/dev/null | tr -d '\r\n')
+        V_MUTE_OFF_BODY_GLOB=$(settings get global obtain_mute_when_off_body 2>/dev/null | tr -d '\r\n')
+    else
+        V_NOTIF_COOL_EN_GLOB=$(printf '%s\n' "$_GLOB" | grep "^notification_cooldown_enabled=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_ALL_GLOB=$(printf '%s\n' "$_GLOB" | grep "^notification_cooldown_all=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_VIB_GLOB=$(printf '%s\n' "$_GLOB" | grep "^notification_cooldown_vibrate_unlocked=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_MUTE_OFF_BODY_GLOB=$(printf '%s\n' "$_GLOB" | grep "^obtain_mute_when_off_body=" | head -n1 | cut -d= -f2- | tr -d '\r')
+    fi
 
-    V_NOTIF_COOL_EN=$(printf '%s\n' "$_SYS" | grep "^notification_cooldown_enabled=" | head -n1 | cut -d= -f2- | tr -d '\r')
+    V_NOTIF_COOL_EN="$V_NOTIF_COOL_EN_SYS"
     if [ -z "$V_NOTIF_COOL_EN" ] || [ "$V_NOTIF_COOL_EN" = "null" ]; then
-        V_NOTIF_COOL_EN=$(printf '%s\n' "$_GLOB" | grep "^notification_cooldown_enabled=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_EN="$V_NOTIF_COOL_EN_GLOB"
     fi
 
-    V_NOTIF_COOL_ALL=$(printf '%s\n' "$_SYS" | grep "^notification_cooldown_all=" | head -n1 | cut -d= -f2- | tr -d '\r')
+    V_NOTIF_COOL_ALL="$V_NOTIF_COOL_ALL_SYS"
     if [ -z "$V_NOTIF_COOL_ALL" ] || [ "$V_NOTIF_COOL_ALL" = "null" ]; then
-        V_NOTIF_COOL_ALL=$(printf '%s\n' "$_GLOB" | grep "^notification_cooldown_all=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_ALL="$V_NOTIF_COOL_ALL_GLOB"
     fi
 
-    V_NOTIF_COOL_VIB=$(printf '%s\n' "$_SYS" | grep "^notification_cooldown_vibrate_unlocked=" | head -n1 | cut -d= -f2- | tr -d '\r')
+    V_NOTIF_COOL_VIB="$V_NOTIF_COOL_VIB_SYS"
     if [ -z "$V_NOTIF_COOL_VIB" ] || [ "$V_NOTIF_COOL_VIB" = "null" ]; then
-        V_NOTIF_COOL_VIB=$(printf '%s\n' "$_GLOB" | grep "^notification_cooldown_vibrate_unlocked=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_NOTIF_COOL_VIB="$V_NOTIF_COOL_VIB_GLOB"
     fi
 
-    V_MUTE_OFF_BODY=$(printf '%s\n' "$_GLOB" | grep "^obtain_mute_when_off_body=" | head -n1 | cut -d= -f2- | tr -d '\r')
+    V_MUTE_OFF_BODY="$V_MUTE_OFF_BODY_GLOB"
     if [ -z "$V_MUTE_OFF_BODY" ] || [ "$V_MUTE_OFF_BODY" = "null" ]; then
-        V_MUTE_OFF_BODY=$(printf '%s\n' "$_SYS" | grep "^obtain_mute_when_off_body=" | head -n1 | cut -d= -f2- | tr -d '\r')
+        V_MUTE_OFF_BODY="$V_MUTE_OFF_BODY_SYS"
     fi
 }
 
@@ -482,10 +1083,16 @@ compute_sound_features() {
     [ "$V_RNM_MUTE" = "0" ] && [ "$V_RNM_SEQ_TIME" = "0" ] && [ "$V_RNM_SEQ_NUM" = "100" ] && FEAT_MIUI=true
 
     FEAT_A15=false
-    [ "$V_NOTIF_COOL_EN" = "0" ] && [ "$V_NOTIF_COOL_ALL" = "0" ] && [ "$V_NOTIF_COOL_VIB" = "0" ] && FEAT_A15=true
+    if { [ "$V_NOTIF_COOL_EN_SYS" = "0" ] || [ "$V_NOTIF_COOL_EN_GLOB" = "0" ]; } && \
+       { [ "$V_NOTIF_COOL_ALL_SYS" = "0" ] || [ "$V_NOTIF_COOL_ALL_GLOB" = "0" ]; } && \
+       { [ "$V_NOTIF_COOL_VIB_SYS" = "0" ] || [ "$V_NOTIF_COOL_VIB_GLOB" = "0" ]; }; then
+        FEAT_A15=true
+    fi
 
     FEAT_OFFBODY=false
-    [ "$V_MUTE_OFF_BODY" = "0" ] && FEAT_OFFBODY=true
+    if [ "$V_MUTE_OFF_BODY_GLOB" = "0" ] || [ "$V_MUTE_OFF_BODY_SYS" = "0" ]; then
+        FEAT_OFFBODY=true
+    fi
 
     SOUND_ACTIVE=false
     if [ "$FEAT_MIUI" = "true" ] && [ "$FEAT_A15" = "true" ] && [ "$FEAT_OFFBODY" = "true" ]; then
@@ -498,43 +1105,84 @@ compute_sound_features() {
 
 sync_sound_state() {
     compute_sound_features
-    TMP_STATE="$DATA_DIR/fcm_sound_state.json.tmp.$$"
+    get_current_pid
+    TMP_STATE="$DATA_DIR/fcm_sound_state.json.tmp.${_CUR_PID}"
     echo "{\"active\":$SOUND_ACTIVE}" > "$TMP_STATE" 2>/dev/null || true
     chmod 0644 "$TMP_STATE" 2>/dev/null || true
     chown system:system "$TMP_STATE" 2>/dev/null || true
     chcon u:object_r:system_data_file:s0 "$TMP_STATE" 2>/dev/null || true
-    mv -f "$TMP_STATE" "$SOUND_STATE_FILE" 2>/dev/null || true
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_STATE"
+    mv -f "$TMP_STATE" "$SOUND_STATE_FILE" 2>/dev/null || rm -f "$TMP_STATE" 2>/dev/null || true
 }
 
 get_b_val() {
     _key="$1"
     [ -f "$SOUND_BACKUP_FILE" ] || return 0
-    sed -n "s/.*\"$_key\":\"\([^\"]*\)\".*/\1/p" "$SOUND_BACKUP_FILE" 2>/dev/null
+    if grep -Fq "\"$_key\":" "$SOUND_BACKUP_FILE" 2>/dev/null; then
+        sed -n "s/.*\"$_key\":\"\([^\"]*\)\".*/\1/p" "$SOUND_BACKUP_FILE" 2>/dev/null
+        return 0
+    fi
+    # Legacy single-namespace backup fallback: only restore into each setting's
+    # primary namespace so we never leak values into the secondary namespace.
+    case "$_key" in
+        mute_off_body_glob)
+            _legacy="mute_off_body"
+            ;;
+        cooldown_en_sys|cooldown_all_sys|cooldown_vib_sys)
+            _legacy="${_key%_sys}"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    if grep -Fq "\"$_legacy\":" "$SOUND_BACKUP_FILE" 2>/dev/null; then
+        sed -n "s/.*\"$_legacy\":\"\([^\"]*\)\".*/\1/p" "$SOUND_BACKUP_FILE" 2>/dev/null
+    fi
+}
+
+create_sound_backup_locked() {
+    [ -f "$SOUND_BACKUP_FILE" ] && return 0
+
+    _cb_rc=0
+    read_sound_settings
+    get_current_pid
+    TMP_BACKUP="$DATA_DIR/fcm_sound_backup.json.tmp.${_CUR_PID}"
+    if printf '{"rnm_mute":"%s","rnm_seq_time":"%s","rnm_seq_num":"%s","cooldown_en":"%s","cooldown_en_sys":"%s","cooldown_en_glob":"%s","cooldown_all":"%s","cooldown_all_sys":"%s","cooldown_all_glob":"%s","cooldown_vib":"%s","cooldown_vib_sys":"%s","cooldown_vib_glob":"%s","mute_off_body":"%s","mute_off_body_sys":"%s","mute_off_body_glob":"%s"}\n' \
+        "$(json_escape "$V_RNM_MUTE")" "$(json_escape "$V_RNM_SEQ_TIME")" "$(json_escape "$V_RNM_SEQ_NUM")" \
+        "$(json_escape "$V_NOTIF_COOL_EN")" "$(json_escape "$V_NOTIF_COOL_EN_SYS")" "$(json_escape "$V_NOTIF_COOL_EN_GLOB")" \
+        "$(json_escape "$V_NOTIF_COOL_ALL")" "$(json_escape "$V_NOTIF_COOL_ALL_SYS")" "$(json_escape "$V_NOTIF_COOL_ALL_GLOB")" \
+        "$(json_escape "$V_NOTIF_COOL_VIB")" "$(json_escape "$V_NOTIF_COOL_VIB_SYS")" "$(json_escape "$V_NOTIF_COOL_VIB_GLOB")" \
+        "$(json_escape "$V_MUTE_OFF_BODY")" "$(json_escape "$V_MUTE_OFF_BODY_SYS")" "$(json_escape "$V_MUTE_OFF_BODY_GLOB")" > "$TMP_BACKUP" 2>/dev/null; then
+        chmod 0644 "$TMP_BACKUP" 2>/dev/null || true
+        chown system:system "$TMP_BACKUP" 2>/dev/null || true
+        chcon u:object_r:system_data_file:s0 "$TMP_BACKUP" 2>/dev/null || true
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_BACKUP"
+        if [ ! -f "$SOUND_BACKUP_FILE" ]; then
+            if ! mv -f "$TMP_BACKUP" "$SOUND_BACKUP_FILE" 2>/dev/null; then
+                rm -f "$TMP_BACKUP" 2>/dev/null || true
+                _cb_rc=1
+            fi
+        else
+            rm -f "$TMP_BACKUP" 2>/dev/null || true
+        fi
+    else
+        rm -f "$TMP_BACKUP" 2>/dev/null || true
+        _cb_rc=1
+    fi
+    return "$_cb_rc"
 }
 
 create_sound_backup_if_needed() {
     [ -f "$SOUND_BACKUP_FILE" ] && return 0
 
-    acquire_sound_lock || true
-
-    if [ ! -f "$SOUND_BACKUP_FILE" ]; then
-        read_sound_settings
-        TMP_BACKUP="$DATA_DIR/fcm_sound_backup.json.tmp.$$"
-        printf '{"rnm_mute":"%s","rnm_seq_time":"%s","rnm_seq_num":"%s","cooldown_en":"%s","cooldown_all":"%s","cooldown_vib":"%s","mute_off_body":"%s"}\n' \
-            "$(json_escape "$V_RNM_MUTE")" "$(json_escape "$V_RNM_SEQ_TIME")" "$(json_escape "$V_RNM_SEQ_NUM")" \
-            "$(json_escape "$V_NOTIF_COOL_EN")" "$(json_escape "$V_NOTIF_COOL_ALL")" "$(json_escape "$V_NOTIF_COOL_VIB")" \
-            "$(json_escape "$V_MUTE_OFF_BODY")" > "$TMP_BACKUP"
-        chmod 0644 "$TMP_BACKUP" 2>/dev/null || true
-        chown system:system "$TMP_BACKUP" 2>/dev/null || true
-        chcon u:object_r:system_data_file:s0 "$TMP_BACKUP" 2>/dev/null || true
-        if [ ! -f "$SOUND_BACKUP_FILE" ]; then
-            mv -f "$TMP_BACKUP" "$SOUND_BACKUP_FILE" 2>/dev/null || true
-        else
-            rm -f "$TMP_BACKUP" 2>/dev/null || true
-        fi
+    if ! acquire_sound_lock; then
+        return 1
     fi
 
+    _cb_rc=0
+    create_sound_backup_locked || _cb_rc=$?
     release_sound_lock
+    return "$_cb_rc"
 }
 
 put_setting() {
@@ -552,6 +1200,17 @@ put_setting() {
     return 0
 }
 
+put_dual_setting() {
+    _pds_ns1="$1"
+    _pds_ns2="$2"
+    _pds_key="$3"
+    _pds_val="$4"
+    _pds_ok=0
+    put_setting "$_pds_ns1" "$_pds_key" "$_pds_val" && _pds_ok=1
+    put_setting "$_pds_ns2" "$_pds_key" "$_pds_val" && _pds_ok=1
+    [ "$_pds_ok" -eq 1 ]
+}
+
 restore_setting() {
     _ns="$1"
     _key="$2"
@@ -565,6 +1224,7 @@ restore_setting() {
         if [ -n "$_cur" ] && [ "$_cur" != "null" ]; then
             return 1
         fi
+        return 0
     else
         if ! settings put "$_ns" "$_key" "$_val" >/dev/null 2>&1; then
             return 1
@@ -575,6 +1235,18 @@ restore_setting() {
         fi
     fi
     return 0
+}
+
+restore_dual_setting() {
+    _rds_ns1="$1"
+    _rds_ns2="$2"
+    _rds_key="$3"
+    _rds_v1="$4"
+    _rds_v2="$5"
+    _rds_rc=0
+    restore_setting "$_rds_ns1" "$_rds_key" "$_rds_v1" || _rds_rc=1
+    restore_setting "$_rds_ns2" "$_rds_key" "$_rds_v2" || _rds_rc=1
+    return "$_rds_rc"
 }
 
 CHANNEL_SYNC_CONF="$DATA_DIR/fcm_channel_sync.json"
@@ -601,21 +1273,19 @@ read_channel_sync_config() {
 }
 
 get_target_sync_packages() {
-    _mode="ALL"
+    _mode=$(read_wake_mode)
     _cfg_pkgs=""
     if [ -f "$CONF_FILE" ]; then
-        _mode=$(grep "^MODE=" "$CONF_FILE" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '\r\n ')
-        [ -z "$_mode" ] && _mode="ALL"
-        _cfg_pkgs=$(grep -v "^#" "$CONF_FILE" 2>/dev/null | grep -v "^MODE=" | grep -v "^$" | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
+        _cfg_pkgs=$(grep -v "^#" "$CONF_FILE" 2>/dev/null | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++')
     fi
 
     case "$_mode" in
         WHITELIST)
-            echo "$_cfg_pkgs"
+            [ -n "$_cfg_pkgs" ] && printf '%s\n' "$_cfg_pkgs"
             echo "com.google.android.gms"
             ;;
         BLACKLIST)
-            _user_pkgs=$(pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r')
+            _user_pkgs=$(pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')
             if [ -n "$_cfg_pkgs" ]; then
                 for _p in $_user_pkgs; do
                     if ! printf '%s\n' "$_cfg_pkgs" | grep -Fqx -- "$_p"; then
@@ -623,60 +1293,109 @@ get_target_sync_packages() {
                     fi
                 done
             else
-                echo "$_user_pkgs"
+                [ -n "$_user_pkgs" ] && printf '%s\n' "$_user_pkgs"
             fi
             echo "com.google.android.gms"
             ;;
         ALL|*)
-            pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r'
+            pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$'
             echo "com.google.android.gms"
             ;;
-    esac
+    esac | awk 'NF && !seen[$0]++'
 }
 
 sync_notification_channels() {
+    _snc_force="${1:-false}"
     read_channel_sync_config
+    _SYNC_SKIPPED=0
+    _SYNC_BUSY=0
+    _TOTAL_CH=0
+    _NEW_CH=0
+
+    if [ "$SYNC_SOUND" = "false" ] && [ "$SYNC_VIB" = "false" ] && [ "$SYNC_LOCK" = "false" ] && [ "$SYNC_FLOAT" = "false" ]; then
+        _SYNC_SKIPPED=1
+        return 0
+    fi
 
     _sync_locked=0
-    if command -v acquire_file_lock >/dev/null 2>&1; then
-        if ! acquire_file_lock "${DATA_DIR}/fcm_sync.lock" 30; then
-            _TOTAL_CH=0
-            _NEW_CH=0
-            return 0
-        fi
-        _sync_locked=1
+    if ! acquire_local_lock "${DATA_DIR}/fcm_sync.lock" 30; then
+        _SYNC_BUSY=1
+        return 2
+    fi
+    _sync_locked=1
+
+    _FORCE_FLAG=0
+    if [ "$_snc_force" = "true" ]; then
+        _FORCE_FLAG=1
+        rm -f "$SYNCED_CACHE_FILE" 2>/dev/null || true
+    fi
+
+    _DO_APP=0
+    _WANT_SOUND=0
+    _WANT_VIB=0
+    _WANT_LOCK=0
+    _WANT_FLOAT=0
+    [ "$SYNC_SOUND" = "true" ] && _WANT_SOUND=1
+    [ "$SYNC_VIB" = "true" ] && _WANT_VIB=1
+    [ "$SYNC_LOCK" = "true" ] && _WANT_LOCK=1
+    [ "$SYNC_FLOAT" = "true" ] && _WANT_FLOAT=1
+    if [ "$_WANT_SOUND" -eq 1 ] || [ "$_WANT_VIB" -eq 1 ] || [ "$_WANT_LOCK" -eq 1 ]; then
+        _DO_APP=1
     fi
 
     _TARGET_PKGS=$(get_target_sync_packages | tr '\n' ' ')
-    _XML="/data/user_de/0/com.android.systemui/shared_prefs/app_notification.xml"
-    [ -f "$_XML" ] || _XML="/data/user/0/com.android.systemui/shared_prefs/app_notification.xml"
-    [ -f "$_XML" ] || _XML=""
+    _XML=""
+    if [ "$_FORCE_FLAG" -eq 0 ]; then
+        _XML="/data/user_de/0/com.android.systemui/shared_prefs/app_notification.xml"
+        [ -f "$_XML" ] || _XML="/data/user/0/com.android.systemui/shared_prefs/app_notification.xml"
+        [ -f "$_XML" ] || _XML=""
+    fi
 
-    _STATS_FILE="$DATA_DIR/fcm_sync_stats.tmp.$$"
+    get_current_pid
+    _STATS_FILE="$DATA_DIR/fcm_sync_stats.tmp.${_CUR_PID}"
+    _OK_FILE="$DATA_DIR/fcm_sync_ok.tmp.${_CUR_PID}"
     _SYNC_CACHE="$SYNCED_CACHE_FILE"
-    trap 'rm -f "$_STATS_FILE" 2>/dev/null || true; [ "${_sync_locked:-0}" -eq 1 ] && command -v release_file_lock >/dev/null 2>&1 && release_file_lock "${DATA_DIR}/fcm_sync.lock"' EXIT INT TERM
+    rm -f "$_STATS_FILE" "$_OK_FILE" 2>/dev/null || true
+    trap 'rm -f "$_STATS_FILE" "$_OK_FILE" 2>/dev/null || true; [ "${_sync_locked:-0}" -eq 1 ] && release_local_lock "${DATA_DIR}/fcm_sync.lock"' EXIT INT TERM
 
-    dumpsys notification --noredact 2>/dev/null | awk -v xml="$_XML" -v cache="$_SYNC_CACHE" -v upkgs="$_TARGET_PKGS" -v stats="$_STATS_FILE" '
+    _HAS_NICE=0
+    command -v nice >/dev/null 2>&1 && _HAS_NICE=1
+
+    dumpsys notification --noredact 2>/dev/null | awk \
+      -v xml="$_XML" -v cache="$_SYNC_CACHE" -v upkgs="$_TARGET_PKGS" -v stats="$_STATS_FILE" \
+      -v do_app="$_DO_APP" -v force="$_FORCE_FLAG" \
+      -v want_sound="$_WANT_SOUND" -v want_vib="$_WANT_VIB" -v want_lock="$_WANT_LOCK" -v want_float="$_WANT_FLOAT" '
       BEGIN {
         total_ch = 0;
         new_ch = 0;
         split(upkgs, uarr, " ");
         for (i in uarr) if (uarr[i] != "") allowed[uarr[i]] = 1;
-        if (xml != "") {
+        if (force != 1 && xml != "") {
           while ((getline line < xml) > 0) {
-            if (match(line, /name="([^"]+)"/)) {
-              n = substr(line, RSTART+6, RLENGTH-7);
-              existing[n] = 1;
-              sub(/_(canSound|sound|canVibrate|vibrate|canShowOnKeyguard|showOnKeyguard|canShowFloat|float)$/, "", n);
-              existing[n] = 1;
+            if (index(line, "value=\"true\"") == 0) continue;
+            if (match(line, /name="[^"]+"/)) {
+              n = substr(line, RSTART + 6, RLENGTH - 7);
+              if (n ~ /_(canSound|sound)$/) {
+                base = n; sub(/_(canSound|sound)$/, "", base);
+                xml_sound[base] = 1;
+              } else if (n ~ /_(canVibrate|vibrate)$/) {
+                base = n; sub(/_(canVibrate|vibrate)$/, "", base);
+                xml_vib[base] = 1;
+              } else if (n ~ /_(canShowOnKeyguard|showOnKeyguard|keyguard)$/) {
+                base = n; sub(/_(canShowOnKeyguard|showOnKeyguard|keyguard)$/, "", base);
+                xml_lock[base] = 1;
+              } else if (n ~ /_(canShowFloat|float)$/) {
+                base = n; sub(/_(canShowFloat|float)$/, "", base);
+                xml_float[base] = 1;
+              }
             }
           }
           close(xml);
         }
-        if (cache != "") {
+        if (force != 1 && cache != "") {
           while ((getline line < cache) > 0) {
             gsub(/[\r\n]/, "", line);
-            if (line != "") existing[line] = 1;
+            if (line != "") cached[line] = 1;
           }
           close(cache);
         }
@@ -688,12 +1407,22 @@ sync_notification_channels() {
         sub(/^ *AppSettings: /, "");
         split($0, a, " ");
         pkg = a[1];
-        if ((pkg in allowed)) {
-          if (!(pkg in existing) && !(pkg "_sound" in existing) && !(pkg "_canSound" in existing)) {
-            print pkg "\t_app_";
-            existing[pkg] = 1;
-            existing[pkg "_sound"] = 1;
-            new_ch++;
+        if (do_app == 1 && (pkg in allowed)) {
+          if (!(pkg in seen_app)) {
+            seen_app[pkg] = 1;
+            total_ch++;
+            need = 0;
+            if (force == 1) {
+              need = 1;
+            } else if (!(pkg in cached)) {
+              if (want_sound == 1 && !(pkg in xml_sound)) need = 1;
+              if (want_vib == 1 && !(pkg in xml_vib)) need = 1;
+              if (want_lock == 1 && !(pkg in xml_lock)) need = 1;
+            }
+            if (need == 1) {
+              print pkg "\t_app_";
+              new_ch++;
+            }
           }
         }
       }
@@ -706,14 +1435,24 @@ sync_notification_channels() {
           gsub(/\047/, "", id);
         }
         if ((pkg in allowed) && id != "") {
-          total_ch++;
           k1 = pkg ":" id;
           k2 = pkg "_" id;
-          if (!(k1 in existing) && !(k2 in existing) && !(k1 "_sound" in existing) && !(k2 "_sound" in existing) && !(k1 "_canSound" in existing)) {
-            print pkg "\t" id;
-            existing[k1] = 1;
-            existing[k2] = 1;
-            new_ch++;
+          if (!(k1 in seen_ch)) {
+            seen_ch[k1] = 1;
+            total_ch++;
+            need = 0;
+            if (force == 1) {
+              need = 1;
+            } else if (!(k1 in cached)) {
+              if (want_sound == 1 && !(k1 in xml_sound) && !(k2 in xml_sound)) need = 1;
+              if (want_vib == 1 && !(k1 in xml_vib) && !(k2 in xml_vib)) need = 1;
+              if (want_lock == 1 && !(k1 in xml_lock) && !(k2 in xml_lock)) need = 1;
+              if (want_float == 1 && !(k1 in xml_float) && !(k2 in xml_float)) need = 1;
+            }
+            if (need == 1) {
+              print pkg "\t" id;
+              new_ch++;
+            }
           }
         }
       }
@@ -729,20 +1468,79 @@ sync_notification_channels() {
     while IFS="$_TAB" read -r pkg ch; do
       if [ "$ch" = "_app_" ]; then
         (
-          [ "$SYNC_SOUND" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra canSound:b:true >/dev/null 2>&1
-          [ "$SYNC_VIB" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra canVibrate:b:true >/dev/null 2>&1
-          [ "$SYNC_LOCK" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra canShowOnKeyguard:b:true >/dev/null 2>&1
-          append_synced_cache "$pkg"
+          _attempted=0
+          _failed=0
+          if [ "$SYNC_SOUND" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra canSound:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra canSound:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$SYNC_VIB" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra canVibrate:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra canVibrate:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$SYNC_LOCK" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra canShowOnKeyguard:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra canShowOnKeyguard:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$_attempted" -gt 0 ] && [ "$_failed" -eq 0 ]; then
+            append_synced_cache "$pkg"
+            printf '1\n' >> "$_OK_FILE" 2>/dev/null || true
+          fi
         ) &
         _n=$((_n + 1))
       elif [ -n "$ch" ]; then
         escaped_ch=$(printf '%s' "$ch" | sed 's/:/\\:/g')
         (
-          [ "$SYNC_SOUND" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canSound:b:true >/dev/null 2>&1
-          [ "$SYNC_VIB" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canVibrate:b:true >/dev/null 2>&1
-          [ "$SYNC_LOCK" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowOnKeyguard:b:true >/dev/null 2>&1
-          [ "$SYNC_FLOAT" = "true" ] && nice -n 15 content call --uri content://statusbar.notification --method setFloat --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowFloat:b:true >/dev/null 2>&1
-          append_synced_cache "${pkg}:${ch}"
+          _attempted=0
+          _failed=0
+          if [ "$SYNC_SOUND" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canSound:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setSound --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canSound:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$SYNC_VIB" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canVibrate:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setVibrate --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canVibrate:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$SYNC_LOCK" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowOnKeyguard:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setShowOnKeyguard --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowOnKeyguard:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$SYNC_FLOAT" = "true" ]; then
+            _attempted=$((_attempted + 1))
+            if [ "$_HAS_NICE" -eq 1 ]; then
+              content_call_ok nice -n 15 content call --uri content://statusbar.notification --method setFloat --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowFloat:b:true || _failed=$((_failed + 1))
+            else
+              content_call_ok content call --uri content://statusbar.notification --method setFloat --extra package:s:"$pkg" --extra "channel_id:s:$escaped_ch" --extra canShowFloat:b:true || _failed=$((_failed + 1))
+            fi
+          fi
+          if [ "$_attempted" -gt 0 ] && [ "$_failed" -eq 0 ]; then
+            append_synced_cache "${pkg}:${ch}"
+            printf '1\n' >> "$_OK_FILE" 2>/dev/null || true
+          fi
         ) &
         _n=$((_n + 1))
       fi
@@ -756,13 +1554,18 @@ sync_notification_channels() {
     _TOTAL_CH=0
     _NEW_CH=0
     if [ -f "$_STATS_FILE" ]; then
-      read -r _TOTAL_CH _NEW_CH < "$_STATS_FILE"
+      read -r _TOTAL_CH _ATTEMPTED_CH < "$_STATS_FILE"
       rm -f "$_STATS_FILE" 2>/dev/null || true
+    fi
+    if [ -f "$_OK_FILE" ]; then
+      _NEW_CH=$(wc -l < "$_OK_FILE" 2>/dev/null | tr -cd '0-9')
+      rm -f "$_OK_FILE" 2>/dev/null || true
     fi
     [ -z "$_TOTAL_CH" ] && _TOTAL_CH=0
     [ -z "$_NEW_CH" ] && _NEW_CH=0
-    if [ "$_sync_locked" -eq 1 ] && command -v release_file_lock >/dev/null 2>&1; then
-        release_file_lock "${DATA_DIR}/fcm_sync.lock"
+    [ "$_NEW_CH" -gt "$_TOTAL_CH" ] && _NEW_CH="$_TOTAL_CH"
+    if [ "$_sync_locked" -eq 1 ]; then
+        release_local_lock "${DATA_DIR}/fcm_sync.lock"
         _sync_locked=0
     fi
     trap - EXIT INT TERM
@@ -770,30 +1573,38 @@ sync_notification_channels() {
 
 # Ensure config file exists with proper permissions
 if [ ! -f "$CONF_FILE" ]; then
-    cat <<'EOF' > "$CONF_FILE"
+    get_current_pid
+    _init_conf="$CONF_FILE.tmp.${_CUR_PID}"
+    cat <<'EOF' > "$_init_conf"
 # HyperOS FCM Dynamic Wake Filter Configuration
 # Modes: MODE=ALL | MODE=WHITELIST | MODE=BLACKLIST
 MODE=ALL
 EOF
+    chmod 0644 "$_init_conf" 2>/dev/null || true
+    chown system:system "$_init_conf" 2>/dev/null || true
+    chcon u:object_r:system_data_file:s0 "$_init_conf" 2>/dev/null || true
+    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$_init_conf"
+    if [ ! -f "$CONF_FILE" ]; then
+        mv -f "$_init_conf" "$CONF_FILE" 2>/dev/null || rm -f "$_init_conf" 2>/dev/null || true
+    else
+        rm -f "$_init_conf" 2>/dev/null || true
+    fi
     chmod 0644 "$CONF_FILE" 2>/dev/null || true
     chown system:system "$CONF_FILE" 2>/dev/null || true
     chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null || true
 fi
 
+HAS_ARG2=0
+[ "$#" -ge 2 ] && HAS_ARG2=1
 ACTION="${1:-status}"
 
 case "$ACTION" in
     status|load_status|get_status)
-        MODE="ALL"
+        MODE=$(read_wake_mode)
         PACKAGES=""
         if [ -f "$CONF_FILE" ]; then
-            MODE_LINE=$(grep "^MODE=" "$CONF_FILE" | head -n1 | cut -d= -f2 | tr -d '\r\n ' | tr '[:lower:]' '[:upper:]')
-            case "$MODE_LINE" in
-                ALL|WHITELIST|BLACKLIST) MODE="$MODE_LINE" ;;
-            esac
-            
             # Read non-comment, non-empty, non-config valid package lines as JSON array
-            PACKAGES=$(grep -v "^#" "$CONF_FILE" | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$' | awk 'BEGIN{first=1; printf "["}{if(!first) printf ","; printf "\"%s\"", $0; first=0}END{printf "]"}')
+            PACKAGES=$(grep -v "^#" "$CONF_FILE" | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++' | awk 'BEGIN{first=1; printf "["}{if(!first) printf ","; printf "\"%s\"", $0; first=0}END{printf "]"}')
         fi
         [ -z "$PACKAGES" ] && PACKAGES="[]"
 
@@ -802,7 +1613,7 @@ case "$ACTION" in
         [ -z "$PRESTART" ] && PRESTART="true"
 
         # List user packages (third party)
-        USER_PKGS=$(pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$' | sort | awk 'BEGIN{first=1; printf "["}{if(!first) printf ","; printf "\"%s\"", $0; first=0}END{printf "]"}')
+        USER_PKGS=$(pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | sort -u | awk 'BEGIN{first=1; printf "["}{if(!first) printf ","; printf "\"%s\"", $0; first=0}END{printf "]"}')
         [ -z "$USER_PKGS" ] && USER_PKGS="[]"
 
         compute_sound_features
@@ -811,23 +1622,26 @@ case "$ACTION" in
         read_pk_boot_config
 
         # GMS Parity indicators
-        PK_GMS_CTRL=$(read_pk_gms_control)
-        if [ -z "$PK_GMS_CTRL" ]; then
-            _IS_GLOBAL=$(getprop ro.product.mod_device 2>/dev/null | grep -i 'global' || getprop ro.miui.customized.region 2>/dev/null | grep -i 'global' || getprop ro.build.characteristics 2>/dev/null | grep -i 'global')
-            if [ -n "$_IS_GLOBAL" ]; then
-                PK_GMS_CTRL="global_na"
-            else
-                PK_GMS_CTRL="unknown"
-            fi
-        fi
+        PK_GMS_CTRL=$(read_pk_gms_control_effective)
 
         PATCH_REPORT_JSON=$(read_json_file_or_null "$MODDIR/patch_report.json")
 
+        V5_ACTIVE=false
+        V7_ACTIVE=false
+        V14_ACTIVE=false
         V18_ACTIVE=false
         V20_ACTIVE=false
         V21_ACTIVE=false
+        UNFOLD_BACKEND="none"
         _MIUI_JAR=""
         if [ ! -f "$MODDIR/repatch_pending" ] && [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; then
+            if [ "$PATCH_REPORT_JSON" != "null" ]; then
+                if [ ! -f /system/framework/services.jar ] || grep -aFm1 -q "FcmWakeFilter" /system/framework/services.jar 2>/dev/null; then
+                    patch_report_vector_pass "v5" && V5_ACTIVE=true
+                    patch_report_vector_pass "v7" && V7_ACTIVE=true
+                    patch_report_vector_pass "v14" && V14_ACTIVE=true
+                fi
+            fi
             if command -v live_miui_services >/dev/null 2>&1; then
                 _MIUI_JAR="$(live_miui_services)"
             else
@@ -839,11 +1653,28 @@ case "$ACTION" in
                 if [ "$PATCH_REPORT_JSON" != "null" ]; then
                     patch_report_vector_pass "v18" && V18_ACTIVE=true
                     patch_report_vector_pass "v20" && V20_ACTIVE=true
-                    patch_report_vector_pass "v21" && V21_ACTIVE=true
+                    if patch_report_vector_pass "v21"; then
+                        V21_ACTIVE=true
+                        UNFOLD_BACKEND="framework"
+                    fi
                 else
                     jar_symbol_called "$_MIUI_JAR" "shouldBypassFullScreenIntent" && V18_ACTIVE=true
                     jar_symbol_called "$_MIUI_JAR" "shouldKeepNotificationsOnClean" && V20_ACTIVE=true
-                    jar_symbol_called "$_MIUI_JAR" "shouldPreventFold" && V21_ACTIVE=true
+                    if jar_symbol_called "$_MIUI_JAR" "shouldPreventFold"; then
+                        V21_ACTIVE=true
+                        UNFOLD_BACKEND="framework"
+                    fi
+                fi
+            fi
+            if [ "$V21_ACTIVE" != "true" ]; then
+                if command -v probe_unfold_provider >/dev/null 2>&1; then
+                    if probe_unfold_provider >/dev/null 2>&1; then
+                        UNFOLD_BACKEND="systemui"
+                        V21_ACTIVE=true
+                    fi
+                elif content call --uri content://statusbar.notification --method getFoldImportance --extra package:s:android 2>/dev/null | grep -Fq 'foldImportance='; then
+                    UNFOLD_BACKEND="systemui"
+                    V21_ACTIVE=true
                 fi
             fi
         fi
@@ -854,16 +1685,22 @@ case "$ACTION" in
         read_unfold_config
         read_dual_users_json
 
-        printf '{"status":"ok","mode":"%s","packages":%s,"installed":%s,"prestart":"%s","sound_active":%s,"sound_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"channel_sync":{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s},"gms_parity":{"powerkeeper_gms_control":"%s","boot_apply":%s,"v18_active":%s},"fsi_packages":%s,"keep_mode":"%s","keep_packages":%s,"v20_active":%s,"wake_grace":%s,"unfold_mode":"%s","unfold_packages":%s,"v21_active":%s,"dual_users":%s,"patch_report":%s}\n' \
-            "$(json_escape "$MODE")" "$PACKAGES" "$USER_PKGS" "$(json_escape "$PRESTART")" "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY" "$SYNC_BOOT" "$SYNC_SOUND" "$SYNC_VIB" "$SYNC_LOCK" "$SYNC_FLOAT" "$ALERT_GROUP_FIX" "$ALERT_ANTI_MUTE_UPDATE" "$ALERT_UNTHROTTLE_ALERT" "$(json_escape "$PK_GMS_CTRL")" "$PK_GMS_BOOT" "$V18_ACTIVE" "$FSI_JSON" "$(json_escape "$KEEP_MODE")" "$KEEP_JSON" "$V20_ACTIVE" "$WAKE_GRACE" "$(json_escape "$UNFOLD_MODE")" "$UNFOLD_JSON" "$V21_ACTIVE" "$DUAL_USERS_JSON" "$PATCH_REPORT_JSON"
+        printf '{"status":"ok","mode":"%s","packages":%s,"installed":%s,"prestart":"%s","sound_active":%s,"sound_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"channel_sync":{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s},"gms_parity":{"powerkeeper_gms_control":"%s","boot_apply":%s,"v18_active":%s},"fsi_packages":%s,"keep_mode":"%s","keep_packages":%s,"v20_active":%s,"wake_grace":%s,"unfold_mode":"%s","unfold_packages":%s,"v21_active":%s,"unfold_backend":"%s","v5_active":%s,"v7_active":%s,"v14_active":%s,"dual_users":%s,"patch_report":%s}\n' \
+            "$(json_escape "$MODE")" "$PACKAGES" "$USER_PKGS" "$(json_escape "$PRESTART")" "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY" "$SYNC_BOOT" "$SYNC_SOUND" "$SYNC_VIB" "$SYNC_LOCK" "$SYNC_FLOAT" "$ALERT_GROUP_FIX" "$ALERT_ANTI_MUTE_UPDATE" "$ALERT_UNTHROTTLE_ALERT" "$(json_escape "$PK_GMS_CTRL")" "$PK_GMS_BOOT" "$V18_ACTIVE" "$FSI_JSON" "$(json_escape "$KEEP_MODE")" "$KEEP_JSON" "$V20_ACTIVE" "$WAKE_GRACE" "$(json_escape "$UNFOLD_MODE")" "$UNFOLD_JSON" "$V21_ACTIVE" "$(json_escape "$UNFOLD_BACKEND")" "$V5_ACTIVE" "$V7_ACTIVE" "$V14_ACTIVE" "$DUAL_USERS_JSON" "$PATCH_REPORT_JSON"
         ;;
 
     stopped|capabilities)
         # Fetch User 0 stopped packages and FSI/lockscreen capable packages in a single dumpsys package packages pass
-        DUMPSYS_OUT=$(dumpsys package packages 2>/dev/null | awk '
-          /^Package \[/ || /^  Package \[/ {
+        DUMPSYS_OUT=$(
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 15 dumpsys package packages 2>/dev/null
+          else
+            dumpsys package packages 2>/dev/null
+          fi | awk '
+          /^[[:space:]]*Package \[/ {
             p = $0; sub(/.*Package \[/, "", p); sub(/\].*/, "", p);
             gsub(/[^a-zA-Z0-9._-]/, "", p);
+            if (p !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) p = "";
             u = "";
             if (p != "") count++;
             next;
@@ -899,6 +1736,7 @@ case "$ACTION" in
             printf '%s\n' "$DUMPSYS_OUT"
         else
             echo '{"status":"error","message":"Failed to read package status"}'
+            exit 1
         fi
         ;;
 
@@ -906,19 +1744,70 @@ case "$ACTION" in
 
     save_config)
         read_json_payload "$2"
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
 
-        # Extract and validate mode
-        NEW_MODE=$(json_get_str "mode" | tr '[:lower:]' '[:upper:]')
-        case "$NEW_MODE" in
-            ALL|WHITELIST|BLACKLIST) ;;
-            *) NEW_MODE="ALL" ;;
-        esac
+        # Require at least one recognized configuration field so empty/unrelated objects never wipe config
+        if ! printf '%s' "$NORM_BODY" | grep -Eq '"(mode|packages|fsi_packages|keep_mode|keep_packages|wake_grace|unfold_mode|unfold_packages)":'; then
+            echo '{"status":"error","message":"Missing configuration fields"}'
+            exit 1
+        fi
 
-        # Extract and sanitize package list (only valid package names)
-        PKGS=$(json_get_pkg_array "packages")
+        # Reject non-array values for any provided *_packages field before mutating anything
+        for _arr_k in packages fsi_packages keep_packages unfold_packages; do
+            if json_has_key "$_arr_k" && ! json_has_array "$_arr_k"; then
+                printf '{"status":"error","message":"Invalid %s array"}\n' "$_arr_k"
+                exit 1
+            fi
+        done
 
-        _sc_locked=0
-        acquire_conf_lock && _sc_locked=1
+        # Validate wake_grace boolean type if provided
+        _SET_WG=""
+        if json_has_key "wake_grace"; then
+            _SET_WG=$(json_get_bool "wake_grace")
+            case "$_SET_WG" in
+                true|false) ;;
+                *) echo '{"status":"error","message":"Invalid wake_grace value"}'; exit 1 ;;
+            esac
+        fi
+
+        if ! acquire_conf_lock; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        fi
+        trap 'release_conf_lock' EXIT INT TERM
+
+        # Preserve saved mode and packages when omitted from payload
+        _CUR_MODE=$(read_wake_mode)
+        _CUR_PKGS=""
+        if [ -f "$CONF_FILE" ]; then
+            _CUR_PKGS=$(grep -v "^#" "$CONF_FILE" 2>/dev/null | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++')
+        fi
+
+        if json_has_key "mode"; then
+            NEW_MODE=$(json_get_str "mode" | tr -d ' \r\n' | tr 'a-z' 'A-Z')
+            case "$NEW_MODE" in
+                ALL|WHITELIST|BLACKLIST) ;;
+                SELECTED) NEW_MODE="WHITELIST" ;;
+                BLOCK) NEW_MODE="BLACKLIST" ;;
+                *)
+                    release_conf_lock
+                    trap - EXIT INT TERM
+                    echo '{"status":"error","message":"Invalid mode value"}'
+                    exit 1
+                    ;;
+            esac
+        else
+            NEW_MODE="$_CUR_MODE"
+        fi
+
+        if json_has_array "packages"; then
+            PKGS=$(json_get_pkg_array "packages")
+        else
+            PKGS="$_CUR_PKGS"
+        fi
 
         # Extract FSI packages (preserve saved list when key is omitted from payload)
         read_fsi_packages
@@ -930,9 +1819,10 @@ case "$ACTION" in
 
         # Keep-notifications policy (absent from older WebUI payloads: keep what is saved)
         read_keep_config
-        NEW_KEEP_MODE=$(json_get_str "keep_mode" | tr '[:lower:]' '[:upper:]')
+        NEW_KEEP_MODE=$(json_get_str "keep_mode" | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$NEW_KEEP_MODE" in
-            OFF|SELECTED|ALL) ;;
+            OFF|0) NEW_KEEP_MODE="OFF" ;;
+            SELECTED|ALL) ;;
             *) NEW_KEEP_MODE="$KEEP_MODE" ;;
         esac
         if json_has_array "keep_packages"; then
@@ -946,25 +1836,29 @@ case "$ACTION" in
         read_unfold_config
 
         # 15s post-wake grace (preserve saved value if absent from payload)
-        _SET_WG=$(json_get_bool "wake_grace")
         NEW_WAKE_GRACE="$WAKE_GRACE"
         [ "$_SET_WG" = "true" ] && NEW_WAKE_GRACE="true"
         [ "$_SET_WG" = "false" ] && NEW_WAKE_GRACE="false"
 
         # Vector 21 unfold policy (preserve saved values if absent from payload)
-        NEW_UNFOLD_MODE=$(json_get_str "unfold_mode" | tr '[:lower:]' '[:upper:]')
+        NEW_UNFOLD_MODE=$(json_get_str "unfold_mode" | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$NEW_UNFOLD_MODE" in
-            OFF|SELECTED|ALL) ;;
+            OFF|0) NEW_UNFOLD_MODE="OFF" ;;
+            SELECTED|1) NEW_UNFOLD_MODE="SELECTED" ;;
+            ALL|2) NEW_UNFOLD_MODE="ALL" ;;
             *) NEW_UNFOLD_MODE="$UNFOLD_MODE" ;;
         esac
+        UNFOLD_SKIPPED=""
         if json_has_array "unfold_packages"; then
             UNFOLD_NEW=$(json_get_pkg_array "unfold_packages")
+            filter_installed_unfold_pkgs
         else
             UNFOLD_NEW="$UNFOLD_PKGS"
         fi
 
         # Write to atomic temp file first
-        TMP_CONF="$CONF_FILE.tmp.$$"
+        get_current_pid
+        TMP_CONF="$CONF_FILE.tmp.${_CUR_PID}"
         {
             echo "# HyperOS FCM Dynamic Wake Filter Configuration"
             echo "# Modes: MODE=ALL | MODE=WHITELIST | MODE=BLACKLIST"
@@ -974,69 +1868,46 @@ case "$ACTION" in
             [ "$ALERT_UNTHROTTLE_ALERT" = "true" ] && echo "UNTHROTTLE_ALERT=1" || echo "UNTHROTTLE_ALERT=0"
             [ "$NEW_WAKE_GRACE" = "false" ] && echo "WAKE_GRACE=0" || echo "WAKE_GRACE=1"
             if [ -n "$FSI_NEW" ]; then
-                echo "$FSI_NEW" | while read -r _fpkg; do
+                for _fpkg in $FSI_NEW; do
                     [ -n "$_fpkg" ] && echo "FSI_PKG=$_fpkg"
                 done
             fi
             echo "KEEP_NOTIF=$NEW_KEEP_MODE"
             if [ -n "$KEEP_NEW" ]; then
-                echo "$KEEP_NEW" | while read -r _kpkg; do
+                for _kpkg in $KEEP_NEW; do
                     [ -n "$_kpkg" ] && echo "KEEP_PKG=$_kpkg"
                 done
             fi
             echo "UNFOLD_NOTIF=$NEW_UNFOLD_MODE"
             if [ -n "$UNFOLD_NEW" ]; then
-                echo "$UNFOLD_NEW" | while read -r _upkg; do
+                for _upkg in $UNFOLD_NEW; do
                     [ -n "$_upkg" ] && echo "UNFOLD_PKG=$_upkg"
                 done
             fi
             if [ -n "$PKGS" ]; then
-                echo "$PKGS"
+                printf '%s\n' "$PKGS"
             fi
         } > "$TMP_CONF"
 
         chmod 0644 "$TMP_CONF" 2>/dev/null || true
         chown system:system "$TMP_CONF" 2>/dev/null || true
         chcon u:object_r:system_data_file:s0 "$TMP_CONF" 2>/dev/null || true
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_CONF"
 
         if ! mv -f "$TMP_CONF" "$CONF_FILE" 2>/dev/null; then
             rm -f "$TMP_CONF" 2>/dev/null
-            [ "$_sc_locked" -eq 1 ] && release_conf_lock
+            release_conf_lock
+            trap - EXIT INT TERM
             echo '{"status":"error","message":"Failed to save configuration"}'
             exit 1
         fi
         chmod 0644 "$CONF_FILE" 2>/dev/null || true
         chown system:system "$CONF_FILE" 2>/dev/null || true
         chcon u:object_r:system_data_file:s0 "$CONF_FILE" 2>/dev/null || true
-        [ "$_sc_locked" -eq 1 ] && release_conf_lock
 
-        # Best-effort MIUI fold preference update for newly added/removed unfold packages (non-fatal, 0 overhead)
-        if [ "$NEW_UNFOLD_MODE" = "SELECTED" ]; then
-            if [ -n "$UNFOLD_NEW" ]; then
-                echo "$UNFOLD_NEW" | while read -r _upkg; do
-                    [ -z "$_upkg" ] && continue
-                    if [ -z "$UNFOLD_PKGS" ] || ! printf '%s\n' "$UNFOLD_PKGS" | grep -Fqx -- "$_upkg"; then
-                        content call --uri content://statusbar.notification --method setFold \
-                            --extra package:s:"$_upkg" --extra canFold:b:false >/dev/null 2>&1 || true
-                    fi
-                done
-            fi
-            if [ -n "$UNFOLD_PKGS" ]; then
-                echo "$UNFOLD_PKGS" | while read -r _upkg; do
-                    [ -z "$_upkg" ] && continue
-                    if [ -z "$UNFOLD_NEW" ] || ! printf '%s\n' "$UNFOLD_NEW" | grep -Fqx -- "$_upkg"; then
-                        content call --uri content://statusbar.notification --method setFold \
-                            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
-                    fi
-                done
-            fi
-        elif [ "$NEW_UNFOLD_MODE" = "OFF" ] && [ -n "$UNFOLD_PKGS" ]; then
-            echo "$UNFOLD_PKGS" | while read -r _upkg; do
-                [ -z "$_upkg" ] && continue
-                content call --uri content://statusbar.notification --method setFold \
-                    --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
-            done
-        fi
+        # Apply SystemUI Unimportant Notifications policy & FSI AppOps under conf lock
+        _unfold_rc=0
+        apply_unfold_policy_safe "$STOCK_CONF" "$UNFOLD_MODE" "$NEW_UNFOLD_MODE" "$UNFOLD_PKGS" "$UNFOLD_NEW" || _unfold_rc=$?
 
         # Dynamically apply/revoke FSI AppOps
         _OLD_FSI_SET="$FSI_PKGS"
@@ -1044,7 +1915,7 @@ case "$ACTION" in
 
         # Apply AppOps for newly added FSI packages
         if [ -n "$_NEW_FSI_SET" ] && command -v apply_fsi_appops >/dev/null 2>&1; then
-            echo "$_NEW_FSI_SET" | while read -r _fpkg; do
+            for _fpkg in $_NEW_FSI_SET; do
                 [ -z "$_fpkg" ] && continue
                 if [ -z "$_OLD_FSI_SET" ] || ! printf '%s\n' "$_OLD_FSI_SET" | grep -Fqx -- "$_fpkg"; then
                     apply_fsi_appops "$STOCK_CONF" "$_fpkg" >/dev/null 2>&1 || true
@@ -1054,7 +1925,7 @@ case "$ACTION" in
 
         # Revoke AppOps for removed FSI packages
         if [ -n "$_OLD_FSI_SET" ] && command -v restore_fsi_appops >/dev/null 2>&1; then
-            echo "$_OLD_FSI_SET" | while read -r _fpkg; do
+            for _fpkg in $_OLD_FSI_SET; do
                 [ -z "$_fpkg" ] && continue
                 if [ -z "$_NEW_FSI_SET" ] || ! printf '%s\n' "$_NEW_FSI_SET" | grep -Fqx -- "$_fpkg"; then
                     restore_fsi_appops "$STOCK_CONF" "$_fpkg" >/dev/null 2>&1 || true
@@ -1062,22 +1933,61 @@ case "$ACTION" in
             done
         fi
 
-        echo '{"status":"ok","message":"Configuration saved successfully"}'
+        release_conf_lock
+        trap - EXIT INT TERM
+
+        _save_warn=""
+        _unfold_applied=true
+        if [ "$_unfold_rc" -ne 0 ]; then
+            _unfold_applied=false
+            _save_warn="Failed to apply unfold policy"
+        fi
+        if [ -n "$UNFOLD_SKIPPED" ]; then
+            if [ -n "$_save_warn" ]; then
+                _save_warn="${_save_warn}; Skipped uninstalled unfold packages: ${UNFOLD_SKIPPED}"
+            else
+                _save_warn="Skipped uninstalled unfold packages: ${UNFOLD_SKIPPED}"
+            fi
+        fi
+        if [ -n "$_save_warn" ]; then
+            printf '{"status":"ok","message":"Configuration saved successfully","unfold_applied":%s,"warning":"%s"}\n' \
+                "$_unfold_applied" "$(json_escape "$_save_warn")"
+        else
+            echo '{"status":"ok","message":"Configuration saved successfully"}'
+        fi
         ;;
 
     set_wake_grace)
         read_json_payload "$2"
-        _SET_WG=$(json_get_bool "wake_grace")
-        if [ -z "$_SET_WG" ]; then
-            case "$RAW_BODY" in
-                true|1) _SET_WG="true" ;;
-                false|0) _SET_WG="false" ;;
-            esac
-        fi
+        _raw_trim=$(printf '%s' "$RAW_BODY" | tr -d ' \t\r\n')
+        _SET_WG=""
+        case "$_raw_trim" in
+            true|1) _SET_WG="true" ;;
+            false|0) _SET_WG="false" ;;
+            *)
+                if ! json_is_valid_object; then
+                    echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+                    exit 1
+                fi
+                _SET_WG=$(json_get_bool "wake_grace")
+                case "$_SET_WG" in
+                    true|false) ;;
+                    *)
+                        echo '{"status":"error","message":"Invalid or missing wake_grace value"}'
+                        exit 1
+                        ;;
+                esac
+                ;;
+        esac
         read_wake_grace_config
         [ "$_SET_WG" = "true" ] && WAKE_GRACE=true
         [ "$_SET_WG" = "false" ] && WAKE_GRACE=false
-        if ! write_wake_grace_config; then
+        _wg_rc=0
+        write_wake_grace_config || _wg_rc=$?
+        if [ "$_wg_rc" -eq 2 ]; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        elif [ "$_wg_rc" -ne 0 ]; then
             echo '{"status":"error","message":"Failed to save wake grace configuration"}'
             exit 1
         fi
@@ -1086,9 +1996,42 @@ case "$ACTION" in
 
     set_alert_fix)
         read_json_payload "$2"
-        _SET_GRP=$(json_get_bool "group_alert_fix")
-        _SET_MUTE=$(json_get_bool "anti_mute_update")
-        _SET_UALT=$(json_get_bool "unthrottle_alert")
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
+        _af_seen=0
+        _SET_GRP=""
+        _SET_MUTE=""
+        _SET_UALT=""
+        if json_has_key "group_alert_fix"; then
+            _af_seen=$((_af_seen + 1))
+            _SET_GRP=$(json_get_bool "group_alert_fix")
+            case "$_SET_GRP" in
+                true|false) ;;
+                *) echo '{"status":"error","message":"Invalid group_alert_fix value"}'; exit 1 ;;
+            esac
+        fi
+        if json_has_key "anti_mute_update"; then
+            _af_seen=$((_af_seen + 1))
+            _SET_MUTE=$(json_get_bool "anti_mute_update")
+            case "$_SET_MUTE" in
+                true|false) ;;
+                *) echo '{"status":"error","message":"Invalid anti_mute_update value"}'; exit 1 ;;
+            esac
+        fi
+        if json_has_key "unthrottle_alert"; then
+            _af_seen=$((_af_seen + 1))
+            _SET_UALT=$(json_get_bool "unthrottle_alert")
+            case "$_SET_UALT" in
+                true|false) ;;
+                *) echo '{"status":"error","message":"Invalid unthrottle_alert value"}'; exit 1 ;;
+            esac
+        fi
+        if [ "$_af_seen" -eq 0 ]; then
+            echo '{"status":"error","message":"Missing alert_fix fields"}'
+            exit 1
+        fi
 
         read_alert_fix_config
 
@@ -1099,7 +2042,12 @@ case "$ACTION" in
         [ "$_SET_UALT" = "true" ]  && ALERT_UNTHROTTLE_ALERT=true
         [ "$_SET_UALT" = "false" ] && ALERT_UNTHROTTLE_ALERT=false
 
-        if ! write_alert_fix_config; then
+        _af_rc=0
+        write_alert_fix_config || _af_rc=$?
+        if [ "$_af_rc" -eq 2 ]; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        elif [ "$_af_rc" -ne 0 ]; then
             echo '{"status":"error","message":"Failed to save alert fix configuration"}'
             exit 1
         fi
@@ -1109,9 +2057,22 @@ case "$ACTION" in
 
     set_prestart)
         read_json_payload "$2"
-        VAL=$(json_get_str "prestart")
-        [ "$VAL" = "false" ] && VAL="false" || VAL="true"
-        setprop persist.sys.miui.prestart "$VAL"
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
+        VAL=$(json_get_bool "prestart")
+        case "$VAL" in
+            true|false) ;;
+            *)
+                echo '{"status":"error","message":"Invalid or missing prestart value"}'
+                exit 1
+                ;;
+        esac
+        if ! setprop persist.sys.miui.prestart "$VAL" >/dev/null 2>&1; then
+            echo '{"status":"error","message":"Failed to set prestart property"}'
+            exit 1
+        fi
         printf '{"status":"ok","prestart":"%s"}\n' "$VAL"
         ;;
 
@@ -1148,9 +2109,14 @@ case "$ACTION" in
             REPATCH_OUT="RESULT=FAIL"
             REPATCH_STATUS=1
         fi
-        
-        printf '{"status":"ok","exit_code":%d,"output":"%s"}\n' \
-            "$REPATCH_STATUS" "$(json_escape "$REPATCH_OUT")"
+
+        if [ "$REPATCH_STATUS" -ne 0 ]; then
+            printf '{"status":"error","exit_code":%d,"output":"%s"}\n' \
+                "$REPATCH_STATUS" "$(json_escape "$REPATCH_OUT")"
+            exit 1
+        fi
+        printf '{"status":"ok","exit_code":0,"output":"%s"}\n' \
+            "$(json_escape "$REPATCH_OUT")"
         ;;
 
     reboot)
@@ -1160,12 +2126,16 @@ case "$ACTION" in
 
     test_push)
         read_json_payload "$2"
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
         TARGET_PKG=$(json_get_str "package")
 
-        # Strictly validate package name pattern
-        if [ -z "$TARGET_PKG" ] || ! echo "$TARGET_PKG" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
+        # Strictly validate package name pattern (reject leading '-' and multi-line/escaped control chars)
+        if ! is_valid_pkg_name_strict "$TARGET_PKG"; then
             echo '{"status":"error","message":"Valid target package required"}'
-            exit 0
+            exit 1
         fi
 
         # 1. Force-stop only User 0 so Dual Apps (User 999) are not killed or miscounted
@@ -1185,9 +2155,9 @@ case "$ACTION" in
         _U0_UID=$(pm list packages -U --user 0 "$TARGET_PKG" 2>/dev/null | awk -v p="$TARGET_PKG" '
             {
                 sub(/^package:/, "");
-                split($0, a, " ");
+                n = split($0, a, " ");
                 if (a[1] == p) {
-                    for (i = 2; i <= length(a); i++) {
+                    for (i = 2; i <= n; i++) {
                         if (a[i] ~ /^uid:/) {
                             u = a[i]; sub(/^uid:/, "", u); sub(/,.*/, "", u);
                             if (u ~ /^[0-9]+$/) { print u; exit; }
@@ -1197,21 +2167,45 @@ case "$ACTION" in
             }
         ')
         if [ -n "$_U0_UID" ]; then
-            _PS_MATCH=$(ps -A -o UID,NAME 2>/dev/null | awk -v u="$_U0_UID" -v p="$TARGET_PKG" '$1 == u && $2 == p { print $1; exit }')
-            if [ -n "$_PS_MATCH" ]; then
-                IS_RUNNING=true
-            else
-                # Fallback when Toybox ps formats USER as u0_aNNN instead of numeric UID
-                _APP_ID=$((_U0_UID % 100000))
-                if [ "$_APP_ID" -ge 10000 ]; then
-                    _U0_USER="u0_a$((_APP_ID - 10000))"
-                    _PS_MATCH=$(ps -A -o USER,NAME 2>/dev/null | awk -v u="$_U0_USER" -v p="$TARGET_PKG" '$1 == u && $2 == p { print $1; exit }')
-                    [ -n "$_PS_MATCH" ] && IS_RUNNING=true
+            # Prefer Android Toybox /system/bin/ps when present (BusyBox ASH_STANDALONE ps rejects -o UID)
+            _PS_BIN="ps"
+            [ -x /system/bin/ps ] && _PS_BIN="/system/bin/ps"
+            _PS_RC=0
+            _PS_OUT=$("$_PS_BIN" -A -o UID,NAME 2>/dev/null) || _PS_RC=$?
+            if [ "$_PS_RC" -eq 0 ] && [ -n "$_PS_OUT" ]; then
+                _PS_MATCH=$(printf '%s\n' "$_PS_OUT" | awk -v u="$_U0_UID" -v p="$TARGET_PKG" '$1 == u && ($2 == p || index($2, p ":") == 1) { print $1; exit }')
+                if [ -n "$_PS_MATCH" ]; then
+                    IS_RUNNING=true
+                else
+                    # Fallback when Toybox ps formats USER as u0_aNNN instead of numeric UID
+                    _APP_ID=$((_U0_UID % 100000))
+                    if [ "$_APP_ID" -ge 10000 ]; then
+                        _U0_USER="u0_a$((_APP_ID - 10000))"
+                        _PS_OUT2=$("$_PS_BIN" -A -o USER,NAME 2>/dev/null) || true
+                        _PS_MATCH=$(printf '%s\n' "$_PS_OUT2" | awk -v u="$_U0_USER" -v p="$TARGET_PKG" '$1 == u && ($2 == p || index($2, p ":") == 1) { print $1; exit }')
+                        [ -n "$_PS_MATCH" ] && IS_RUNNING=true
+                    fi
                 fi
+            else
+                # Direct /proc/[0-9]* inspection fallback when ps -A -o UID,NAME is unsupported
+                for _pdir in /proc/[0-9]*; do
+                    [ -r "$_pdir/status" ] && [ -r "$_pdir/cmdline" ] || continue
+                    _puid=$(awk '/^Uid:/ { print $2; exit }' "$_pdir/status" 2>/dev/null)
+                    [ "$_puid" = "$_U0_UID" ] || continue
+                    _pcmd=$(tr '\0' '\n' < "$_pdir/cmdline" 2>/dev/null | head -n1)
+                    case "$_pcmd" in
+                        "$TARGET_PKG"|"${TARGET_PKG}:"*)
+                            IS_RUNNING=true
+                            break
+                            ;;
+                    esac
+                done
             fi
         else
             PID=$(pidof "$TARGET_PKG" 2>/dev/null)
-            [ -n "$PID" ] && IS_RUNNING=true
+            if printf '%s' "$PID" | grep -Eq '^[[:space:]]*[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$'; then
+                IS_RUNNING=true
+            fi
         fi
 
         printf '{"status":"ok","package":"%s","latency_ms":%d,"running":%s,"woke_from_stopped":%s,"output":"%s"}\n' \
@@ -1231,6 +2225,10 @@ case "$ACTION" in
 
     set_sound_feature)
         read_json_payload "$2"
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
         FEAT=$(json_get_str "feature")
         VAL=$(json_get_bool "enabled")
 
@@ -1238,7 +2236,7 @@ case "$ACTION" in
             miui_cooldown|android15_cooldown|offbody_mute) ;;
             *)
                 echo '{"status":"error","message":"Unknown or missing sound feature"}'
-                exit 0
+                exit 1
                 ;;
         esac
 
@@ -1246,12 +2244,23 @@ case "$ACTION" in
             true|false) ;;
             *)
                 echo '{"status":"error","message":"Invalid or missing enabled value"}'
-                exit 0
+                exit 1
                 ;;
         esac
 
+        if ! acquire_sound_lock; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        fi
+        trap 'release_sound_lock' EXIT INT TERM
+
         if [ "$VAL" = "true" ]; then
-            create_sound_backup_if_needed
+            if ! create_sound_backup_locked; then
+                release_sound_lock
+                trap - EXIT INT TERM
+                echo '{"status":"error","message":"Failed to create sound backup"}'
+                exit 1
+            fi
         fi
 
         ERR=0
@@ -1261,7 +2270,7 @@ case "$ACTION" in
                     put_setting system random_note_mode_mute_time_interval_ms 0 || ERR=1
                     put_setting system random_note_mode_sequence_time_interval_ms 0 || ERR=1
                     put_setting system random_note_mode_sequence_sound_number 100 || ERR=1
-                else
+                elif [ -f "$SOUND_BACKUP_FILE" ]; then
                     restore_setting system random_note_mode_mute_time_interval_ms "$(get_b_val rnm_mute)" || ERR=1
                     restore_setting system random_note_mode_sequence_time_interval_ms "$(get_b_val rnm_seq_time)" || ERR=1
                     restore_setting system random_note_mode_sequence_sound_number "$(get_b_val rnm_seq_num)" || ERR=1
@@ -1269,37 +2278,39 @@ case "$ACTION" in
                 ;;
             android15_cooldown)
                 if [ "$VAL" = "true" ]; then
-                    put_setting system notification_cooldown_enabled 0 || ERR=1
-                    put_setting global notification_cooldown_enabled 0 || ERR=1
-                    put_setting system notification_cooldown_all 0 || ERR=1
-                    put_setting global notification_cooldown_all 0 || ERR=1
-                    put_setting system notification_cooldown_vibrate_unlocked 0 || ERR=1
-                    put_setting global notification_cooldown_vibrate_unlocked 0 || ERR=1
-                else
-                    restore_setting system notification_cooldown_enabled "$(get_b_val cooldown_en)" || ERR=1
-                    restore_setting global notification_cooldown_enabled "$(get_b_val cooldown_en)" || ERR=1
-                    restore_setting system notification_cooldown_all "$(get_b_val cooldown_all)" || ERR=1
-                    restore_setting global notification_cooldown_all "$(get_b_val cooldown_all)" || ERR=1
-                    restore_setting system notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib)" || ERR=1
-                    restore_setting global notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib)" || ERR=1
+                    put_dual_setting system global notification_cooldown_enabled 0 || ERR=1
+                    put_dual_setting system global notification_cooldown_all 0 || ERR=1
+                    put_dual_setting system global notification_cooldown_vibrate_unlocked 0 || ERR=1
+                elif [ -f "$SOUND_BACKUP_FILE" ]; then
+                    restore_dual_setting system global notification_cooldown_enabled "$(get_b_val cooldown_en_sys)" "$(get_b_val cooldown_en_glob)" || ERR=1
+                    restore_dual_setting system global notification_cooldown_all "$(get_b_val cooldown_all_sys)" "$(get_b_val cooldown_all_glob)" || ERR=1
+                    restore_dual_setting system global notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib_sys)" "$(get_b_val cooldown_vib_glob)" || ERR=1
                 fi
                 ;;
             offbody_mute)
                 if [ "$VAL" = "true" ]; then
-                    put_setting global obtain_mute_when_off_body 0 || ERR=1
-                    put_setting system obtain_mute_when_off_body 0 || ERR=1
-                else
-                    restore_setting global obtain_mute_when_off_body "$(get_b_val mute_off_body)" || ERR=1
-                    restore_setting system obtain_mute_when_off_body "$(get_b_val mute_off_body)" || ERR=1
+                    put_dual_setting global system obtain_mute_when_off_body 0 || ERR=1
+                elif [ -f "$SOUND_BACKUP_FILE" ]; then
+                    restore_dual_setting global system obtain_mute_when_off_body "$(get_b_val mute_off_body_glob)" "$(get_b_val mute_off_body_sys)" || ERR=1
                 fi
                 ;;
         esac
 
         sync_sound_state
+        _SF_ERR_MSG="Failed to update sound feature"
+        if [ "$VAL" = "false" ] && [ "$ERR" -eq 0 ]; then
+            case "$FEAT" in
+                miui_cooldown)      [ "$FEAT_MIUI" = "true" ] && { ERR=1; _SF_ERR_MSG="No sound backup available to disable active feature"; } ;;
+                android15_cooldown) [ "$FEAT_A15" = "true" ] && { ERR=1; _SF_ERR_MSG="No sound backup available to disable active feature"; } ;;
+                offbody_mute)       [ "$FEAT_OFFBODY" = "true" ] && { ERR=1; _SF_ERR_MSG="No sound backup available to disable active feature"; } ;;
+            esac
+        fi
+        release_sound_lock
+        trap - EXIT INT TERM
 
         if [ "$ERR" -ne 0 ]; then
-            printf '{"status":"error","message":"Failed to update sound feature","active":%s,"has_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s}}\n' \
-                "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY"
+            printf '{"status":"error","message":"%s","active":%s,"has_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s}}\n' \
+                "$(json_escape "$_SF_ERR_MSG")" "$SOUND_ACTIVE" "$SOUND_BACKUP" "$FEAT_MIUI" "$FEAT_A15" "$FEAT_OFFBODY"
             exit 1
         fi
 
@@ -1308,20 +2319,27 @@ case "$ACTION" in
         ;;
 
     apply_sound_fix)
-        create_sound_backup_if_needed
+        if ! acquire_sound_lock; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        fi
+        trap 'release_sound_lock' EXIT INT TERM
+
+        if ! create_sound_backup_locked; then
+            release_sound_lock
+            trap - EXIT INT TERM
+            echo '{"status":"error","message":"Failed to create sound backup"}'
+            exit 1
+        fi
 
         ERR=0
         put_setting system random_note_mode_mute_time_interval_ms 0 || ERR=1
         put_setting system random_note_mode_sequence_time_interval_ms 0 || ERR=1
         put_setting system random_note_mode_sequence_sound_number 100 || ERR=1
-        put_setting system notification_cooldown_enabled 0 || ERR=1
-        put_setting global notification_cooldown_enabled 0 || ERR=1
-        put_setting system notification_cooldown_all 0 || ERR=1
-        put_setting global notification_cooldown_all 0 || ERR=1
-        put_setting system notification_cooldown_vibrate_unlocked 0 || ERR=1
-        put_setting global notification_cooldown_vibrate_unlocked 0 || ERR=1
-        put_setting global obtain_mute_when_off_body 0 || ERR=1
-        put_setting system obtain_mute_when_off_body 0 || ERR=1
+        put_dual_setting system global notification_cooldown_enabled 0 || ERR=1
+        put_dual_setting system global notification_cooldown_all 0 || ERR=1
+        put_dual_setting system global notification_cooldown_vibrate_unlocked 0 || ERR=1
+        put_dual_setting global system obtain_mute_when_off_body 0 || ERR=1
 
         ALERT_GROUP_FIX=true
         ALERT_ANTI_MUTE_UPDATE=true
@@ -1329,7 +2347,14 @@ case "$ACTION" in
         write_alert_fix_config || ERR=1
 
         sync_sound_state
-        ( sync_notification_channels ) </dev/null >/dev/null 2>&1 &
+        release_sound_lock
+        trap - EXIT INT TERM
+
+        if [ -r "$0" ]; then
+            sh "$0" sync_channels '{"force":false}' </dev/null >/dev/null 2>&1 &
+        else
+            ( sync_notification_channels "false" ) </dev/null >/dev/null 2>&1 &
+        fi
 
         if [ "$ERR" -ne 0 ]; then
             printf '{"status":"error","message":"Failed to apply all sound anti-mute settings","active":%s,"has_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s}}\n' \
@@ -1344,8 +2369,14 @@ case "$ACTION" in
     boot_sync)
         read_channel_sync_config
         if [ "$SYNC_BOOT" = "true" ]; then
-            sync_notification_channels
-            printf '{"status":"ok","message":"Boot channel sync completed","total":%d,"synced":%d}\n' "$_TOTAL_CH" "$_NEW_CH"
+            sync_notification_channels "false"
+            if [ "$_SYNC_BUSY" -eq 1 ]; then
+                echo '{"status":"busy","message":"Channel sync already in progress"}'
+            elif [ "$_SYNC_SKIPPED" -eq 1 ]; then
+                echo '{"status":"ok","synced":0,"total":0,"skipped":true}'
+            else
+                printf '{"status":"ok","message":"Boot channel sync completed","total":%d,"synced":%d}\n' "$_TOTAL_CH" "$_NEW_CH"
+            fi
         else
             printf '{"status":"skipped","message":"Boot channel sync disabled by user"}\n'
         fi
@@ -1353,62 +2384,123 @@ case "$ACTION" in
 
     sync_channels|run_channel_sync)
         read_json_payload "$2"
-        _CS_FORCE=$(json_get_bool "force")
-        # Clear synced cache on explicit force or legacy no-arg manual sync; preserve cache when force=false
-        if [ "$_CS_FORCE" != "false" ]; then
-            rm -f "$SYNCED_CACHE_FILE" 2>/dev/null || true
+        _raw_trim=$(printf '%s' "$RAW_BODY" | tr -d ' \t\r\n')
+        _CS_FORCE="true"
+        if [ -n "$_raw_trim" ]; then
+            if ! json_is_valid_object; then
+                echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+                exit 1
+            fi
+            if json_has_key "force"; then
+                _CS_FORCE=$(json_get_bool "force")
+                case "$_CS_FORCE" in
+                    true|false) ;;
+                    *)
+                        echo '{"status":"error","message":"Invalid force value"}'
+                        exit 1
+                        ;;
+                esac
+            fi
         fi
-        sync_notification_channels
-        printf '{"status":"ok","message":"Channels synced successfully","total":%d,"synced":%d}\n' "$_TOTAL_CH" "$_NEW_CH"
+        sync_notification_channels "$_CS_FORCE"
+        if [ "$_SYNC_BUSY" -eq 1 ]; then
+            echo '{"status":"busy","message":"Channel sync already in progress"}'
+        elif [ "$_SYNC_SKIPPED" -eq 1 ]; then
+            echo '{"status":"ok","synced":0,"total":0,"skipped":true}'
+        else
+            printf '{"status":"ok","message":"Channels synced successfully","total":%d,"synced":%d}\n' "$_TOTAL_CH" "$_NEW_CH"
+        fi
         ;;
 
     set_pk_gms|toggle_pk_gms)
         _target="$2"
-        if [ -z "$_target" ] || [ "$_target" = "toggle" ]; then
-            _curr=$(read_pk_gms_control)
-            if [ "$_curr" = "false" ]; then
-                _target="true"
-            else
-                _target="false"
-            fi
-        fi
+        case "$_target" in
+            ""|toggle)
+                _curr=$(read_pk_gms_control)
+                if [ "$_curr" = "false" ]; then
+                    _target="true"
+                else
+                    _target="false"
+                fi
+                ;;
+            true|false) ;;
+            *)
+                echo '{"status":"error","message":"Invalid PowerKeeper GMS target"}'
+                exit 1
+                ;;
+        esac
         if [ "$_target" = "false" ]; then
             _pk_rc=0
             disarm_powerkeeper_gms "$STOCK_CONF" >/dev/null 2>&1 || _pk_rc=$?
             _live_pk=$(read_pk_gms_control)
-            if [ "$_pk_rc" -ne 0 ] && [ "$_live_pk" != "false" ]; then
-                printf '{"status":"error","message":"Failed to disarm PowerKeeper GMS control","powerkeeper_gms_control":"%s"}\n' "$(json_escape "${_live_pk:-unknown}")"
+            if [ "$_pk_rc" -ne 0 ] || [ "$_live_pk" != "false" ]; then
+                _eff_pk=$(read_pk_gms_control_effective)
+                printf '{"status":"error","message":"Failed to disarm PowerKeeper GMS control","powerkeeper_gms_control":"%s"}\n' "$(json_escape "$_eff_pk")"
                 exit 1
             fi
-            [ -n "$_live_pk" ] && _target="$_live_pk"
+            _target="$_live_pk"
         else
+            _pk_rc=0
+            _restored=0
             if command -v restore_powerkeeper_state >/dev/null 2>&1 && restore_powerkeeper_state "$STOCK_CONF" >/dev/null 2>&1; then
-                _target=$(read_pk_gms_control)
-                [ -z "$_target" ] && _target="true"
+                _restored=1
+                _live_pk=$(read_pk_gms_control)
             else
-                content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-                  --method PUT_misc --arg gms_control --extra value:s:true >/dev/null 2>&1
-                _target="true"
+                _live_pk=""
             fi
+            if [ "$_restored" -eq 0 ] || [ "$_live_pk" != "true" ]; then
+                content_call_ok content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+                  --method PUT_misc --arg gms_control --extra value:s:true || _pk_rc=1
+                _live_pk=$(read_pk_gms_control)
+                if [ "$_pk_rc" -ne 0 ] || [ "$_live_pk" != "true" ]; then
+                    _eff_pk=$(read_pk_gms_control_effective)
+                    printf '{"status":"error","message":"Failed to enable PowerKeeper GMS control","powerkeeper_gms_control":"%s"}\n' "$(json_escape "$_eff_pk")"
+                    exit 1
+                fi
+            fi
+            _target="$_live_pk"
         fi
         printf '{"status":"ok","powerkeeper_gms_control":"%s"}\n' "$(json_escape "$_target")"
         ;;
 
     set_pk_gms_boot)
-        _target="$2"
-        [ "$_target" = "1" ] && _target="true"
-        [ "$_target" = "0" ] && _target="false"
-        if [ "$_target" != "true" ] && [ "$_target" != "false" ]; then
-            _target="true"
-        fi
+        read_json_payload "$2"
+        _raw_trim=$(printf '%s' "$RAW_BODY" | tr -d ' \t\r\n')
+        _target=""
+        case "$_raw_trim" in
+            true|1) _target="true" ;;
+            false|0) _target="false" ;;
+            *)
+                if ! json_is_valid_object; then
+                    echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+                    exit 1
+                fi
+                _target=$(json_get_bool "boot_apply")
+                [ -z "$_target" ] && _target=$(json_get_bool "pk_boot")
+                [ -z "$_target" ] && _target=$(json_get_bool "enabled")
+                case "$_target" in
+                    true|false) ;;
+                    *)
+                        echo '{"status":"error","message":"Invalid boot_apply value"}'
+                        exit 1
+                        ;;
+                esac
+                ;;
+        esac
 
-        _tmp_boot="${PK_BOOT_CONF}.tmp.$$"
-        printf '%s\n' "$_target" > "$_tmp_boot"
+        get_current_pid
+        _tmp_boot="${PK_BOOT_CONF}.tmp.${_CUR_PID}"
+        if ! printf '%s\n' "$_target" > "$_tmp_boot" 2>/dev/null; then
+            rm -f "$_tmp_boot" 2>/dev/null
+            printf '{"status":"error","message":"Failed to write boot apply config"}\n'
+            exit 1
+        fi
         chmod 0644 "$_tmp_boot" 2>/dev/null || true
         chown system:system "$_tmp_boot" 2>/dev/null || true
         chcon u:object_r:system_data_file:s0 "$_tmp_boot" 2>/dev/null || true
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$_tmp_boot"
 
-        if ! mv -f "$_tmp_boot" "$PK_BOOT_CONF" 2>/dev/null; then
+        if ! mv -f "$_tmp_boot" "$PK_BOOT_CONF" 2>/dev/null || [ ! -f "$PK_BOOT_CONF" ]; then
             rm -f "$_tmp_boot" 2>/dev/null
             printf '{"status":"error","message":"Failed to write boot apply config"}\n'
             exit 1
@@ -1417,15 +2509,12 @@ case "$ACTION" in
         chown system:system "$PK_BOOT_CONF" 2>/dev/null || true
         chcon u:object_r:system_data_file:s0 "$PK_BOOT_CONF" 2>/dev/null || true
 
-        if [ "$_target" = "true" ]; then
-            _curr=$(read_pk_gms_control)
-            if [ "$_curr" != "false" ]; then
-                disarm_powerkeeper_gms "$STOCK_CONF" >/dev/null 2>&1
-            fi
+        _curr_pk=$(read_pk_gms_control_effective)
+        if [ "$_target" = "true" ] && [ "$_curr_pk" != "false" ] && [ "$_curr_pk" != "global_na" ]; then
+            disarm_powerkeeper_gms "$STOCK_CONF" >/dev/null 2>&1 || true
+            _curr_pk=$(read_pk_gms_control_effective)
         fi
 
-        _curr_pk=$(read_pk_gms_control)
-        [ -z "$_curr_pk" ] && _curr_pk="unknown"
         printf '{"status":"ok","boot_apply":%s,"powerkeeper_gms_control":"%s"}\n' "$_target" "$(json_escape "$_curr_pk")"
         ;;
 
@@ -1437,24 +2526,61 @@ case "$ACTION" in
 
     save_channel_sync_config)
         read_json_payload "$2"
-        _boot=$(json_get_bool "auto_sync_boot")
-        [ "$_boot" = "false" ] || _boot="true"
-        _sound=$(json_get_bool "sync_sound")
-        [ "$_sound" = "false" ] || _sound="true"
-        _vib=$(json_get_bool "sync_vibration")
-        [ "$_vib" = "false" ] || _vib="true"
-        _lock=$(json_get_bool "sync_lockscreen")
-        [ "$_lock" = "false" ] || _lock="true"
-        _float=$(json_get_bool "sync_float")
-        [ "$_float" = "false" ] || _float="true"
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
+        read_channel_sync_config
+        _cs_seen=0
+        _boot="$SYNC_BOOT"
+        _sound="$SYNC_SOUND"
+        _vib="$SYNC_VIB"
+        _lock="$SYNC_LOCK"
+        _float="$SYNC_FLOAT"
 
-        TMP_SYNC="$DATA_DIR/fcm_channel_sync.json.tmp.$$"
-        printf '{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s}\n' \
-            "$_boot" "$_sound" "$_vib" "$_lock" "$_float" > "$TMP_SYNC"
+        if json_has_key "auto_sync_boot"; then
+            _cs_seen=$((_cs_seen + 1))
+            _boot=$(json_get_bool "auto_sync_boot")
+            case "$_boot" in true|false) ;; *) echo '{"status":"error","message":"Invalid auto_sync_boot value"}'; exit 1 ;; esac
+        fi
+        if json_has_key "sync_sound"; then
+            _cs_seen=$((_cs_seen + 1))
+            _sound=$(json_get_bool "sync_sound")
+            case "$_sound" in true|false) ;; *) echo '{"status":"error","message":"Invalid sync_sound value"}'; exit 1 ;; esac
+        fi
+        if json_has_key "sync_vibration"; then
+            _cs_seen=$((_cs_seen + 1))
+            _vib=$(json_get_bool "sync_vibration")
+            case "$_vib" in true|false) ;; *) echo '{"status":"error","message":"Invalid sync_vibration value"}'; exit 1 ;; esac
+        fi
+        if json_has_key "sync_lockscreen"; then
+            _cs_seen=$((_cs_seen + 1))
+            _lock=$(json_get_bool "sync_lockscreen")
+            case "$_lock" in true|false) ;; *) echo '{"status":"error","message":"Invalid sync_lockscreen value"}'; exit 1 ;; esac
+        fi
+        if json_has_key "sync_float"; then
+            _cs_seen=$((_cs_seen + 1))
+            _float=$(json_get_bool "sync_float")
+            case "$_float" in true|false) ;; *) echo '{"status":"error","message":"Invalid sync_float value"}'; exit 1 ;; esac
+        fi
+        if [ "$_cs_seen" -eq 0 ]; then
+            echo '{"status":"error","message":"Missing channel sync fields"}'
+            exit 1
+        fi
+
+        get_current_pid
+        TMP_SYNC="$DATA_DIR/fcm_channel_sync.json.tmp.${_CUR_PID}"
+        if ! printf '{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s}\n' \
+            "$_boot" "$_sound" "$_vib" "$_lock" "$_float" > "$TMP_SYNC" 2>/dev/null; then
+            rm -f "$TMP_SYNC" 2>/dev/null
+            echo '{"status":"error","message":"Failed to save channel sync config"}'
+            exit 1
+        fi
         chmod 0644 "$TMP_SYNC" 2>/dev/null || true
         chown system:system "$TMP_SYNC" 2>/dev/null || true
         chcon u:object_r:system_data_file:s0 "$TMP_SYNC" 2>/dev/null || true
-        if ! mv -f "$TMP_SYNC" "$CHANNEL_SYNC_CONF" 2>/dev/null; then
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_SYNC"
+        if ! mv -f "$TMP_SYNC" "$CHANNEL_SYNC_CONF" 2>/dev/null || [ ! -f "$CHANNEL_SYNC_CONF" ]; then
             rm -f "$TMP_SYNC" 2>/dev/null
             echo '{"status":"error","message":"Failed to save channel sync config"}'
             exit 1
@@ -1467,33 +2593,23 @@ case "$ACTION" in
         ;;
 
     restore_sound_fix)
+        if ! acquire_sound_lock; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        fi
+        trap 'release_sound_lock' EXIT INT TERM
         ERR=0
         if [ -f "$SOUND_BACKUP_FILE" ]; then
             restore_setting system random_note_mode_mute_time_interval_ms "$(get_b_val rnm_mute)" || ERR=1
             restore_setting system random_note_mode_sequence_time_interval_ms "$(get_b_val rnm_seq_time)" || ERR=1
             restore_setting system random_note_mode_sequence_sound_number "$(get_b_val rnm_seq_num)" || ERR=1
-            restore_setting system notification_cooldown_enabled "$(get_b_val cooldown_en)" || ERR=1
-            restore_setting global notification_cooldown_enabled "$(get_b_val cooldown_en)" || ERR=1
-            restore_setting system notification_cooldown_all "$(get_b_val cooldown_all)" || ERR=1
-            restore_setting global notification_cooldown_all "$(get_b_val cooldown_all)" || ERR=1
-            restore_setting system notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib)" || ERR=1
-            restore_setting global notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib)" || ERR=1
-            restore_setting global obtain_mute_when_off_body "$(get_b_val mute_off_body)" || ERR=1
-            restore_setting system obtain_mute_when_off_body "$(get_b_val mute_off_body)" || ERR=1
-        else
-            restore_setting system random_note_mode_mute_time_interval_ms "" || ERR=1
-            restore_setting system random_note_mode_sequence_time_interval_ms "" || ERR=1
-            restore_setting system random_note_mode_sequence_sound_number "" || ERR=1
-            restore_setting system notification_cooldown_enabled "" || ERR=1
-            restore_setting global notification_cooldown_enabled "" || ERR=1
-            restore_setting system notification_cooldown_all "" || ERR=1
-            restore_setting global notification_cooldown_all "" || ERR=1
-            restore_setting system notification_cooldown_vibrate_unlocked "" || ERR=1
-            restore_setting global notification_cooldown_vibrate_unlocked "" || ERR=1
-            restore_setting global obtain_mute_when_off_body "" || ERR=1
-            restore_setting system obtain_mute_when_off_body "" || ERR=1
+            restore_dual_setting system global notification_cooldown_enabled "$(get_b_val cooldown_en_sys)" "$(get_b_val cooldown_en_glob)" || ERR=1
+            restore_dual_setting system global notification_cooldown_all "$(get_b_val cooldown_all_sys)" "$(get_b_val cooldown_all_glob)" || ERR=1
+            restore_dual_setting system global notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib_sys)" "$(get_b_val cooldown_vib_glob)" || ERR=1
+            restore_dual_setting global system obtain_mute_when_off_body "$(get_b_val mute_off_body_glob)" "$(get_b_val mute_off_body_sys)" || ERR=1
         fi
 
+        # Restore all 6 sound/alert interventions to stock ROM behavior (0/6 stock state)
         ALERT_GROUP_FIX=false
         ALERT_ANTI_MUTE_UPDATE=false
         ALERT_UNTHROTTLE_ALERT=false
@@ -1504,6 +2620,8 @@ case "$ACTION" in
         fi
 
         sync_sound_state
+        release_sound_lock
+        trap - EXIT INT TERM
 
         if [ "$ERR" -ne 0 ]; then
             printf '{"status":"error","message":"Failed to restore some stock sound settings","active":%s,"has_backup":%s,"features":{"miui_cooldown":%s,"android15_cooldown":%s,"offbody_mute":%s},"alert_fix":{"group_alert_fix":%s,"anti_mute_update":%s,"unthrottle_alert":%s}}\n' \
@@ -1535,7 +2653,7 @@ case "$ACTION" in
             [ -n "$_u0_scan" ] && printf '%s\n' "$_u0_scan" | notif_update_description "$MODDIR" >/dev/null 2>&1 || true
         fi
         printf '%s\n' "$SCAN" | awk '
-            NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") {
+            NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ {
                 if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\"";
                 else off = off (off ? "," : "") "\"" $1 "\"";
             }
@@ -1549,23 +2667,37 @@ case "$ACTION" in
         fi
         # Payload: {"state":"on"|"off","scope":"all"} or {"state":...,"packages":[...]} (supports both pkg and uid:pkg)
         read_json_payload "$2"
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
         STATE=$(json_get_str "state")
         case "$STATE" in
             on|off) ;;
             *) echo '{"status":"error","message":"Invalid state"}'; exit 1 ;;
         esac
-        if [ "$(json_get_str "scope")" = "all" ]; then
+        _NS_SCOPE=$(json_get_str "scope")
+        if [ "$_NS_SCOPE" = "all" ]; then
             # Only apps that are not already in the wanted state.
             if command -v notif_scan_all >/dev/null 2>&1; then
                 SCAN=$(notif_scan_all)
             else
                 SCAN=$(notif_scan)
             fi
-            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") && $2 != s { print $1 }')
+            SCAN=$(printf '%s\n' "$SCAN" | awk 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ { print $1, $2 }')
+            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" '$2 != s { print $1 }')
         else
             # Only listed third-party apps that can post notifications, each
             # checked on its own: a full scan takes seconds.
+            if ! json_has_array "packages"; then
+                echo '{"status":"error","message":"Valid packages array required"}'
+                exit 1
+            fi
             LISTED=$(json_get_pkg_array "packages" 1)
+            if [ -z "$LISTED" ]; then
+                echo '{"status":"error","message":"No valid packages specified"}'
+                exit 1
+            fi
             SCAN=$(for _entry in $LISTED; do
                 case "$_entry" in
                     *:*)
@@ -1577,28 +2709,104 @@ case "$ACTION" in
                         notif_scan "$_entry"
                         ;;
                 esac
-            done)
-            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") && $2 != s { print $1 }')
+            done | awk 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ { print $1, $2 }')
+            TARGETS=$(printf '%s\n' "$SCAN" | awk -v s="$STATE" '$2 != s { print $1 }')
+        fi
+        if [ -z "$SCAN" ]; then
+            echo '{"status":"error","message":"Failed to verify notification permission state"}'
+            exit 1
         fi
         DONE=0
         FAILED=0
-        OK=" "
+        _CMD_FAIL=" "
+        _TARGET_CNT=0
         for _pkg in $TARGETS; do
-            if notif_set "$_pkg" "$STATE" >/dev/null 2>&1; then
-                DONE=$((DONE + 1))
-                OK="$OK$_pkg "
-            else
-                FAILED=$((FAILED + 1))
+            _TARGET_CNT=$((_TARGET_CNT + 1))
+            if ! notif_set "$_pkg" "$STATE" >/dev/null 2>&1; then
+                _CMD_FAIL="${_CMD_FAIL}${_pkg} "
             fi
         done
-        # The new state of the apps checked above, without scanning again.
-        RESULT=$(printf '%s\n' "$SCAN" | XNF_OK="$OK" awk -v s="$STATE" 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") { print $1, (index(ENVIRON["XNF_OK"], " " $1 " ") ? s : $2) }')
+
+        # Live re-verification after notif_set so OS/XSpace reverts (e.g. Dual Apps 999)
+        # are never masked as false success.
+        if [ "$_TARGET_CNT" -gt 0 ]; then
+            if [ "$_NS_SCOPE" = "all" ] && [ "$_TARGET_CNT" -gt 5 ]; then
+                if command -v notif_scan_all >/dev/null 2>&1; then
+                    LIVE_SCAN=$(notif_scan_all)
+                else
+                    LIVE_SCAN=$(notif_scan)
+                fi
+            else
+                LIVE_SCAN=$(for _entry in $TARGETS; do
+                    case "$_entry" in
+                        *:*)
+                            _u="${_entry%%:*}"
+                            _p="${_entry#*:}"
+                            notif_scan "$_p" "$_u" | awk -v u="$_u" 'NF == 2 { if (u != "0" && index($1, ":") == 0) print u ":" $1, $2; else print $1, $2 }'
+                            ;;
+                        *)
+                            notif_scan "$_entry"
+                            ;;
+                    esac
+                done)
+            fi
+            LIVE_SCAN=$(printf '%s\n' "$LIVE_SCAN" | awk 'NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ { print $1, $2 }')
+
+            for _pkg in $TARGETS; do
+                _live_st=$(printf '%s\n' "$LIVE_SCAN" | awk -v p="$_pkg" '$1 == p { print $2; exit }')
+                _cmd_bad=0
+                case "$_CMD_FAIL" in
+                    *" $_pkg "*) _cmd_bad=1 ;;
+                esac
+                if [ "$_cmd_bad" -eq 0 ] && [ "$_live_st" = "$STATE" ]; then
+                    DONE=$((DONE + 1))
+                else
+                    FAILED=$((FAILED + 1))
+                fi
+            done
+
+            RESULT=$(printf '%s\n' "$SCAN" | XNF_LIVE="$LIVE_SCAN" awk '
+                BEGIN {
+                    n = split(ENVIRON["XNF_LIVE"], lines, "\n");
+                    for (i = 1; i <= n; i++) {
+                        m = split(lines[i], kv, " ");
+                        if (m == 2 && (kv[2] == "on" || kv[2] == "off")) {
+                            cur[kv[1]] = kv[2];
+                        }
+                    }
+                }
+                NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ {
+                    st = ($1 in cur) ? cur[$1] : $2;
+                    print $1, st;
+                }
+            ')
+        else
+            RESULT="$SCAN"
+        fi
+        if [ -z "$RESULT" ]; then
+            echo '{"status":"error","message":"Failed to verify notification permission state"}'
+            exit 1
+        fi
         # The counts on the module card are refreshed in the background (User 0 only, matching service.sh & action.sh).
+        # Spawn a fresh shell process so lock files record the actual child PID instead of our exiting PID.
         if command -v notif_scan >/dev/null 2>&1 && command -v notif_update_description >/dev/null 2>&1; then
-            ( notif_scan | notif_update_description "$MODDIR" ) </dev/null >/dev/null 2>&1 &
+            if [ -f "$MODDIR/common.sh" ]; then
+                sh -c '. "$1/common.sh" >/dev/null 2>&1 && notif_scan | notif_update_description "$1"' _ "$MODDIR" </dev/null >/dev/null 2>&1 &
+            else
+                ( notif_scan | notif_update_description "$MODDIR" ) </dev/null >/dev/null 2>&1 &
+            fi
+        fi
+        if [ "$DONE" -eq 0 ] && [ "$FAILED" -gt 0 ]; then
+            printf '%s\n' "$RESULT" | awk -v done="$DONE" -v failed="$FAILED" '
+                NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ {
+                    if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\"";
+                    else off = off (off ? "," : "") "\"" $1 "\"";
+                }
+                END { printf "{\"status\":\"error\",\"message\":\"Failed to apply notification permission state\",\"changed\":%d,\"failed\":%d,\"on\":[%s],\"off\":[%s]}\n", done, failed, on, off }'
+            exit 1
         fi
         printf '%s\n' "$RESULT" | awk -v done="$DONE" -v failed="$FAILED" '
-            NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9._-]+$/ && ($2 == "on" || $2 == "off") {
+            NF == 2 && $1 ~ /^([0-9]+:)?[A-Za-z0-9][A-Za-z0-9._-]*$/ && ($2 == "on" || $2 == "off") && !seen[$1]++ {
                 if ($2 == "on") on = on (on ? "," : "") "\"" $1 "\"";
                 else off = off (off ? "," : "") "\"" $1 "\"";
             }
@@ -1608,8 +2816,10 @@ case "$ACTION" in
     diagnose)
         # On-demand telemetry flush (0 background threads/timers)
         am broadcast -a com.google.android.c2dm.intent.XNF_DUMP_STATS >/dev/null 2>&1 || true
-        sleep 0.15 2>/dev/null || true
-        [ -s "$STATS_FILE" ] || sleep 0.15 2>/dev/null || true
+        sleep 0.15 2>/dev/null || sleep 1
+        if [ ! -s "$STATS_FILE" ]; then
+            sleep 0.15 2>/dev/null || sleep 1
+        fi
 
         if command -v collect_diagnostics >/dev/null 2>&1; then
             _DIAG_RAW=$(collect_diagnostics "$MODDIR" 2>/dev/null)
@@ -1652,7 +2862,7 @@ boot_attempts=$_d_ba"
                 v = substr($0, eq + 1);
                 gsub(/\t/, " ", v);
                 gsub(/[[:cntrl:]]/, "", v);
-                gsub(/\\/, "\\\\", v);
+                gsub(/\\/, "&&", v);
                 gsub(/"/, "\\\"", v);
                 if (!first) printf ",";
                 printf "\"%s\":\"%s\"", k, v;
@@ -1673,7 +2883,7 @@ boot_attempts=$_d_ba"
                     s = $0;
                     gsub(/\t/, " ", s);
                     gsub(/[[:cntrl:]]/, "", s);
-                    gsub(/\\/, "\\\\", s);
+                    gsub(/\\/, "&&", s);
                     gsub(/"/, "\\\"", s);
                     if (!first) printf ",";
                     printf "\"%s\"", s;
@@ -1689,14 +2899,10 @@ boot_attempts=$_d_ba"
         ;;
 
     export_profile)
-        MODE="ALL"
+        MODE=$(read_wake_mode)
         PACKAGES="[]"
         if [ -f "$CONF_FILE" ]; then
-            MODE_LINE=$(grep "^MODE=" "$CONF_FILE" | head -n1 | cut -d= -f2 | tr -d '\r\n ' | tr '[:lower:]' '[:upper:]')
-            case "$MODE_LINE" in
-                ALL|WHITELIST|BLACKLIST) MODE="$MODE_LINE" ;;
-            esac
-            PACKAGES=$(grep -v "^#" "$CONF_FILE" | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$' | awk 'BEGIN{first=1; printf "["}{if(!first) printf ","; printf "\"%s\"", $0; first=0}END{printf "]"}')
+            PACKAGES=$(grep -v "^#" "$CONF_FILE" | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++' | awk 'BEGIN{first=1; printf "["}{if(!first) printf ","; printf "\"%s\"", $0; first=0}END{printf "]"}')
             [ -z "$PACKAGES" ] && PACKAGES="[]"
         fi
         format_fsi_packages_json
@@ -1717,22 +2923,33 @@ boot_attempts=$_d_ba"
 
     import_profile)
         read_json_payload "$2"
-        if ! printf '%s' "$NORM_BODY" | grep -Eq '"(version|mode|packages|channel_sync)":'; then
+        if ! json_is_valid_object; then
+            echo '{"status":"error","message":"Invalid or truncated JSON payload"}'
+            exit 1
+        fi
+        if ! printf '%s' "$NORM_BODY" | grep -Eq '"(version|profile|mode|packages|fsi_packages|keep_mode|keep_packages|wake_grace|unfold_mode|unfold_packages|alert_fix|group_alert_fix|anti_mute_update|unthrottle_alert|sound_features|miui_cooldown|android15_cooldown|offbody_mute|channel_sync|auto_sync_boot|sync_sound|sync_vibration|sync_lockscreen|sync_float|pk_boot)":'; then
             echo '{"status":"error","message":"Invalid profile JSON"}'
             exit 1
         fi
+        for _arr_k in packages fsi_packages keep_packages unfold_packages; do
+            if json_has_key "$_arr_k" && ! json_has_array "$_arr_k"; then
+                printf '{"status":"error","message":"Invalid %s array"}\n' "$_arr_k"
+                exit 1
+            fi
+        done
         _NORM="$NORM_BODY"
 
-        _imp_locked=0
-        acquire_conf_lock && _imp_locked=1
+        if ! acquire_conf_lock; then
+            echo '{"status":"error","message":"Configuration busy, please retry"}'
+            exit 1
+        fi
+        trap 'release_conf_lock' EXIT INT TERM
 
         # Read existing MODE and wake-filter packages so partial profile imports preserve them
-        _CUR_MODE="ALL"
+        _CUR_MODE=$(read_wake_mode)
         _CUR_PKGS=""
         if [ -f "$CONF_FILE" ]; then
-            _cm=$(grep -i "^MODE=" "$CONF_FILE" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '\r\n ' | tr '[:lower:]' '[:upper:]')
-            case "$_cm" in ALL|WHITELIST|BLACKLIST) _CUR_MODE="$_cm" ;; esac
-            _CUR_PKGS=$(grep -v "^#" "$CONF_FILE" 2>/dev/null | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[a-zA-Z0-9._-]+$')
+            _CUR_PKGS=$(grep -v "^#" "$CONF_FILE" 2>/dev/null | grep -v "=" | grep -v "^$" | tr -d '\r' | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | awk '!seen[$0]++')
         fi
 
         read_fsi_packages
@@ -1743,9 +2960,11 @@ boot_attempts=$_d_ba"
         read_channel_sync_config
         read_pk_boot_config
 
-        NEW_MODE=$(json_get_str "mode" | tr '[:lower:]' '[:upper:]')
+        NEW_MODE=$(json_get_str "mode" | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$NEW_MODE" in
             ALL|WHITELIST|BLACKLIST) ;;
+            SELECTED) NEW_MODE="WHITELIST" ;;
+            BLOCK) NEW_MODE="BLACKLIST" ;;
             *) NEW_MODE="$_CUR_MODE" ;;
         esac
         if json_has_array "packages"; then
@@ -1760,9 +2979,10 @@ boot_attempts=$_d_ba"
             FSI_NEW="$FSI_PKGS"
         fi
 
-        NEW_KEEP_MODE=$(json_get_str "keep_mode" | tr '[:lower:]' '[:upper:]')
+        NEW_KEEP_MODE=$(json_get_str "keep_mode" | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$NEW_KEEP_MODE" in
-            OFF|SELECTED|ALL) ;;
+            OFF|0) NEW_KEEP_MODE="OFF" ;;
+            SELECTED|ALL) ;;
             *) NEW_KEEP_MODE="$KEEP_MODE" ;;
         esac
         if json_has_array "keep_packages"; then
@@ -1776,13 +2996,17 @@ boot_attempts=$_d_ba"
         [ "$_SET_WG" = "true" ] && NEW_WAKE_GRACE="true"
         [ "$_SET_WG" = "false" ] && NEW_WAKE_GRACE="false"
 
-        NEW_UNFOLD_MODE=$(json_get_str "unfold_mode" | tr '[:lower:]' '[:upper:]')
+        NEW_UNFOLD_MODE=$(json_get_str "unfold_mode" | tr -d ' \r\n' | tr 'a-z' 'A-Z')
         case "$NEW_UNFOLD_MODE" in
-            OFF|SELECTED|ALL) ;;
+            OFF|0) NEW_UNFOLD_MODE="OFF" ;;
+            SELECTED|1) NEW_UNFOLD_MODE="SELECTED" ;;
+            ALL|2) NEW_UNFOLD_MODE="ALL" ;;
             *) NEW_UNFOLD_MODE="$UNFOLD_MODE" ;;
         esac
+        UNFOLD_SKIPPED=""
         if json_has_array "unfold_packages"; then
             UNFOLD_NEW=$(json_get_pkg_array "unfold_packages")
+            filter_installed_unfold_pkgs
         else
             UNFOLD_NEW="$UNFOLD_PKGS"
         fi
@@ -1798,7 +3022,8 @@ boot_attempts=$_d_ba"
         [ "$_SET_UALT" = "false" ] && ALERT_UNTHROTTLE_ALERT=false
 
         # 1. Atomically restore fcm_wake.conf
-        TMP_CONF="$CONF_FILE.tmp.$$"
+        get_current_pid
+        TMP_CONF="$CONF_FILE.tmp.${_CUR_PID}"
         {
             echo "# HyperOS FCM Dynamic Wake Filter Configuration"
             echo "# Modes: MODE=ALL | MODE=WHITELIST | MODE=BLACKLIST"
@@ -1808,66 +3033,45 @@ boot_attempts=$_d_ba"
             [ "$ALERT_UNTHROTTLE_ALERT" = "true" ] && echo "UNTHROTTLE_ALERT=1" || echo "UNTHROTTLE_ALERT=0"
             [ "$NEW_WAKE_GRACE" = "false" ] && echo "WAKE_GRACE=0" || echo "WAKE_GRACE=1"
             if [ -n "$FSI_NEW" ]; then
-                echo "$FSI_NEW" | while read -r _fpkg; do
+                for _fpkg in $FSI_NEW; do
                     [ -n "$_fpkg" ] && echo "FSI_PKG=$_fpkg"
                 done
             fi
             echo "KEEP_NOTIF=$NEW_KEEP_MODE"
             if [ -n "$KEEP_NEW" ]; then
-                echo "$KEEP_NEW" | while read -r _kpkg; do
+                for _kpkg in $KEEP_NEW; do
                     [ -n "$_kpkg" ] && echo "KEEP_PKG=$_kpkg"
                 done
             fi
             echo "UNFOLD_NOTIF=$NEW_UNFOLD_MODE"
             if [ -n "$UNFOLD_NEW" ]; then
-                echo "$UNFOLD_NEW" | while read -r _upkg; do
+                for _upkg in $UNFOLD_NEW; do
                     [ -n "$_upkg" ] && echo "UNFOLD_PKG=$_upkg"
                 done
             fi
             if [ -n "$PKGS" ]; then
-                echo "$PKGS"
+                printf '%s\n' "$PKGS"
             fi
         } > "$TMP_CONF"
         chmod 0644 "$TMP_CONF" 2>/dev/null || true
         chown system:system "$TMP_CONF" 2>/dev/null || true
         chcon u:object_r:system_data_file:s0 "$TMP_CONF" 2>/dev/null || true
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_CONF"
         if ! mv -f "$TMP_CONF" "$CONF_FILE" 2>/dev/null; then
             rm -f "$TMP_CONF" 2>/dev/null
-            [ "$_imp_locked" -eq 1 ] && release_conf_lock
+            release_conf_lock
+            trap - EXIT INT TERM
             echo '{"status":"error","message":"Failed to restore main configuration"}'
             exit 1
         fi
-        [ "$_imp_locked" -eq 1 ] && release_conf_lock
 
-        # Best-effort MIUI fold preference update for imported/removed unfold packages
-        if [ "$NEW_UNFOLD_MODE" = "SELECTED" ]; then
-            if [ -n "$UNFOLD_NEW" ]; then
-                echo "$UNFOLD_NEW" | while read -r _upkg; do
-                    [ -z "$_upkg" ] && continue
-                    content call --uri content://statusbar.notification --method setFold \
-                        --extra package:s:"$_upkg" --extra canFold:b:false >/dev/null 2>&1 || true
-                done
-            fi
-            if [ -n "$UNFOLD_PKGS" ]; then
-                echo "$UNFOLD_PKGS" | while read -r _upkg; do
-                    [ -z "$_upkg" ] && continue
-                    if [ -z "$UNFOLD_NEW" ] || ! printf '%s\n' "$UNFOLD_NEW" | grep -Fqx -- "$_upkg"; then
-                        content call --uri content://statusbar.notification --method setFold \
-                            --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
-                    fi
-                done
-            fi
-        elif [ "$NEW_UNFOLD_MODE" = "OFF" ] && [ -n "$UNFOLD_PKGS" ]; then
-            echo "$UNFOLD_PKGS" | while read -r _upkg; do
-                [ -z "$_upkg" ] && continue
-                content call --uri content://statusbar.notification --method setFold \
-                    --extra package:s:"$_upkg" --extra canFold:b:true >/dev/null 2>&1 || true
-            done
-        fi
+        # Apply SystemUI Unimportant Notifications policy & FSI AppOps while still holding conf lock
+        _unfold_rc=0
+        apply_unfold_policy_safe "$STOCK_CONF" "$UNFOLD_MODE" "$NEW_UNFOLD_MODE" "$UNFOLD_PKGS" "$UNFOLD_NEW" || _unfold_rc=$?
 
         # Apply/revoke FSI AppOps diff
         if [ -n "$FSI_NEW" ] && command -v apply_fsi_appops >/dev/null 2>&1; then
-            echo "$FSI_NEW" | while read -r _fpkg; do
+            for _fpkg in $FSI_NEW; do
                 [ -z "$_fpkg" ] && continue
                 if [ -z "$FSI_PKGS" ] || ! printf '%s\n' "$FSI_PKGS" | grep -Fqx -- "$_fpkg"; then
                     apply_fsi_appops "$STOCK_CONF" "$_fpkg" >/dev/null 2>&1 || true
@@ -1875,13 +3079,16 @@ boot_attempts=$_d_ba"
             done
         fi
         if [ -n "$FSI_PKGS" ] && command -v restore_fsi_appops >/dev/null 2>&1; then
-            echo "$FSI_PKGS" | while read -r _fpkg; do
+            for _fpkg in $FSI_PKGS; do
                 [ -z "$_fpkg" ] && continue
                 if [ -z "$FSI_NEW" ] || ! printf '%s\n' "$FSI_NEW" | grep -Fqx -- "$_fpkg"; then
                     restore_fsi_appops "$STOCK_CONF" "$_fpkg" >/dev/null 2>&1 || true
                 fi
             done
         fi
+
+        release_conf_lock
+        trap - EXIT INT TERM
 
         # 2. Atomically restore channel sync config if present (POSIX ERE alternation)
         if printf '%s' "$_NORM" | grep -Eq '"(auto_sync_boot|sync_sound|sync_vibration|sync_lockscreen|sync_float)":'; then
@@ -1896,71 +3103,135 @@ boot_attempts=$_d_ba"
             _float=$(json_get_bool "sync_float")
             case "$_float" in true|false) ;; *) _float="$SYNC_FLOAT" ;; esac
 
-            TMP_SYNC="$DATA_DIR/fcm_channel_sync.json.tmp.$$"
-            printf '{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s}\n' \
-                "$_boot" "$_sound" "$_vib" "$_lock" "$_float" > "$TMP_SYNC"
+            get_current_pid
+            TMP_SYNC="$DATA_DIR/fcm_channel_sync.json.tmp.${_CUR_PID}"
+            if ! printf '{"auto_sync_boot":%s,"sync_sound":%s,"sync_vibration":%s,"sync_lockscreen":%s,"sync_float":%s}\n' \
+                "$_boot" "$_sound" "$_vib" "$_lock" "$_float" > "$TMP_SYNC" 2>/dev/null; then
+                rm -f "$TMP_SYNC" 2>/dev/null
+                echo '{"status":"error","message":"Failed to restore channel sync configuration"}'
+                exit 1
+            fi
             chmod 0644 "$TMP_SYNC" 2>/dev/null || true
             chown system:system "$TMP_SYNC" 2>/dev/null || true
             chcon u:object_r:system_data_file:s0 "$TMP_SYNC" 2>/dev/null || true
-            mv -f "$TMP_SYNC" "$CHANNEL_SYNC_CONF" 2>/dev/null || rm -f "$TMP_SYNC" 2>/dev/null
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$TMP_SYNC"
+            if ! mv -f "$TMP_SYNC" "$CHANNEL_SYNC_CONF" 2>/dev/null || [ ! -f "$CHANNEL_SYNC_CONF" ]; then
+                rm -f "$TMP_SYNC" 2>/dev/null
+                echo '{"status":"error","message":"Failed to restore channel sync configuration"}'
+                exit 1
+            fi
             rm -f "$SYNCED_CACHE_FILE" 2>/dev/null || true
         fi
 
         # 3. Atomically restore PowerKeeper boot apply config if present
         _pkb=$(json_get_bool "pk_boot")
         if [ "$_pkb" = "true" ] || [ "$_pkb" = "false" ]; then
-            _tmp_boot="${PK_BOOT_CONF}.tmp.$$"
-            printf '%s\n' "$_pkb" > "$_tmp_boot"
+            get_current_pid
+            _tmp_boot="${PK_BOOT_CONF}.tmp.${_CUR_PID}"
+            if ! printf '%s\n' "$_pkb" > "$_tmp_boot" 2>/dev/null; then
+                rm -f "$_tmp_boot" 2>/dev/null
+                echo '{"status":"error","message":"Failed to restore PowerKeeper boot configuration"}'
+                exit 1
+            fi
             chmod 0644 "$_tmp_boot" 2>/dev/null || true
             chown system:system "$_tmp_boot" 2>/dev/null || true
             chcon u:object_r:system_data_file:s0 "$_tmp_boot" 2>/dev/null || true
-            mv -f "$_tmp_boot" "$PK_BOOT_CONF" 2>/dev/null || rm -f "$_tmp_boot" 2>/dev/null
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$_tmp_boot"
+            if ! mv -f "$_tmp_boot" "$PK_BOOT_CONF" 2>/dev/null || [ ! -f "$PK_BOOT_CONF" ]; then
+                rm -f "$_tmp_boot" 2>/dev/null
+                echo '{"status":"error","message":"Failed to restore PowerKeeper boot configuration"}'
+                exit 1
+            fi
         fi
 
-        # 4. Best-effort restore sound feature toggles if present
+        # 4. Restore sound feature toggles under sound lock (never delete stock settings without backup)
         _sf_miui=$(json_get_bool "miui_cooldown")
         _sf_a15=$(json_get_bool "android15_cooldown")
         _sf_off=$(json_get_bool "offbody_mute")
-        if [ "$_sf_miui" = "true" ] || [ "$_sf_a15" = "true" ] || [ "$_sf_off" = "true" ]; then
-            create_sound_backup_if_needed
-        fi
-        if [ "$_sf_miui" = "true" ]; then
-            put_setting system random_note_mode_mute_time_interval_ms 0 || true
-            put_setting system random_note_mode_sequence_time_interval_ms 0 || true
-            put_setting system random_note_mode_sequence_sound_number 100 || true
-        elif [ "$_sf_miui" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
-            restore_setting system random_note_mode_mute_time_interval_ms "$(get_b_val rnm_mute)" || true
-            restore_setting system random_note_mode_sequence_time_interval_ms "$(get_b_val rnm_seq_time)" || true
-            restore_setting system random_note_mode_sequence_sound_number "$(get_b_val rnm_seq_num)" || true
-        fi
-        if [ "$_sf_a15" = "true" ]; then
-            put_setting system notification_cooldown_enabled 0 || true
-            put_setting global notification_cooldown_enabled 0 || true
-            put_setting system notification_cooldown_all 0 || true
-            put_setting global notification_cooldown_all 0 || true
-            put_setting system notification_cooldown_vibrate_unlocked 0 || true
-            put_setting global notification_cooldown_vibrate_unlocked 0 || true
-        elif [ "$_sf_a15" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
-            restore_setting system notification_cooldown_enabled "$(get_b_val cooldown_en)" || true
-            restore_setting global notification_cooldown_enabled "$(get_b_val cooldown_en)" || true
-            restore_setting system notification_cooldown_all "$(get_b_val cooldown_all)" || true
-            restore_setting global notification_cooldown_all "$(get_b_val cooldown_all)" || true
-            restore_setting system notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib)" || true
-            restore_setting global notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib)" || true
-        fi
-        if [ "$_sf_off" = "true" ]; then
-            put_setting global obtain_mute_when_off_body 0 || true
-            put_setting system obtain_mute_when_off_body 0 || true
-        elif [ "$_sf_off" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
-            restore_setting global obtain_mute_when_off_body "$(get_b_val mute_off_body)" || true
-            restore_setting system obtain_mute_when_off_body "$(get_b_val mute_off_body)" || true
-        fi
-        sync_sound_state
+        if [ "$_sf_miui" = "true" ] || [ "$_sf_miui" = "false" ] || \
+           [ "$_sf_a15" = "true" ] || [ "$_sf_a15" = "false" ] || \
+           [ "$_sf_off" = "true" ] || [ "$_sf_off" = "false" ]; then
+            if ! acquire_sound_lock; then
+                echo '{"status":"error","message":"Configuration busy, please retry"}'
+                exit 1
+            fi
+            trap 'release_sound_lock' EXIT INT TERM
+            if [ "$_sf_miui" = "true" ] || [ "$_sf_a15" = "true" ] || [ "$_sf_off" = "true" ]; then
+                if ! create_sound_backup_locked; then
+                    release_sound_lock
+                    trap - EXIT INT TERM
+                    echo '{"status":"error","message":"Failed to create sound backup"}'
+                    exit 1
+                fi
+            fi
+            _sf_err=0
+            if [ "$_sf_miui" = "true" ]; then
+                put_setting system random_note_mode_mute_time_interval_ms 0 || _sf_err=1
+                put_setting system random_note_mode_sequence_time_interval_ms 0 || _sf_err=1
+                put_setting system random_note_mode_sequence_sound_number 100 || _sf_err=1
+            elif [ "$_sf_miui" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
+                restore_setting system random_note_mode_mute_time_interval_ms "$(get_b_val rnm_mute)" || _sf_err=1
+                restore_setting system random_note_mode_sequence_time_interval_ms "$(get_b_val rnm_seq_time)" || _sf_err=1
+                restore_setting system random_note_mode_sequence_sound_number "$(get_b_val rnm_seq_num)" || _sf_err=1
+            fi
+            if [ "$_sf_a15" = "true" ]; then
+                put_dual_setting system global notification_cooldown_enabled 0 || _sf_err=1
+                put_dual_setting system global notification_cooldown_all 0 || _sf_err=1
+                put_dual_setting system global notification_cooldown_vibrate_unlocked 0 || _sf_err=1
+            elif [ "$_sf_a15" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
+                restore_dual_setting system global notification_cooldown_enabled "$(get_b_val cooldown_en_sys)" "$(get_b_val cooldown_en_glob)" || _sf_err=1
+                restore_dual_setting system global notification_cooldown_all "$(get_b_val cooldown_all_sys)" "$(get_b_val cooldown_all_glob)" || _sf_err=1
+                restore_dual_setting system global notification_cooldown_vibrate_unlocked "$(get_b_val cooldown_vib_sys)" "$(get_b_val cooldown_vib_glob)" || _sf_err=1
+            fi
+            if [ "$_sf_off" = "true" ]; then
+                put_dual_setting global system obtain_mute_when_off_body 0 || _sf_err=1
+            elif [ "$_sf_off" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
+                restore_dual_setting global system obtain_mute_when_off_body "$(get_b_val mute_off_body_glob)" "$(get_b_val mute_off_body_sys)" || _sf_err=1
+            fi
 
-        echo '{"status":"ok","message":"Profile imported successfully"}'
+            sync_sound_state
+            if [ "$_sf_err" -eq 0 ]; then
+                [ "$_sf_miui" = "false" ] && [ "$FEAT_MIUI" = "true" ] && _sf_err=1
+                [ "$_sf_a15" = "false" ] && [ "$FEAT_A15" = "true" ] && _sf_err=1
+                [ "$_sf_off" = "false" ] && [ "$FEAT_OFFBODY" = "true" ] && _sf_err=1
+            fi
+            if [ "$_sf_err" -eq 0 ] && { [ "$_sf_miui" = "false" ] || [ "$_sf_a15" = "false" ] || [ "$_sf_off" = "false" ]; }; then
+                if [ "$FEAT_MIUI" = "false" ] && [ "$FEAT_A15" = "false" ] && [ "$FEAT_OFFBODY" = "false" ] && [ -f "$SOUND_BACKUP_FILE" ]; then
+                    rm -f "$SOUND_BACKUP_FILE" 2>/dev/null || true
+                    SOUND_BACKUP=false
+                fi
+            fi
+            release_sound_lock
+            trap - EXIT INT TERM
+            if [ "$_sf_err" -ne 0 ]; then
+                echo '{"status":"error","message":"Failed to restore sound settings from profile"}'
+                exit 1
+            fi
+        fi
+
+        _imp_warn=""
+        _imp_unfold_ok=true
+        if [ "$_unfold_rc" -ne 0 ]; then
+            _imp_unfold_ok=false
+            _imp_warn="Failed to apply unfold policy"
+        fi
+        if [ -n "$UNFOLD_SKIPPED" ]; then
+            if [ -n "$_imp_warn" ]; then
+                _imp_warn="${_imp_warn}; Skipped uninstalled unfold packages: ${UNFOLD_SKIPPED}"
+            else
+                _imp_warn="Skipped uninstalled unfold packages: ${UNFOLD_SKIPPED}"
+            fi
+        fi
+        if [ -n "$_imp_warn" ]; then
+            printf '{"status":"ok","message":"Profile imported successfully","unfold_applied":%s,"warning":"%s"}\n' \
+                "$_imp_unfold_ok" "$(json_escape "$_imp_warn")"
+        else
+            echo '{"status":"ok","message":"Profile imported successfully"}'
+        fi
         ;;
 
     *)
         echo '{"status":"error","message":"Unknown or unsupported action"}'
+        exit 1
         ;;
 esac

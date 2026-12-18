@@ -194,7 +194,7 @@ cmd_run() {
     _repatch_cleanup() {
         [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" 2>/dev/null
         [ -n "$PUB_DIR" ] && rm -rf "$PUB_DIR" 2>/dev/null
-        rm -rf "$MODDIR/cache/.build.$$" 2>/dev/null
+        rm -rf "$MODDIR/stock.tmp.$$" "$MODDIR/cache/.build.$$" 2>/dev/null
         rm -rf "$LOCK_DIR" "$FLAG_RUNNING" 2>/dev/null
     }
     trap _repatch_cleanup EXIT INT TERM
@@ -343,8 +343,25 @@ cmd_run() {
     done
 
     # Atomic swap with .old rollback so a failed mv never leaves $MODDIR/framework absent.
+    # Never delete $MODDIR/system (or top-level partition links) while a live patched
+    # framework is actively served via OverlayFS/NoMount/meta-overlayfs (deleting the
+    # live lowerdir/target causes ESTALE/ENOENT before reboot; post-fs-data.sh rebuilds
+    # $MODDIR/system cleanly from the new $MODDIR/framework on next boot).
     _fw_old="$MODDIR/framework.old.$$"
-    rm -rf "$_fw_old" "$MODDIR/system" "$MODDIR/system_ext" 2>/dev/null
+    rm -rf "$_fw_old" 2>/dev/null
+    _system_in_use=0
+    if ! is_stock_jar "$SERVICES_LIVE" || ! is_stock_jar "$MIUI_LIVE"; then
+        _system_in_use=1
+    elif [ -r /proc/self/mountinfo ] && grep -Fq "fcm_notification_fix/system" /proc/self/mountinfo 2>/dev/null; then
+        _system_in_use=1
+    elif [ ! -f "$SKIP_MOUNT" ] && [ -d "$MODDIR/system" ]; then
+        _system_in_use=1
+    fi
+    if [ "$_system_in_use" -eq 0 ]; then
+        rm -rf "$MODDIR/system" "$MODDIR/system_ext" "$MODDIR/product" 2>/dev/null
+    else
+        log "re-patch: preserving live $MODDIR/system tree until reboot (active overlay/redirection)"
+    fi
     if [ -d "$MODDIR/framework" ]; then
         if ! mv "$MODDIR/framework" "$_fw_old" 2>/dev/null; then
             log "re-patch FAILED: failed to rotate previous framework directory"
@@ -373,20 +390,42 @@ cmd_run() {
         fi
     fi
 
-    # Refresh the pristine stock stash so manual upgrades keep working.
-    # Never copy a stash file onto itself (some cp -f implementations truncate O_TRUNC first).
+    # Atomically refresh the pristine stock stash so manual upgrades keep working:
+    # stage BOTH jars and the new fingerprint in a temp dir first, verify sizes,
+    # and only swap into $MODDIR/stock when both copies succeed (prevents mixed
+    # firmware versions if one copy fails mid-way).
     if [ -d "$MODDIR/stock" ]; then
-        if [ "$SERVICES_READ" != "$MODDIR/stock/services.jar" ]; then
-            if cp -f "$SERVICES_READ" "$MODDIR/stock/services.jar.tmp.$$" 2>/dev/null; then
-                mv -f "$MODDIR/stock/services.jar.tmp.$$" "$MODDIR/stock/services.jar" 2>/dev/null || rm -f "$MODDIR/stock/services.jar.tmp.$$" 2>/dev/null
+        _stock_tmp="$MODDIR/stock.tmp.$$"
+        _stock_old="$MODDIR/stock.old.$$"
+        rm -rf "$_stock_tmp" "$_stock_old" 2>/dev/null
+        _stash_ok=0
+        if mkdir -p "$_stock_tmp" 2>/dev/null && \
+           [ -s "$SERVICES_READ" ] && [ -s "$MIUI_READ" ] && \
+           cp -f "$SERVICES_READ" "$_stock_tmp/services.jar" 2>/dev/null && \
+           cp -f "$MIUI_READ" "$_stock_tmp/miui-services.jar" 2>/dev/null; then
+            _st_srv_src=$(wc -c < "$SERVICES_READ" 2>/dev/null || echo 0)
+            _st_srv_dst=$(wc -c < "$_stock_tmp/services.jar" 2>/dev/null || echo 0)
+            _st_miui_src=$(wc -c < "$MIUI_READ" 2>/dev/null || echo 0)
+            _st_miui_dst=$(wc -c < "$_stock_tmp/miui-services.jar" 2>/dev/null || echo 0)
+            if [ "$_st_srv_dst" -gt 0 ] && [ "$_st_srv_dst" -eq "$_st_srv_src" ] && \
+               [ "$_st_miui_dst" -gt 0 ] && [ "$_st_miui_dst" -eq "$_st_miui_src" ] && \
+               printf '%s\n' "$CUR" > "$_stock_tmp/fingerprint" 2>/dev/null; then
+                command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$_stock_tmp/services.jar" "$_stock_tmp/miui-services.jar" "$_stock_tmp/fingerprint" "$_stock_tmp"
+                if mv "$MODDIR/stock" "$_stock_old" 2>/dev/null; then
+                    if mv "$_stock_tmp" "$MODDIR/stock" 2>/dev/null; then
+                        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+                        rm -rf "$_stock_old" 2>/dev/null
+                        _stash_ok=1
+                    else
+                        mv "$_stock_old" "$MODDIR/stock" 2>/dev/null || true
+                    fi
+                fi
             fi
         fi
-        if [ "$MIUI_READ" != "$MODDIR/stock/miui-services.jar" ]; then
-            if cp -f "$MIUI_READ" "$MODDIR/stock/miui-services.jar.tmp.$$" 2>/dev/null; then
-                mv -f "$MODDIR/stock/miui-services.jar.tmp.$$" "$MODDIR/stock/miui-services.jar" 2>/dev/null || rm -f "$MODDIR/stock/miui-services.jar.tmp.$$" 2>/dev/null
-            fi
+        if [ "$_stash_ok" -ne 1 ]; then
+            rm -rf "$_stock_tmp" 2>/dev/null
+            log "WARNING: atomic stock stash refresh incomplete; keeping previous $MODDIR/stock intact"
         fi
-        echo "$CUR" > "$MODDIR/stock/fingerprint"
     fi
 
     # Pre-compile system_server AOT cache (dex2oat) in archive-only staging mode
@@ -422,7 +461,7 @@ cmd_run() {
     fi
 
     echo "$CUR" > "$MODDIR/rom.fingerprint"
-    rm -f "$FLAG_PENDING" "$MODDIR/boot_attempts"
+    rm -f "$FLAG_PENDING" "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule"
     touch "$FLAG_REBOOT"
     touch "$SKIP_MOUNT"
 

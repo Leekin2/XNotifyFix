@@ -41,16 +41,16 @@
     <div class="modal-box" onclick="event.stopPropagation()">
         <div class="modal-header">
             <div class="modal-title" id="modalTitle" data-i18n="modal.title.io">Preset Import / Export</div>
-            <button class="modal-close" type="button" onclick="closeModal()" aria-label="Close">
+            <button class="modal-close" type="button" onclick="closeModal()" aria-label="Close" data-i18n-aria="a11y.close">
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
             </button>
         </div>
         <p class="modal-hint" id="modalHelp">
-            <span data-i18n="modal.help.import">Tap inside to paste or type package names (separated by newlines or commas):</span>
+            <span id="modalHelpText" data-i18n="modal.help.import">Tap inside to paste or type package names (separated by newlines or commas):</span>
         </p>
-        <textarea class="modal-textarea" id="modalTextarea" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp" autofocus></textarea>
+        <textarea class="modal-textarea" id="modalTextarea" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp"></textarea>
         <div class="modal-actions">
-            <button class="btn" id="modalClearBtn" type="button" onclick="clearModalText()" data-i18n="modal.clear">Clear Box</button>
+            <button class="btn" id="modalClearBtn" type="button" onclick="onModalSecondaryAction()" data-i18n="modal.clear">Clear Box</button>
             <button class="btn btn-primary" id="modalApplyBtn" type="button" onclick="applyModalAction()" data-i18n="modal.apply">Apply to List</button>
         </div>
     </div>
@@ -66,7 +66,7 @@
                 </span>
                 <span class="modal-title" data-i18n="diag.title" data-strip-emoji="1">Diagnostics &amp; Logs</span>
             </div>
-            <button class="modal-close" type="button" onclick="closeDiagModal()" aria-label="Close">
+            <button class="modal-close" type="button" onclick="closeDiagModal()" aria-label="Close" data-i18n-aria="a11y.close">
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
             </button>
         </div>
@@ -86,7 +86,7 @@
             <div class="diag-section">
                 <div class="diag-section-title" data-i18n="diag.sec.push">Push Wake Tester</div>
                 <div class="diag-push-row">
-                    <select class="diag-select" id="pushTestSelect" aria-label="Target app"></select>
+                    <select class="diag-select" id="pushTestSelect" aria-label="Target app" data-i18n-aria="a11y.targetApp"></select>
                     <button class="btn btn-primary btn-compact" id="btnRunPushTest" type="button" onclick="runPushTest()">
                         <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66l.1-.16C8.55 10.8 10.58 7.26 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C14.37 15.1 12.22 18.87 11 21z"/></svg>
                         <span data-i18n="diag.push.run" data-strip-emoji="1">Test Push</span>
@@ -118,12 +118,12 @@
                 <p data-i18n="header.subtitle">Wake-on-Push Whitelist &amp; Blacklist Manager</p>
             </div>
             <div class="header-controls">
-                <button class="theme-btn" id="themeToggleBtn" type="button" onclick="toggleTheme()" aria-label="Toggle theme" title="Theme">
+                <button class="theme-btn" id="themeToggleBtn" type="button" onclick="toggleTheme()" aria-label="Toggle theme" title="Theme" data-i18n-aria="a11y.toggleTheme" data-i18n-title="a11y.theme">
                     <svg class="icon-sun" viewBox="0 0 24 24" fill="currentColor"><path d="M6.76 4.84l-1.8-1.79-1.41 1.41 1.79 1.79 1.42-1.41zM4 10.5H1v2h3v-2zm9-9.95h-2V3.5h2V.55zm7.45 3.91l-1.41-1.41-1.79 1.79 1.41 1.41 1.79-1.79zm-3.21 13.7l1.79 1.8 1.41-1.41-1.8-1.79-1.4 1.4zM20 10.5v2h3v-2h-3zm-8-5c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm-1 16.95h2V19.5h-2v2.95zm-7.45-3.91l1.41 1.41 1.79-1.8-1.41-1.41-1.79 1.8z"/></svg>
                     <svg class="icon-moon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
                 </button>
                 <div class="lang-switch">
-                    <select class="lang-select" id="langSelect" aria-label="Language" onchange="setLang(this.value)">
+                    <select class="lang-select" id="langSelect" aria-label="Language" data-i18n-aria="a11y.language" onchange="setLang(this.value)">
                         <option value="en">English</option>
                         <option value="ru">Русский</option>
                         <option value="tr">Türkçe</option>
@@ -160,7 +160,7 @@
         <div class="mode-desc" id="romHint"><span class="skeleton skeleton-text" style="width: 65%; height: 11px;"></span></div>
 
         <div class="btn-grid-2" id="romActions" style="margin-top: 12px;">
-            <button class="btn btn-primary" id="btnRepatch" type="button" onclick="runRepatch()">
+            <button class="btn btn-primary" id="btnRepatch" type="button" onclick="runRepatch()" disabled>
                 <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
                 <span data-i18n="rom.repatch">Re-patch now</span>
             </button>
@@ -176,7 +176,7 @@
         </button>
 
         <div class="btn-grid-2" style="margin-top: 8px;">
-            <button class="btn" type="button" onclick="exportFullProfile()">
+            <button class="btn" id="btnBackupProfile" type="button" onclick="exportFullProfile()">
                 <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
                 <span data-i18n="profile.backup" data-strip-emoji="1">Backup All</span>
             </button>
@@ -232,7 +232,7 @@
             <span class="skeleton skeleton-text" style="width: 75%; height: 11px;"></span>
         </div>
 
-        <div class="btn-grid-2" id="keepActions" style="margin-top: 10px;">
+        <div class="btn-grid-2" id="keepActions" style="margin-top: 10px; display: none;">
             <button class="btn btn-recommend" type="button" onclick="selectKeepRecommended()">
                 <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
                 <span data-i18n="keep.act.recommended" data-strip-emoji="1">Add Recommended</span>
@@ -293,14 +293,25 @@
         <div class="mode-desc" data-i18n="notif.desc">Apps with notifications switched off show nothing, even when their messages arrive.</div>
 
         <div class="notif-actions">
-            <button class="btn btn-accent" id="btnNotifAllOn" type="button" onclick="notifAllOn()">
+            <button class="btn btn-accent" id="btnNotifAllOn" type="button" onclick="notifAllOn()" disabled>
                 <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
                 <span data-i18n="notif.act.allOn" data-strip-emoji="1">Turn All On</span>
             </button>
             <button class="notif-pick" id="btnNotifPick" type="button" onclick="toggleNotifList()" data-i18n="notif.pick.show">Choose apps ▾</button>
         </div>
 
-        <div class="app-list notif-list" id="notifList" style="display: none;"></div>
+        <div class="notif-panel" id="notifPanel" style="display: none;">
+            <div class="filter-tabs notif-filter-tabs">
+                <button class="filter-tab" id="tabNotifOff" type="button" onclick="setNotifFilter('OFF')"><span data-i18n="notif.tab.off">Off</span> (<span id="countNotifOff">0</span>)</button>
+                <button class="filter-tab active" id="tabNotifAll" type="button" onclick="setNotifFilter('ALL')"><span data-i18n="tab.all">All</span> (<span id="countNotifAll">0</span>)</button>
+                <button class="filter-tab" id="tabNotifOn" type="button" onclick="setNotifFilter('ON')"><span data-i18n="notif.tab.on">On</span> (<span id="countNotifOn">0</span>)</button>
+            </div>
+            <div class="search-box notif-search-box">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+                <input type="text" id="notifSearchInput" placeholder="Search package name..." data-i18n-ph="search.placeholder" oninput="onNotifSearchInput()">
+            </div>
+            <div class="app-list notif-list" id="notifList" onscroll="handleNotifListScroll()"></div>
+        </div>
     </div>
 
     <!-- App Filter Manager Card (Collapsible Miuix Panel) -->
@@ -313,7 +324,7 @@
                 <span class="card-title-text" id="listTitle" data-i18n="list.title.all">Installed Apps</span>
             </div>
             <div class="card-header-right">
-                <span id="selectedCount" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 52px; height: 10px;"></span></span>
+                <span id="selectedCount" class="status-pill status-neutral"><span class="skeleton skeleton-text" style="width: 52px; height: 10px;"></span></span>
                 <svg class="panel-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
             </div>
         </div>
@@ -339,14 +350,15 @@
             <button class="btn" type="button" onclick="selectAll(false)" data-i18n="act.clear">Clear</button>
         </div>
 
-        <!-- View Filter Tabs: All / Enabled / Disabled / Active / Stopped / Kept / FSI -->
+        <!-- View Filter Tabs: All / Selected / Unselected / Active / Stopped / Kept / Unfolded / FSI -->
         <div class="filter-tabs">
             <button class="filter-tab active" id="tabFilterAll" type="button" onclick="setViewFilter('ALL')"><span data-i18n="tab.all">All</span> (<span id="countAll">&minus;</span>)</button>
-            <button class="filter-tab" id="tabFilterEnabled" type="button" onclick="setViewFilter('ENABLED')"><span data-i18n="tab.enabled">Enabled</span> (<span id="countEnabled">&minus;</span>)</button>
-            <button class="filter-tab" id="tabFilterDisabled" type="button" onclick="setViewFilter('DISABLED')"><span data-i18n="tab.disabled">Disabled</span> (<span id="countDisabled">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterEnabled" type="button" onclick="setViewFilter('ENABLED')"><span data-i18n="tab.enabled">Selected</span> (<span id="countEnabled">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterDisabled" type="button" onclick="setViewFilter('DISABLED')"><span data-i18n="tab.disabled">Unselected</span> (<span id="countDisabled">&minus;</span>)</button>
             <button class="filter-tab" id="tabFilterActive" type="button" onclick="setViewFilter('ACTIVE')"><span data-i18n="tab.active">Active</span> (<span id="countActive"><span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span></span>)</button>
             <button class="filter-tab" id="tabFilterStopped" type="button" onclick="setViewFilter('STOPPED')"><span data-i18n="tab.stopped">Stopped</span> (<span id="countStopped"><span class="skeleton skeleton-text" style="width: 14px; height: 10px;"></span></span>)</button>
             <button class="filter-tab" id="tabFilterKept" type="button" onclick="setViewFilter('KEPT')"><span data-i18n="tab.kept">Kept</span> (<span id="countKept">&minus;</span>)</button>
+            <button class="filter-tab" id="tabFilterUnfold" type="button" onclick="setViewFilter('UNFOLD')"><span data-i18n="tab.unfold">Unfolded</span> (<span id="countUnfold">&minus;</span>)</button>
             <button class="filter-tab" id="tabFilterFsi" type="button" onclick="setViewFilter('FSI')"><span data-i18n="tab.fsi">FSI</span> (<span id="countFsi">&minus;</span>)</button>
         </div>
 
@@ -399,7 +411,7 @@
                 </span>
                 <span class="card-title-text" data-i18n="sound.title">Sound Anti-Mute</span>
             </div>
-            <span id="soundBadge" class="status-pill status-stopped" data-i18n="sound.badge.stock">STOCK DEFAULT</span>
+            <span id="soundBadge" class="status-pill status-stopped"><span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span></span>
         </div>
 
         <div class="mode-desc" data-i18n="sound.desc" style="margin-bottom: 6px;">
@@ -412,8 +424,8 @@
                     <div class="sound-name" data-i18n="sound.feat.miui_cooldown">MIUI 10s Burst Mute</div>
                     <div class="sound-hint" data-i18n="sound.feat.miui_cooldown.hint">Disables 10s muting for successive notification bursts</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchMiuiCooldown" onchange="toggleSoundFeature('miui_cooldown', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchMiuiCooldown" disabled onchange="toggleSoundFeature('miui_cooldown', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -423,8 +435,8 @@
                     <div class="sound-name" data-i18n="sound.feat.android15_cooldown">Android 15 Cooldown</div>
                     <div class="sound-hint" data-i18n="sound.feat.android15_cooldown.hint">Disables politeness and avalanche volume reduction</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchA15Cooldown" onchange="toggleSoundFeature('android15_cooldown', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchA15Cooldown" disabled onchange="toggleSoundFeature('android15_cooldown', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -434,8 +446,8 @@
                     <div class="sound-name" data-i18n="sound.feat.offbody">Off-Body Sensor Mute</div>
                     <div class="sound-hint" data-i18n="sound.feat.offbody.hint">Prevents muting when phone is on table or in pocket</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchOffbody" onchange="toggleSoundFeature('offbody_mute', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchOffbody" disabled onchange="toggleSoundFeature('offbody_mute', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -445,8 +457,8 @@
                     <div class="sound-name" id="labelGroupAlertFix" data-i18n="sound.feat.group_alert">Grouped Notification Alerts</div>
                     <div class="sound-hint" data-i18n="sound.feat.group_alert.hint">Bypasses AOSP group muting so email/thread notifications always sound &amp; vibrate</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchGroupAlertFix" aria-labelledby="labelGroupAlertFix" onchange="toggleAlertFix('group_alert_fix', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchGroupAlertFix" aria-labelledby="labelGroupAlertFix" disabled onchange="toggleAlertFix('group_alert_fix', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -456,8 +468,8 @@
                     <div class="sound-name" id="labelAntiMuteUpdate" data-i18n="sound.feat.anti_mute_update">Anti-Mute on App Update</div>
                     <div class="sound-hint" data-i18n="sound.feat.anti_mute_update.hint">Prevents apps from canceling alerts on rapid background updates</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchAntiMuteUpdate" aria-labelledby="labelAntiMuteUpdate" onchange="toggleAlertFix('anti_mute_update', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchAntiMuteUpdate" aria-labelledby="labelAntiMuteUpdate" disabled onchange="toggleAlertFix('anti_mute_update', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -467,16 +479,22 @@
                     <div class="sound-name" id="labelUnthrottleAlert" data-i18n="sound.feat.unthrottle_alert">Unthrottle Audio Alert Rate Limit</div>
                     <div class="sound-hint" data-i18n="sound.feat.unthrottle_alert.hint">Prevents Android from muting consecutive notification chimes ("Muting recently noisy") when multiple messages arrive in rapid succession</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchUnthrottleAlert" aria-labelledby="labelUnthrottleAlert" onchange="toggleAlertFix('unthrottle_alert', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchUnthrottleAlert" aria-labelledby="labelUnthrottleAlert" disabled onchange="toggleAlertFix('unthrottle_alert', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
         </div>
 
         <div class="action-stack" style="margin-top: 10px;">
-            <button class="btn btn-primary btn-full" id="btnApplySound" type="button" onclick="applySoundFix()" data-i18n="sound.btn.apply" data-strip-emoji="1">Eliminate Sound Silencing</button>
-            <button class="btn btn-full" id="btnRestoreSound" type="button" onclick="restoreSoundFix()" data-i18n="sound.btn.restore" data-strip-emoji="1" style="display: none;">Restore Defaults</button>
+            <button class="btn btn-primary btn-full" id="btnApplySound" type="button" onclick="applySoundFix()" disabled>
+                <span class="spinner-small btn-spinner" style="display: none;"></span>
+                <span class="btn-label" data-i18n="sound.btn.apply" data-strip-emoji="1">Eliminate Sound Silencing</span>
+            </button>
+            <button class="btn btn-full" id="btnRestoreSound" type="button" onclick="restoreSoundFix()" style="display: none;">
+                <span class="spinner-small btn-spinner" style="display: none;"></span>
+                <span class="btn-label" data-i18n="sound.btn.restore" data-strip-emoji="1">Restore Defaults</span>
+            </button>
         </div>
     </div>
 
@@ -502,8 +520,8 @@
                     <div class="sound-name" data-i18n="sync.feat.boot">Auto-Sync on Boot</div>
                     <div class="sound-hint" data-i18n="sync.feat.boot.hint">Automatically grant permissions on startup</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncBoot" onchange="updateChannelSyncConfig('auto_sync_boot', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchSyncBoot" disabled onchange="updateChannelSyncConfig('auto_sync_boot', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -513,8 +531,8 @@
                     <div class="sound-name" data-i18n="sync.feat.sound">Sound Alerts</div>
                     <div class="sound-hint" data-i18n="sync.feat.sound.hint">Allow audible ringtone for target channels</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncSound" onchange="updateChannelSyncConfig('sync_sound', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchSyncSound" disabled onchange="updateChannelSyncConfig('sync_sound', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -524,8 +542,8 @@
                     <div class="sound-name" data-i18n="sync.feat.vibration">Vibration</div>
                     <div class="sound-hint" data-i18n="sync.feat.vibration.hint">Allow haptic vibration for target channels</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncVib" onchange="updateChannelSyncConfig('sync_vibration', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchSyncVib" disabled onchange="updateChannelSyncConfig('sync_vibration', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -535,8 +553,8 @@
                     <div class="sound-name" data-i18n="sync.feat.lockscreen">Lockscreen Display</div>
                     <div class="sound-hint" data-i18n="sync.feat.lockscreen.hint">Show notifications &amp; wake screen on keyguard</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncLock" onchange="updateChannelSyncConfig('sync_lockscreen', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchSyncLock" disabled onchange="updateChannelSyncConfig('sync_lockscreen', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -546,16 +564,22 @@
                     <div class="sound-name" data-i18n="sync.feat.float">Floating Banners (Heads-Up)</div>
                     <div class="sound-hint" data-i18n="sync.feat.float.hint">Display pop-up banners over running apps</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncFloat" onchange="updateChannelSyncConfig('sync_float', this.checked)">
+                <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchSyncFloat" disabled onchange="updateChannelSyncConfig('sync_float', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
         </div>
 
         <div class="btn-grid-2" style="margin-top: 10px;">
-            <button class="btn btn-primary" id="btnRunSync" type="button" onclick="triggerChannelSync(false)" data-i18n="sync.btn.run" data-strip-emoji="1">Sync Channels Now</button>
-            <button class="btn" id="btnForceSync" type="button" onclick="triggerChannelSync(true)" data-i18n="sync.btn.force" data-strip-emoji="1">Force Re-Sync</button>
+            <button class="btn btn-primary" id="btnRunSync" type="button" onclick="triggerChannelSync(false)" disabled>
+                <span class="spinner-small btn-spinner" style="display: none;"></span>
+                <span class="btn-label" data-i18n="sync.btn.run" data-strip-emoji="1">Sync Channels Now</span>
+            </button>
+            <button class="btn" id="btnForceSync" type="button" onclick="triggerChannelSync(true)" disabled>
+                <span class="spinner-small btn-spinner" style="display: none;"></span>
+                <span class="btn-label" data-i18n="sync.btn.force" data-strip-emoji="1">Force Re-Sync</span>
+            </button>
         </div>
     </div>
 
@@ -610,8 +634,8 @@
                     <div class="sound-name" data-i18n="parity.feat.grace">15s Post-Wake Freeze Grace</div>
                     <div class="sound-hint" data-i18n="parity.feat.grace.hint">Holds an app unfrozen for 15s after an allowed push so it finishes posting notifications (0 idle battery drain)</div>
                 </div>
-                <label class="switch" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchWakeGrace" checked onchange="onToggleWakeGrace(this.checked)">
+                <label class="switch" id="lblSwitchWakeGrace" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
+                    <input type="checkbox" id="switchWakeGrace" disabled onchange="onToggleWakeGrace(this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>

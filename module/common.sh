@@ -8,6 +8,61 @@
 # strategy than the install did.
 # ==============================================================================
 
+# Returns the real PID of the current shell / subshell process in _SELF_PID
+# without spawning a command-substitution subshell (which would read its own
+# transient PID). In POSIX sh, BusyBox ash, and Android mksh, $$ always expands
+# to the parent shell's PID even inside background subshells `( ... ) &`, so
+# lock files written with $$ appear dead once the parent exits.
+_resolve_self_pid() {
+    _SELF_PID=""
+    if [ -r /proc/self/stat ]; then
+        read -r _SELF_PID _ < /proc/self/stat 2>/dev/null || _SELF_PID=""
+        case "$_SELF_PID" in
+            ""|*[!0-9]*) _SELF_PID="" ;;
+        esac
+    fi
+    if [ -z "$_SELF_PID" ] && [ -n "${BASHPID:-}" ]; then
+        case "$BASHPID" in
+            ""|*[!0-9]*) ;;
+            *) _SELF_PID="$BASHPID" ;;
+        esac
+    fi
+    if [ -z "$_SELF_PID" ]; then
+        _SELF_PID=$(exec sh -c 'echo $PPID' 2>/dev/null)
+        case "$_SELF_PID" in
+            ""|*[!0-9]*) _SELF_PID="" ;;
+        esac
+    fi
+    [ -n "$_SELF_PID" ] || _SELF_PID="$$"
+}
+
+# Validates exit status and combined stdout+stderr of Android's `content` CLI.
+# Android `content` frequently prints Java exceptions (e.g. IllegalStateException:
+# Could not find provider) to stderr while still exiting with status 0.
+# Usage: content_op_ok <rc> <combined_output> [required_ere]
+content_op_ok() {
+    _coo_rc="${1:-1}"
+    _coo_out="${2:-}"
+    _coo_pat="${3:-}"
+    [ "$_coo_rc" -eq 0 ] || return 1
+    if [ -n "$_coo_out" ] && printf '%s\n' "$_coo_out" | LC_ALL=C grep -Eq '(IllegalStateException|SecurityException|UnsupportedOperationException|NullPointerException|RuntimeException|Could not find provider|Error while accessing provider|Unknown method|Exception|Error:)'; then
+        return 1
+    fi
+    if [ -n "$_coo_pat" ]; then
+        printf '%s\n' "$_coo_out" | LC_ALL=C grep -Eq "$_coo_pat" || return 1
+    fi
+    return 0
+}
+
+# Validates a package identifier (never starts with '-' so CLI tools like am/pm/
+# cmd appops/pidof/echo never interpret it as an option flag).
+is_valid_pkg_name() {
+    case "${1:-}" in
+        ""|-*) return 1 ;;
+    esac
+    printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'
+}
+
 # Shared atomic directory-based mutex for config/backup/module.prop writes.
 # Fails fast if the parent directory does not exist; reclaims dead-PID locks.
 acquire_file_lock() {
@@ -17,9 +72,11 @@ acquire_file_lock() {
     case "$_afl_dir" in
         */*) [ -d "${_afl_dir%/*}" ] || return 1 ;;
     esac
+    _resolve_self_pid
+    _afl_self="$_SELF_PID"
     while [ "$_afl_tries" -gt 0 ]; do
         if mkdir "$_afl_dir" 2>/dev/null; then
-            echo "$$" > "$_afl_dir/pid" 2>/dev/null || true
+            echo "$_afl_self" > "$_afl_dir/pid" 2>/dev/null || true
             return 0
         fi
         _afl_tries=$((_afl_tries - 1))
@@ -28,8 +85,8 @@ acquire_file_lock() {
             if ! kill -0 "$_afl_pid" 2>/dev/null; then
                 # Atomically rename stale lock before removal so two concurrent
                 # waiters cannot delete each other's newly created lock.
-                if mv "$_afl_dir" "${_afl_dir}.stale.$$" 2>/dev/null; then
-                    rm -rf "${_afl_dir}.stale.$$" 2>/dev/null || true
+                if mv "$_afl_dir" "${_afl_dir}.stale.${_afl_self}" 2>/dev/null; then
+                    rm -rf "${_afl_dir}.stale.${_afl_self}" 2>/dev/null || true
                 fi
                 continue
             fi
@@ -37,8 +94,8 @@ acquire_file_lock() {
             _afl_now=$(date +%s 2>/dev/null || echo 0)
             _afl_ts=$(stat -c %Y "$_afl_dir" 2>/dev/null || echo 0)
             if [ "$_afl_now" -gt 0 ] && [ "$_afl_ts" -gt 0 ] && [ $((_afl_now - _afl_ts)) -gt 60 ]; then
-                if mv "$_afl_dir" "${_afl_dir}.stale.$$" 2>/dev/null; then
-                    rm -rf "${_afl_dir}.stale.$$" 2>/dev/null || true
+                if mv "$_afl_dir" "${_afl_dir}.stale.${_afl_self}" 2>/dev/null; then
+                    rm -rf "${_afl_dir}.stale.${_afl_self}" 2>/dev/null || true
                 fi
                 continue
             fi
@@ -55,8 +112,10 @@ acquire_file_lock() {
 release_file_lock() {
     _rfl_dir="$1"
     [ -n "$_rfl_dir" ] && [ -d "$_rfl_dir" ] || return 0
+    _resolve_self_pid
+    _rfl_self="$_SELF_PID"
     _rfl_pid=$(cat "$_rfl_dir/pid" 2>/dev/null | tr -cd '0-9')
-    if [ -z "$_rfl_pid" ] || [ "$_rfl_pid" = "$$" ]; then
+    if [ -z "$_rfl_pid" ] || [ "$_rfl_pid" = "$_rfl_self" ]; then
         rm -rf "$_rfl_dir" 2>/dev/null || true
     fi
 }
@@ -69,11 +128,12 @@ backup_powerkeeper_state() {
     [ -n "$_pk_conf" ] || return 1
 
     if ! grep -q '^powerkeeper_gms_control=' "$_pk_conf" 2>/dev/null; then
+        _pk_query_status=0
         _pk_gms_ctrl=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-          --where "name='gms_control'" 2>/dev/null)
-        _pk_query_status=$?
-        [ "$_pk_query_status" -eq 0 ] || return 1
+          --where "name='gms_control'" 2>&1) || _pk_query_status=$?
+        content_op_ok "$_pk_query_status" "$_pk_gms_ctrl" || return 1
         [ -n "$_pk_gms_ctrl" ] || return 1
+        printf '%s\n' "$_pk_gms_ctrl" | LC_ALL=C grep -iq 'value=' || return 1
         _pk_gms_ctrl=$(printf '%s\n' "$_pk_gms_ctrl" | LC_ALL=C grep -io 'value=[a-z]*' | head -n1 | cut -d= -f2 | LC_ALL=C tr '[:upper:]' '[:lower:]')
         [ -z "$_pk_gms_ctrl" ] && _pk_gms_ctrl="true"
         echo "powerkeeper_gms_control=${_pk_gms_ctrl}" >> "$_pk_conf"
@@ -85,11 +145,10 @@ backup_powerkeeper_state() {
             continue
         fi
 
+        _pk_query_status=0
         _pk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
-          --where "pkgName='${_pk_pkg}' AND userId=0" 2>/dev/null)
-        _pk_query_status=$?
-        [ "$_pk_query_status" -eq 0 ] || return 1
-        [ -n "$_pk_row" ] || return 1
+          --where "pkgName='${_pk_pkg}' AND userId=0" 2>&1) || _pk_query_status=$?
+        content_op_ok "$_pk_query_status" "$_pk_row" '(Row:|No result found)' || return 1
 
         if printf '%s\n' "$_pk_row" | grep -Fq "pkgName=${_pk_pkg}"; then
             _pk_bg_control=$(printf '%s\n' "$_pk_row" | grep -o 'bgControl=[^,]*' | cut -d= -f2- | head -n1 | tr -d '\r')
@@ -97,8 +156,10 @@ backup_powerkeeper_state() {
             [ -z "$_pk_bg_control" ] && _pk_bg_control="NULL"
             echo "${_pk_exists_key}=1" >> "$_pk_conf"
             echo "powerkeeper_user:${_pk_pkg}:bg_control=${_pk_bg_control}" >> "$_pk_conf"
-        else
+        elif printf '%s\n' "$_pk_row" | LC_ALL=C grep -iq 'No result found'; then
             echo "${_pk_exists_key}=0" >> "$_pk_conf"
+        else
+            return 1
         fi
     done
 }
@@ -109,10 +170,12 @@ ensure_powerkeeper_backup() {
     _pk_lock="${_pk_target_conf}.lock"
     acquire_file_lock "$_pk_lock" 30 || return 1
 
-    _pk_tmp="${_pk_target_conf}.tmp.$$"
+    _resolve_self_pid
+    _pk_tmp="${_pk_target_conf}.tmp.${_SELF_PID}"
     rm -f "$_pk_tmp" 2>/dev/null
     if [ -f "$_pk_target_conf" ]; then
-        if ! tr -d '\000' < "$_pk_target_conf" > "$_pk_tmp" 2>/dev/null; then
+        if [ ! -r "$_pk_target_conf" ] || ! { tr -d '\000' < "$_pk_target_conf" | awk '{ print }' > "$_pk_tmp"; } 2>/dev/null; then
+            rm -f "$_pk_tmp" 2>/dev/null
             release_file_lock "$_pk_lock"
             return 1
         fi
@@ -159,8 +222,13 @@ disarm_powerkeeper_gms() {
         detect_rom_profile
     fi
 
-    _dpk_has_gms=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-      --where "name='gms_control'" 2>/dev/null | grep -o 'value=' | head -n1)
+    _dpk_probe_rc=0
+    _dpk_probe_out=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+      --where "name='gms_control'" 2>&1) || _dpk_probe_rc=$?
+    _dpk_has_gms=""
+    if content_op_ok "$_dpk_probe_rc" "$_dpk_probe_out"; then
+        _dpk_has_gms=$(printf '%s\n' "$_dpk_probe_out" | LC_ALL=C grep -io 'value=' | head -n1)
+    fi
     if [ "${ROM_REGION:-}" != "cn" ] && [ -z "$_dpk_has_gms" ]; then
         return 0
     fi
@@ -174,22 +242,33 @@ disarm_powerkeeper_gms() {
     fi
 
     _dpk_status=0
-    content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-      --method PUT_misc --arg gms_control --extra value:s:false >/dev/null 2>&1 || _dpk_status=1
+    _dpk_rc=0
+    _dpk_out=$(content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+      --method PUT_misc --arg gms_control --extra value:s:false 2>&1) || _dpk_rc=$?
+    content_op_ok "$_dpk_rc" "$_dpk_out" 'Result:' || _dpk_status=1
 
     # GMS needs noRestrict for uninterrupted FCM socket; Play Store uses miuiAuto
     # to avoid background connection loops on China networks.
     for _dpk_pair in "com.google.android.gms:noRestrict" "com.android.vending:miuiAuto"; do
         _dpk_pkg="${_dpk_pair%%:*}"
         _dpk_bg="${_dpk_pair#*:}"
+        _dpk_q_rc=0
         _dpk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
-          --where "pkgName='${_dpk_pkg}' AND userId=0" 2>/dev/null)
+          --where "pkgName='${_dpk_pkg}' AND userId=0" 2>&1) || _dpk_q_rc=$?
+        if ! content_op_ok "$_dpk_q_rc" "$_dpk_row" '(Row:|No result found)'; then
+            _dpk_status=1
+            continue
+        fi
         if printf '%s\n' "$_dpk_row" | grep -Fq "pkgName=${_dpk_pkg}"; then
-            content update --uri content://com.miui.powerkeeper.configure/userTable \
-              --bind "bgControl:s:${_dpk_bg}" --where "pkgName='${_dpk_pkg}' AND userId=0" >/dev/null 2>&1 || _dpk_status=1
+            _dpk_u_rc=0
+            _dpk_u_out=$(content update --uri content://com.miui.powerkeeper.configure/userTable \
+              --bind "bgControl:s:${_dpk_bg}" --where "pkgName='${_dpk_pkg}' AND userId=0" 2>&1) || _dpk_u_rc=$?
+            content_op_ok "$_dpk_u_rc" "$_dpk_u_out" || _dpk_status=1
         else
-            content insert --uri content://com.miui.powerkeeper.configure/userTable \
-              --bind pkgName:s:"${_dpk_pkg}" --bind userId:i:0 --bind "bgControl:s:${_dpk_bg}" >/dev/null 2>&1 || _dpk_status=1
+            _dpk_i_rc=0
+            _dpk_i_out=$(content insert --uri content://com.miui.powerkeeper.configure/userTable \
+              --bind pkgName:s:"${_dpk_pkg}" --bind userId:i:0 --bind "bgControl:s:${_dpk_bg}" 2>&1) || _dpk_i_rc=$?
+            content_op_ok "$_dpk_i_rc" "$_dpk_i_out" || _dpk_status=1
         fi
     done
 
@@ -206,16 +285,20 @@ restore_powerkeeper_state() {
     if grep -q '^powerkeeper_gms_control=' "$_pk_conf" 2>/dev/null; then
         _pk_gms_ctrl=$(awk -F= '$1 == "powerkeeper_gms_control" { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null | tr -d '\r')
         [ -z "$_pk_gms_ctrl" ] && _pk_gms_ctrl="true"
-        content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-          --method PUT_misc --arg gms_control --extra value:s:"$_pk_gms_ctrl" >/dev/null 2>&1 || _pk_restore_status=1
+        _pk_c_rc=0
+        _pk_c_out=$(content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+          --method PUT_misc --arg gms_control --extra value:s:"$_pk_gms_ctrl" 2>&1) || _pk_c_rc=$?
+        content_op_ok "$_pk_c_rc" "$_pk_c_out" 'Result:' || _pk_restore_status=1
     fi
 
     for _pk_pkg in com.google.android.gms com.android.vending; do
         _pk_existed=$(awk -F= -v key="powerkeeper_user:${_pk_pkg}:exists" \
           '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null | tr -d '\r')
         if [ "$_pk_existed" = "0" ]; then
-            content delete --uri content://com.miui.powerkeeper.configure/userTable \
-              --where "pkgName='${_pk_pkg}' AND userId=0" >/dev/null 2>&1 || _pk_restore_status=1
+            _pk_d_rc=0
+            _pk_d_out=$(content delete --uri content://com.miui.powerkeeper.configure/userTable \
+              --where "pkgName='${_pk_pkg}' AND userId=0" 2>&1) || _pk_d_rc=$?
+            content_op_ok "$_pk_d_rc" "$_pk_d_out" || _pk_restore_status=1
         elif [ "$_pk_existed" = "1" ]; then
             _pk_bg_control=$(awk -F= -v key="powerkeeper_user:${_pk_pkg}:bg_control" \
               '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$_pk_conf" 2>/dev/null | tr -d '\r')
@@ -224,10 +307,10 @@ restore_powerkeeper_state() {
                 continue
             fi
 
+            _pk_query_status=0
             _pk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
-              --where "pkgName='${_pk_pkg}' AND userId=0" 2>/dev/null)
-            _pk_query_status=$?
-            if [ "$_pk_query_status" -ne 0 ] || [ -z "$_pk_row" ]; then
+              --where "pkgName='${_pk_pkg}' AND userId=0" 2>&1) || _pk_query_status=$?
+            if ! content_op_ok "$_pk_query_status" "$_pk_row" '(Row:|No result found)'; then
                 _pk_restore_status=1
                 continue
             fi
@@ -237,11 +320,15 @@ restore_powerkeeper_state() {
                 _pk_binding="bgControl:s:${_pk_bg_control}"
             fi
             if printf '%s\n' "$_pk_row" | grep -Fq "pkgName=${_pk_pkg}"; then
-                content update --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind "$_pk_binding" --where "pkgName='${_pk_pkg}' AND userId=0" >/dev/null 2>&1 || _pk_restore_status=1
+                _pk_u_rc=0
+                _pk_u_out=$(content update --uri content://com.miui.powerkeeper.configure/userTable \
+                  --bind "$_pk_binding" --where "pkgName='${_pk_pkg}' AND userId=0" 2>&1) || _pk_u_rc=$?
+                content_op_ok "$_pk_u_rc" "$_pk_u_out" || _pk_restore_status=1
             else
-                content insert --uri content://com.miui.powerkeeper.configure/userTable \
-                  --bind pkgName:s:"$_pk_pkg" --bind userId:i:0 --bind "$_pk_binding" >/dev/null 2>&1 || _pk_restore_status=1
+                _pk_i_rc=0
+                _pk_i_out=$(content insert --uri content://com.miui.powerkeeper.configure/userTable \
+                  --bind pkgName:s:"$_pk_pkg" --bind userId:i:0 --bind "$_pk_binding" 2>&1) || _pk_i_rc=$?
+                content_op_ok "$_pk_i_rc" "$_pk_i_out" || _pk_restore_status=1
             fi
         fi
     done
@@ -404,16 +491,38 @@ saved_fsi_appop_mode() {
 # module's own "allow", so re-recording would erase the user's real setting.
 backup_fsi_appops() {
     _bf_conf="$1"
-    _bf_pkg="$2"
-    if [ -z "$_bf_conf" ] || [ -z "$_bf_pkg" ]; then
+    _bf_raw_pkg="$2"
+    _bf_user="${3:-0}"
+    _bf_pkg="$_bf_raw_pkg"
+    case "$_bf_pkg" in
+        *:*)
+            _bf_user="${_bf_pkg%%:*}"
+            _bf_pkg="${_bf_pkg#*:}"
+            ;;
+    esac
+    case "$_bf_user" in
+        ""|*[!0-9]*) _bf_user="0" ;;
+    esac
+    if [ -z "$_bf_conf" ] || ! is_valid_pkg_name "$_bf_pkg"; then
         return 1
     fi
+    _bf_key_pkg="$_bf_pkg"
+    [ "$_bf_user" != "0" ] && _bf_key_pkg="${_bf_user}:${_bf_pkg}"
+
     _bf_lock="${_bf_conf}.lock"
     acquire_file_lock "$_bf_lock" 30 || return 1
-    # Braces around the redirect: a failing `>` is reported by the shell before
-    # a trailing 2>/dev/null on the command itself can suppress it.
-    if [ ! -f "$_bf_conf" ]; then
-        if ! { : > "$_bf_conf"; } 2>/dev/null; then
+    _resolve_self_pid
+    _bf_tmp="${_bf_conf}.tmp.${_SELF_PID}"
+    rm -f "$_bf_tmp" 2>/dev/null
+    if [ -f "$_bf_conf" ]; then
+        if [ ! -r "$_bf_conf" ] || ! { tr -d '\000' < "$_bf_conf" | awk '{ print }' > "$_bf_tmp"; } 2>/dev/null; then
+            rm -f "$_bf_tmp" 2>/dev/null
+            release_file_lock "$_bf_lock"
+            return 1
+        fi
+    else
+        if ! { : > "$_bf_tmp"; } 2>/dev/null; then
+            rm -f "$_bf_tmp" 2>/dev/null
             release_file_lock "$_bf_lock"
             return 1
         fi
@@ -421,19 +530,28 @@ backup_fsi_appops() {
 
     for _bf_op in $FSI_APPOPS; do
         # Exact key comparison, not a regex: a package name is full of dots.
-        awk -F= -v key="fsi_appop:${_bf_pkg}:${_bf_op}" '
+        awk -F= -v key="fsi_appop:${_bf_key_pkg}:${_bf_op}" '
             $1 == key { found = 1; exit } END { exit found ? 0 : 1 }
-        ' "$_bf_conf" 2>/dev/null && continue
-        _bf_mode=$(read_appop_mode "$_bf_pkg" "$_bf_op")
-        if ! echo "fsi_appop:${_bf_pkg}:${_bf_op}=${_bf_mode}" >> "$_bf_conf" 2>/dev/null; then
+        ' "$_bf_tmp" 2>/dev/null && continue
+        _bf_mode=$(read_appop_mode "$_bf_key_pkg" "$_bf_op")
+        if ! printf 'fsi_appop:%s:%s=%s\n' "$_bf_key_pkg" "$_bf_op" "$_bf_mode" >> "$_bf_tmp" 2>/dev/null; then
+            rm -f "$_bf_tmp" 2>/dev/null
             release_file_lock "$_bf_lock"
             return 1
         fi
     done
-    chmod 0600 "$_bf_conf" 2>/dev/null || true
-    _aot_sync "$_bf_conf"
+
+    chmod 0600 "$_bf_tmp" 2>/dev/null || true
+    _aot_sync "$_bf_tmp"
+    _bf_mv_rc=0
+    mv -f "$_bf_tmp" "$_bf_conf" 2>/dev/null || _bf_mv_rc=1
+    if [ "$_bf_mv_rc" -eq 0 ]; then
+        _aot_sync "$(dirname "$_bf_conf")"
+    else
+        rm -f "$_bf_tmp" 2>/dev/null
+    fi
     release_file_lock "$_bf_lock"
-    return 0
+    return "$_bf_mv_rc"
 }
 
 # Drop a package's records once its previous state has been put back, so that a
@@ -448,12 +566,13 @@ forget_fsi_appops() {
     _ff_lock="${_ff_conf}.lock"
     acquire_file_lock "$_ff_lock" 30 || return 1
 
-    _ff_tmp="${_ff_conf}.tmp.$$"
+    _resolve_self_pid
+    _ff_tmp="${_ff_conf}.tmp.${_SELF_PID}"
     # Drop this package's records by exact key prefix. grep would treat the dots
     # in a package name as wildcards and could take a neighbour's records with it.
-    if awk -F= -v pfx="fsi_appop:${_ff_pkg}:" '
+    if tr -d '\000' < "$_ff_conf" 2>/dev/null | awk -F= -v pfx="fsi_appop:${_ff_pkg}:" '
         index($1, pfx) == 1 { next } { print }
-    ' "$_ff_conf" > "$_ff_tmp" 2>/dev/null; then
+    ' > "$_ff_tmp" 2>/dev/null; then
         chmod 0600 "$_ff_tmp" 2>/dev/null || true
         _aot_sync "$_ff_tmp"
         if mv -f "$_ff_tmp" "$_ff_conf" 2>/dev/null; then
@@ -491,9 +610,12 @@ apply_fsi_appops() {
     case "$_af_user" in
         ""|*[!0-9]*) _af_user="0" ;;
     esac
-    [ -z "$_af_pkg" ] && return 1
+    is_valid_pkg_name "$_af_pkg" || return 1
 
-    backup_fsi_appops "$_af_conf" "$_af_raw_pkg" || return 1
+    _af_key_pkg="$_af_pkg"
+    [ "$_af_user" != "0" ] && _af_key_pkg="${_af_user}:${_af_pkg}"
+
+    backup_fsi_appops "$_af_conf" "$_af_key_pkg" || return 1
     for _af_op in $FSI_APPOPS; do
         if [ "$_af_user" = "0" ]; then
             cmd appops set "$_af_pkg" "$_af_op" allow 2>/dev/null || true
@@ -508,7 +630,7 @@ apply_fsi_appops() {
 # Pass "keep" as the third argument to leave the records in place: uninstall
 # needs them to survive into the staged restore conf, so that the boot-time pass
 # can repeat the restoration for anything that could not be set while the module
-# was being removed.
+# was being removed. Preserves backup entries if any `cmd appops set` fails.
 restore_fsi_appops() {
     _rf_conf="$1"
     _rf_raw_pkg="$2"
@@ -524,18 +646,391 @@ restore_fsi_appops() {
     case "$_rf_user" in
         ""|*[!0-9]*) _rf_user="0" ;;
     esac
-    [ -z "$_rf_pkg" ] && return 1
+    is_valid_pkg_name "$_rf_pkg" || return 1
 
+    _rf_key_pkg="$_rf_pkg"
+    [ "$_rf_user" != "0" ] && _rf_key_pkg="${_rf_user}:${_rf_pkg}"
+
+    _rf_ok=1
     for _rf_op in $FSI_APPOPS; do
-        _rf_mode=$(saved_fsi_appop_mode "$_rf_conf" "$_rf_raw_pkg" "$_rf_op")
+        _rf_mode=$(saved_fsi_appop_mode "$_rf_conf" "$_rf_key_pkg" "$_rf_op")
         if [ "$_rf_user" = "0" ]; then
-            cmd appops set "$_rf_pkg" "$_rf_op" "$_rf_mode" 2>/dev/null || true
+            cmd appops set "$_rf_pkg" "$_rf_op" "$_rf_mode" >/dev/null 2>&1 || _rf_ok=0
         else
-            cmd appops set --user "$_rf_user" "$_rf_pkg" "$_rf_op" "$_rf_mode" 2>/dev/null || true
+            cmd appops set --user "$_rf_user" "$_rf_pkg" "$_rf_op" "$_rf_mode" >/dev/null 2>&1 || _rf_ok=0
         fi
     done
-    [ "$_rf_keep" = "keep" ] || forget_fsi_appops "$_rf_conf" "$_rf_raw_pkg"
+    if [ "$_rf_ok" -eq 1 ]; then
+        [ "$_rf_keep" = "keep" ] || forget_fsi_appops "$_rf_conf" "$_rf_key_pkg"
+        return 0
+    fi
+    return 1
+}
+
+# ==============================================================================
+# Xiaomi Unimportant Notifications (setFoldImportance + Global user_fold)
+# ==============================================================================
+# Verified directly from Xiaomi MiuiSystemUI NotificationProvider, SettingsManager,
+# and NotificationFilterHelper:
+#   - Provider URI: content://statusbar.notification
+#   - Methods: getFoldImportance / setFoldImportance
+#       foldImportance int values: 1 = IMPORTANT (never fold), 0 = DEFAULT, -1 = UNIMPORTANT
+#   - Global toggle: Settings.Global user_fold (> 0 = ON, <= 0 = OFF)
+# All mutations back up stock state under acquire_file_lock before writing so
+# switching modes or uninstalling cleanly restores the user's original settings.
+
+probe_unfold_provider() {
+    command -v content >/dev/null 2>&1 || return 1
+    _pup_rc=0
+    _pup_out=$(content call --uri content://statusbar.notification --method getFoldImportance \
+        --extra package:s:android 2>&1) || _pup_rc=$?
+    content_op_ok "$_pup_rc" "$_pup_out" 'foldImportance='
+}
+
+read_pkg_fold_importance() {
+    _rpi_pkg="$1"
+    if ! is_valid_pkg_name "$_rpi_pkg" || ! command -v content >/dev/null 2>&1; then
+        return 1
+    fi
+    _rpi_rc=0
+    _rpi_out=$(content call --uri content://statusbar.notification --method getFoldImportance \
+        --extra package:s:"$_rpi_pkg" 2>&1) || _rpi_rc=$?
+    content_op_ok "$_rpi_rc" "$_rpi_out" 'foldImportance=' || return 1
+    _rpi_val=$(printf '%s\n' "$_rpi_out" | LC_ALL=C awk '
+        match($0, /foldImportance=-?[0-9]+/) {
+            print substr($0, RSTART + 15, RLENGTH - 15)
+            exit
+        }
+    ')
+    case "$_rpi_val" in
+        -1|0|1) printf '%s\n' "$_rpi_val"; return 0 ;;
+        *)      return 1 ;;
+    esac
+}
+
+set_pkg_fold_importance() {
+    _spi_pkg="$1"
+    _spi_val="$2"
+    is_valid_pkg_name "$_spi_pkg" || return 1
+    case "$_spi_val" in
+        -1|0|1) ;;
+        *) return 1 ;;
+    esac
+    command -v content >/dev/null 2>&1 || return 1
+    _spi_rc=0
+    _spi_out=$(content call --uri content://statusbar.notification --method setFoldImportance \
+        --extra package:s:"$_spi_pkg" --extra foldImportance:i:"$_spi_val" 2>&1) || _spi_rc=$?
+    content_op_ok "$_spi_rc" "$_spi_out" 'Result:'
+}
+
+backup_unfold_user_fold() {
+    _buf_conf="$1"
+    [ -n "$_buf_conf" ] || return 1
+    command -v settings >/dev/null 2>&1 || return 1
+    _buf_lock="${_buf_conf}.lock"
+    acquire_file_lock "$_buf_lock" 30 || return 1
+
+    if [ -f "$_buf_conf" ] && grep -q '^unfold_user_fold=' "$_buf_conf" 2>/dev/null; then
+        release_file_lock "$_buf_lock"
+        return 0
+    fi
+
+    _buf_rc=0
+    _buf_val=$(settings get global user_fold 2>/dev/null) || _buf_rc=$?
+    if [ "$_buf_rc" -ne 0 ]; then
+        release_file_lock "$_buf_lock"
+        return 1
+    fi
+    _buf_val=$(printf '%s' "$_buf_val" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [ -z "$_buf_val" ] || [ "$_buf_val" = "null" ] || [ "$_buf_val" = "NULL" ]; then
+        _buf_val="NULL"
+    fi
+
+    _resolve_self_pid
+    _buf_tmp="${_buf_conf}.tmp.${_SELF_PID}"
+    rm -f "$_buf_tmp" 2>/dev/null
+    if [ -f "$_buf_conf" ]; then
+        if [ ! -r "$_buf_conf" ] || ! { tr -d '\000' < "$_buf_conf" | awk '{ print }' > "$_buf_tmp"; } 2>/dev/null; then
+            rm -f "$_buf_tmp" 2>/dev/null
+            release_file_lock "$_buf_lock"
+            return 1
+        fi
+    else
+        if ! { : > "$_buf_tmp"; } 2>/dev/null; then
+            release_file_lock "$_buf_lock"
+            return 1
+        fi
+    fi
+
+    if ! printf 'unfold_user_fold=%s\n' "$_buf_val" >> "$_buf_tmp" 2>/dev/null; then
+        rm -f "$_buf_tmp" 2>/dev/null
+        release_file_lock "$_buf_lock"
+        return 1
+    fi
+    chmod 0600 "$_buf_tmp" 2>/dev/null || true
+    _aot_sync "$_buf_tmp"
+    _buf_mv_rc=0
+    mv -f "$_buf_tmp" "$_buf_conf" 2>/dev/null || _buf_mv_rc=1
+    if [ "$_buf_mv_rc" -eq 0 ]; then
+        _aot_sync "$(dirname "$_buf_conf")"
+    else
+        rm -f "$_buf_tmp" 2>/dev/null
+    fi
+    release_file_lock "$_buf_lock"
+    return "$_buf_mv_rc"
+}
+
+restore_unfold_user_fold() {
+    _ruf_conf="$1"
+    _ruf_keep="${2:-}"
+    [ -n "$_ruf_conf" ] && [ -f "$_ruf_conf" ] || return 0
+    grep -q '^unfold_user_fold=' "$_ruf_conf" 2>/dev/null || return 0
+
+    _ruf_val=$(awk -F= '$1 == "unfold_user_fold" { print substr($0, index($0, "=") + 1); exit }' "$_ruf_conf" 2>/dev/null | tr -d '\r\n')
+    _ruf_ok=0
+    if command -v settings >/dev/null 2>&1; then
+        if [ -z "$_ruf_val" ] || [ "$_ruf_val" = "NULL" ] || [ "$_ruf_val" = "null" ]; then
+            settings delete global user_fold >/dev/null 2>&1 && _ruf_ok=1
+        else
+            settings put global user_fold "$_ruf_val" >/dev/null 2>&1 && _ruf_ok=1
+        fi
+    fi
+    # Keep the backup record intact when settings restore fails so a later retry
+    # (or uninstall restore-on-boot) can still put the stock value back.
+    [ "$_ruf_ok" -eq 1 ] || return 1
+
+    if [ "$_ruf_keep" != "keep" ]; then
+        _ruf_lock="${_ruf_conf}.lock"
+        if acquire_file_lock "$_ruf_lock" 30; then
+            _resolve_self_pid
+            _ruf_tmp="${_ruf_conf}.tmp.${_SELF_PID}"
+            if tr -d '\000' < "$_ruf_conf" 2>/dev/null | awk -F= '$1 == "unfold_user_fold" { next } { print }' > "$_ruf_tmp" 2>/dev/null; then
+                chmod 0600 "$_ruf_tmp" 2>/dev/null || true
+                _aot_sync "$_ruf_tmp"
+                if mv -f "$_ruf_tmp" "$_ruf_conf" 2>/dev/null; then
+                    _aot_sync "$(dirname "$_ruf_conf")"
+                else
+                    rm -f "$_ruf_tmp" 2>/dev/null
+                fi
+            else
+                rm -f "$_ruf_tmp" 2>/dev/null
+            fi
+            release_file_lock "$_ruf_lock"
+        fi
+    fi
     return 0
+}
+
+backup_unfold_pkg_importance() {
+    _bup_conf="$1"
+    _bup_pkg="$2"
+    [ -n "$_bup_conf" ] && is_valid_pkg_name "$_bup_pkg" || return 1
+    _bup_lock="${_bup_conf}.lock"
+    acquire_file_lock "$_bup_lock" 30 || return 1
+
+    if [ -f "$_bup_conf" ] && awk -F= -v key="unfold_imp:${_bup_pkg}" '
+        $1 == key { found = 1; exit } END { exit found ? 0 : 1 }
+    ' "$_bup_conf" 2>/dev/null; then
+        release_file_lock "$_bup_lock"
+        return 0
+    fi
+
+    if ! _bup_val=$(read_pkg_fold_importance "$_bup_pkg"); then
+        release_file_lock "$_bup_lock"
+        return 1
+    fi
+    case "$_bup_val" in
+        -1|0|1) ;;
+        *)
+            release_file_lock "$_bup_lock"
+            return 1
+            ;;
+    esac
+
+    _resolve_self_pid
+    _bup_tmp="${_bup_conf}.tmp.${_SELF_PID}"
+    rm -f "$_bup_tmp" 2>/dev/null
+    if [ -f "$_bup_conf" ]; then
+        if [ ! -r "$_bup_conf" ] || ! { tr -d '\000' < "$_bup_conf" | awk '{ print }' > "$_bup_tmp"; } 2>/dev/null; then
+            rm -f "$_bup_tmp" 2>/dev/null
+            release_file_lock "$_bup_lock"
+            return 1
+        fi
+    else
+        if ! { : > "$_bup_tmp"; } 2>/dev/null; then
+            release_file_lock "$_bup_lock"
+            return 1
+        fi
+    fi
+
+    if ! printf 'unfold_imp:%s=%s\n' "$_bup_pkg" "$_bup_val" >> "$_bup_tmp" 2>/dev/null; then
+        rm -f "$_bup_tmp" 2>/dev/null
+        release_file_lock "$_bup_lock"
+        return 1
+    fi
+    chmod 0600 "$_bup_tmp" 2>/dev/null || true
+    _aot_sync "$_bup_tmp"
+    _bup_mv_rc=0
+    mv -f "$_bup_tmp" "$_bup_conf" 2>/dev/null || _bup_mv_rc=1
+    if [ "$_bup_mv_rc" -eq 0 ]; then
+        _aot_sync "$(dirname "$_bup_conf")"
+    else
+        rm -f "$_bup_tmp" 2>/dev/null
+    fi
+    release_file_lock "$_bup_lock"
+    return "$_bup_mv_rc"
+}
+
+restore_unfold_pkg_importance() {
+    _rup_conf="$1"
+    _rup_pkg="$2"
+    _rup_keep="${3:-}"
+    is_valid_pkg_name "$_rup_pkg" || return 1
+
+    _rup_val=""
+    if [ -n "$_rup_conf" ] && [ -f "$_rup_conf" ]; then
+        _rup_val=$(awk -F= -v key="unfold_imp:${_rup_pkg}" '
+            $1 == key { print substr($0, index($0, "=") + 1); exit }
+        ' "$_rup_conf" 2>/dev/null | tr -d '\r\n')
+    fi
+    case "$_rup_val" in
+        -1|0|1) ;;
+        *) _rup_val="0" ;;
+    esac
+
+    # Preserve the backup entry if setFoldImportance fails so a later retry or
+    # boot-time restore does not lose the user's original preference.
+    if ! set_pkg_fold_importance "$_rup_pkg" "$_rup_val"; then
+        return 1
+    fi
+
+    if [ "$_rup_keep" != "keep" ] && [ -n "$_rup_conf" ] && [ -f "$_rup_conf" ]; then
+        _rup_lock="${_rup_conf}.lock"
+        if acquire_file_lock "$_rup_lock" 30; then
+            _resolve_self_pid
+            _rup_tmp="${_rup_conf}.tmp.${_SELF_PID}"
+            if tr -d '\000' < "$_rup_conf" 2>/dev/null | awk -F= -v key="unfold_imp:${_rup_pkg}" '
+                $1 == key { next } { print }
+            ' > "$_rup_tmp" 2>/dev/null; then
+                chmod 0600 "$_rup_tmp" 2>/dev/null || true
+                _aot_sync "$_rup_tmp"
+                if mv -f "$_rup_tmp" "$_rup_conf" 2>/dev/null; then
+                    _aot_sync "$(dirname "$_rup_conf")"
+                else
+                    rm -f "$_rup_tmp" 2>/dev/null
+                fi
+            else
+                rm -f "$_rup_tmp" 2>/dev/null
+            fi
+            release_file_lock "$_rup_lock"
+        fi
+    fi
+    return 0
+}
+
+apply_unfold_policy() {
+    _aup_conf="$1"
+    _aup_old_mode="$(printf '%s' "${2:-OFF}" | LC_ALL=C tr '[:lower:]' '[:upper:]')"
+    _aup_new_mode="$(printf '%s' "${3:-OFF}" | LC_ALL=C tr '[:lower:]' '[:upper:]')"
+    _aup_old_pkgs="${4:-}"
+    _aup_new_pkgs="${5:-}"
+    _aup_rc=0
+
+    _aup_has_pkg() {
+        [ -n "$2" ] || return 1
+        printf '%s\n' "$2" | tr ' \t\r' '\n\n\n' | grep -Fqx -- "$1"
+    }
+
+    _aup_backed_pkgs=""
+    if [ -n "$_aup_conf" ] && [ -f "$_aup_conf" ]; then
+        _aup_backed_pkgs=$(tr -d '\000\r' < "$_aup_conf" 2>/dev/null | awk -F= '
+            index($1, "unfold_imp:") == 1 {
+                p = substr($1, 12)
+                if (p != "") print p
+            }
+        ')
+    fi
+
+    case "$_aup_new_mode" in
+        ALL)
+            _aup_restore_list="$_aup_backed_pkgs"
+            if [ "$_aup_old_mode" = "SELECTED" ] && [ -n "$_aup_old_pkgs" ]; then
+                _aup_restore_list="${_aup_restore_list}${_aup_restore_list:+
+}${_aup_old_pkgs}"
+            fi
+            if [ -n "$_aup_restore_list" ]; then
+                _aup_pkgs=$(printf '%s\n' "$_aup_restore_list" | tr ' \t\r' '\n\n\n' | LC_ALL=C awk '/^[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[$0]++')
+                for _aup_pkg in $_aup_pkgs; do
+                    [ -n "$_aup_pkg" ] || continue
+                    restore_unfold_pkg_importance "$_aup_conf" "$_aup_pkg" || _aup_rc=1
+                done
+            fi
+            if command -v settings >/dev/null 2>&1; then
+                if backup_unfold_user_fold "$_aup_conf"; then
+                    settings put global user_fold 0 >/dev/null 2>&1 || _aup_rc=1
+                else
+                    _aup_rc=1
+                fi
+            else
+                _aup_rc=1
+            fi
+            ;;
+        SELECTED)
+            if [ "$_aup_old_mode" = "ALL" ] || { [ -n "$_aup_conf" ] && grep -q '^unfold_user_fold=' "$_aup_conf" 2>/dev/null; }; then
+                restore_unfold_user_fold "$_aup_conf" || _aup_rc=1
+            fi
+            if [ -n "$_aup_new_pkgs" ]; then
+                _aup_pkgs=$(printf '%s\n' "$_aup_new_pkgs" | tr ' \t\r' '\n\n\n' | LC_ALL=C awk '/^[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[$0]++')
+                for _aup_pkg in $_aup_pkgs; do
+                    [ -n "$_aup_pkg" ] || continue
+                    if [ "$_aup_old_mode" != "SELECTED" ] || ! _aup_has_pkg "$_aup_pkg" "$_aup_old_pkgs"; then
+                        if backup_unfold_pkg_importance "$_aup_conf" "$_aup_pkg"; then
+                            set_pkg_fold_importance "$_aup_pkg" 1 || _aup_rc=1
+                        else
+                            _aup_rc=1
+                        fi
+                    fi
+                done
+            fi
+            _aup_drop_list="$_aup_backed_pkgs"
+            if [ "$_aup_old_mode" = "SELECTED" ] && [ -n "$_aup_old_pkgs" ]; then
+                _aup_drop_list="${_aup_drop_list}${_aup_drop_list:+
+}${_aup_old_pkgs}"
+            fi
+            if [ -n "$_aup_drop_list" ]; then
+                _aup_pkgs=$(printf '%s\n' "$_aup_drop_list" | tr ' \t\r' '\n\n\n' | LC_ALL=C awk '/^[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[$0]++')
+                for _aup_pkg in $_aup_pkgs; do
+                    [ -n "$_aup_pkg" ] || continue
+                    if ! _aup_has_pkg "$_aup_pkg" "$_aup_new_pkgs"; then
+                        restore_unfold_pkg_importance "$_aup_conf" "$_aup_pkg" || _aup_rc=1
+                    fi
+                done
+            fi
+            ;;
+        OFF|*)
+            _aup_has_uf=0
+            [ -n "$_aup_conf" ] && grep -q '^unfold_user_fold=' "$_aup_conf" 2>/dev/null && _aup_has_uf=1
+            if [ "$_aup_old_mode" = "OFF" ] && [ "$_aup_has_uf" -eq 0 ] && [ -z "$_aup_backed_pkgs" ]; then
+                return 0
+            fi
+            if [ "$_aup_old_mode" = "ALL" ] || [ "$_aup_has_uf" -eq 1 ]; then
+                restore_unfold_user_fold "$_aup_conf" || _aup_rc=1
+            fi
+            _aup_off_list="$_aup_backed_pkgs"
+            if [ "$_aup_old_mode" = "SELECTED" ] && [ -n "$_aup_old_pkgs" ]; then
+                _aup_off_list="${_aup_off_list}${_aup_off_list:+
+}${_aup_old_pkgs}"
+            fi
+            if [ -n "$_aup_off_list" ]; then
+                _aup_pkgs=$(printf '%s\n' "$_aup_off_list" | tr ' \t\r' '\n\n\n' | LC_ALL=C awk '/^[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[$0]++')
+                for _aup_pkg in $_aup_pkgs; do
+                    [ -n "$_aup_pkg" ] || continue
+                    restore_unfold_pkg_importance "$_aup_conf" "$_aup_pkg" || _aup_rc=1
+                done
+            fi
+            ;;
+    esac
+    return "$_aup_rc"
 }
 
 # Returns a composite signature that uniquely identifies the OS, partition-level framework jars,
@@ -715,7 +1210,7 @@ active_metamodule_dir() {
     if [ -z "$_amd" ]; then
         for _amp in /data/adb/modules/*/module.prop; do
             [ -f "$_amp" ] || continue
-            grep -Eqi '^metamodule=(1|true)[[:space:]]*$' "$_amp" 2>/dev/null || continue
+            LC_ALL=C grep -Eqi '^metamodule=(1|true)[[:space:]]*$' "$_amp" 2>/dev/null || continue
             _amd="${_amp%/module.prop}"
             [ -f "$_amd/disable" ] || [ -f "$_amd/remove" ] || break
             _amd=""
@@ -748,33 +1243,187 @@ framework_jar_conflicts() {
     printf '%s\n' "${_fjc# }"
 }
 
+# Reads a single key=value field from a module's module.prop (CR-stripped).
+metamodule_prop_value() {
+    _mpv_dir="$1"
+    _mpv_key="$2"
+    [ -n "$_mpv_dir" ] && [ -f "$_mpv_dir/module.prop" ] || return 0
+    awk -F= -v k="$_mpv_key" '$1 == k { print substr($0, index($0, "=") + 1); exit }' "$_mpv_dir/module.prop" 2>/dev/null | tr -d '\r'
+}
+
+# Returns a stable "<id>|<versionCode>" signature for an active metamodule
+# directory so boot-loop bypass markers automatically expire when the user
+# updates, downgrades, or switches metamodules.
+metamodule_signature() {
+    _ms_dir="$1"
+    [ -n "$_ms_dir" ] || return 0
+    _ms_id="$(basename "$_ms_dir")"
+    _ms_vc="$(metamodule_prop_value "$_ms_dir" versionCode | tr -cd '0-9')"
+    if [ -z "$_ms_vc" ]; then
+        _ms_vc="$(metamodule_prop_value "$_ms_dir" version | tr -d '\r\n|')"
+    fi
+    printf '%s|%s\n' "$_ms_id" "${_ms_vc:-unknown}"
+}
+
+# Resolves the SELinux chcon binary, preferring Android Toybox /system/bin/chcon
+# so KernelSU BusyBox ASH_STANDALONE=1 never shadows or breaks labeling.
+resolve_chcon() {
+    if [ -n "${XNF_CHCON_BIN:-}" ]; then
+        printf '%s\n' "$XNF_CHCON_BIN"
+        return 0
+    fi
+    if [ -x /system/bin/chcon ]; then
+        printf '%s\n' "/system/bin/chcon"
+        return 0
+    fi
+    command -v chcon 2>/dev/null || true
+}
+
+# True when SELinux is active on the running kernel (or overridden by tests).
+selinux_is_active() {
+    if [ -n "${XNF_SELINUX_ACTIVE:-}" ]; then
+        [ "$XNF_SELINUX_ACTIVE" = "1" ]
+        return $?
+    fi
+    [ -d /sys/fs/selinux ] && [ -r /sys/fs/selinux/enforce ]
+}
+
+# Enforces clean 0755/0644, root:root ownership, and u:object_r:system_file:s0
+# SELinux context on every directory and file inside a staged system/ overlay
+# tree. Fails closed (returns 1) when SELinux is active and chcon or ls -dZ
+# verification of critical framework targets fails.
+# Usage: label_staged_system_tree <system_root> <srv_rel> <miui_rel>
+label_staged_system_tree() {
+    _lst_root="$1"
+    _lst_srv="$2"
+    _lst_miui="$3"
+    [ -d "$_lst_root" ] || return 1
+    [ -f "$_lst_root/$_lst_srv" ] && [ -f "$_lst_root/$_lst_miui" ] || return 1
+
+    find "$_lst_root" -type d -exec chmod 0755 {} \; 2>/dev/null || true
+    find "$_lst_root" -type d -exec chown 0:0 {} \; 2>/dev/null || true
+    find "$_lst_root" -type f -exec chmod 0644 {} \; 2>/dev/null || true
+    find "$_lst_root" -type f -exec chown 0:0 {} \; 2>/dev/null || true
+
+    _lst_chcon="$(resolve_chcon)"
+    if [ -n "$_lst_chcon" ]; then
+        if ! find "$_lst_root" \( -type d -o -type f \) 2>/dev/null | (
+            _rc=0
+            while IFS= read -r _p; do
+                [ -n "$_p" ] || continue
+                "$_lst_chcon" u:object_r:system_file:s0 "$_p" 2>/dev/null || _rc=1
+            done
+            exit "$_rc"
+        ); then
+            if selinux_is_active; then
+                return 1
+            fi
+        fi
+    elif selinux_is_active; then
+        return 1
+    fi
+
+    if selinux_is_active; then
+        _lst_ls="/system/bin/ls"
+        [ -x "$_lst_ls" ] || _lst_ls="ls"
+        [ -n "${XNF_LS_BIN:-}" ] && _lst_ls="$XNF_LS_BIN"
+        for _lst_chk in \
+            "$_lst_root" \
+            "$_lst_root/${_lst_srv%/*}" \
+            "$_lst_root/$_lst_srv" \
+            "$_lst_root/${_lst_miui%/*}" \
+            "$_lst_root/$_lst_miui"; do
+            _lst_ctx="$("$_lst_ls" -dZ "$_lst_chk" 2>/dev/null || true)"
+            case "$_lst_ctx" in
+                *:system_file:*) ;;
+                *) return 1 ;;
+            esac
+        done
+        for _lst_top in system_ext product; do
+            if [ -d "$_lst_root/$_lst_top" ]; then
+                _lst_ctx="$("$_lst_ls" -dZ "$_lst_root/$_lst_top" 2>/dev/null || true)"
+                case "$_lst_ctx" in
+                    *:system_file:*) ;;
+                    *) return 1 ;;
+                esac
+            fi
+        done
+    fi
+    return 0
+}
+
 metamodule_will_mount() {
     METAMODULE_ID=""
+    METAMODULE_SIG=""
+    METAMODULE_SKIP_REASON=""
+    _mm_moddir="${1:-${MODDIR:-/data/adb/modules/fcm_notification_fix}}"
     _mmp="$(active_metamodule_dir)"
     [ -n "$_mmp" ] || return 1
     [ -f "$_mmp/metamount.sh" ] || return 1
     [ -f "$_mmp/disable" ] && return 1
     [ -f "$_mmp/remove" ] && return 1
     METAMODULE_ID="$(basename "$_mmp")"
+    METAMODULE_SIG="$(metamodule_signature "$_mmp")"
+
+    # Respect a version-scoped boot-loop bypass marker written after a failed
+    # delegated boot on this exact metamodule version. Automatically expires
+    # when the metamodule is updated, downgraded, or replaced.
+    if [ -n "$_mm_moddir" ] && [ -s "$_mm_moddir/.metamodule_bypass" ]; then
+        _mm_bypass="$(head -n1 "$_mm_moddir/.metamodule_bypass" 2>/dev/null | tr -d '\r\n')"
+        if [ -n "$_mm_bypass" ] && [ "$_mm_bypass" = "$METAMODULE_SIG" ]; then
+            METAMODULE_SKIP_REASON="previous delegated boot failed on ${METAMODULE_SIG}"
+            return 1
+        fi
+    fi
 
     # Hybrid Mount (hybrid_mount / hybrid-mount): mounts at KernelSU metamount /
     # APatch post-mount, after every post-fs-data.sh, honours skip_mount and maps
     # system/system_ext and system/product like mountify. Check both config dirs.
     case "$METAMODULE_ID" in
         *hybrid*)
-            for _hm_cfg in /data/adb/hybrid_mount/config.toml /data/adb/hybrid-mount/config.toml; do
+            for _hm_dir in /data/adb/hybrid_mount /data/adb/hybrid-mount; do
+                _hm_bl="$_hm_dir/module_blacklist.toml"
+                if [ -f "$_hm_bl" ]; then
+                    if LC_ALL=C awk '
+                        {
+                            line = $0
+                            sub(/#.*/, "", line)
+                        }
+                        line ~ /(^|[^A-Za-z0-9_-])fcm_notification_fix([^A-Za-z0-9_-]|$)/ { found = 1 }
+                        END { exit found ? 0 : 1 }
+                    ' "$_hm_bl" 2>/dev/null; then
+                        return 1
+                    fi
+                fi
+                _hm_cfg="$_hm_dir/config.toml"
                 [ -f "$_hm_cfg" ] || continue
-                if awk '
+                if LC_ALL=C awk '
+                    BEGIN { sec = ""; global_ign = 0; mod_mode = "" }
                     {
                         line = $0
                         sub(/#.*/, "", line)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
                     }
-                    line ~ /^[[:space:]]*\[/ {
-                        insec = (line ~ /^[[:space:]]*\[rules\.["'\'']?fcm_notification_fix["'\'']?\][[:space:]]*$/)
+                    line == "" { next }
+                    line ~ /^\[/ {
+                        if (line ~ /^\[rules\.["'\'']?fcm_notification_fix["'\'']?\]$/) sec = "mod"
+                        else sec = "other"
                         next
                     }
-                    insec && line ~ /^[[:space:]]*(default_)?mode[[:space:]]*=[[:space:]]*["'\'']ignore["'\''][[:space:]]*$/ { found = 1 }
-                    END { exit found ? 0 : 1 }
+                    sec == "" && line ~ /^(default_)?mode[[:space:]]*=[[:space:]]*["'\'']ignore["'\'']$/ {
+                        global_ign = 1
+                    }
+                    sec == "mod" && line ~ /^(default_)?mode[[:space:]]*=/ {
+                        val = line
+                        sub(/^[^=]*=[[:space:]]*/, "", val)
+                        gsub(/^["'\'']|["'\'']$/, "", val)
+                        mod_mode = val
+                    }
+                    END {
+                        if (mod_mode == "ignore") exit 0
+                        if (mod_mode != "") exit 1
+                        exit global_ign ? 0 : 1
+                    }
                 ' "$_hm_cfg" 2>/dev/null; then
                     return 1
                 fi
@@ -782,8 +1431,33 @@ metamodule_will_mount() {
             return 0
             ;;
         meta-overlayfs|meta_overlayfs)
-            # KernelSU v2 official default metamodule: honours skip_mount and
-            # overlays module/system/ over /system and top-level partitions.
+            # KernelSU v2/v3 official meta-overlayfs: dual-directory builds
+            # (modules.img / MODULE_CONTENT_DIR) mount module system/ trees from
+            # inside modules.img rather than /data/adb/modules/<id>/system/, so
+            # post-fs-data.sh hardlinks would be ignored and the device would
+            # boot stock. Check all known image/mount paths and helper scripts
+            # (metamount.sh may be a thin wrapper) and refuse delegation when
+            # dual-directory mode is detected so stealth bind-mount takes over.
+            for _mo_img in \
+                "$_mmp/modules.img" \
+                /data/adb/meta-overlayfs/modules.img \
+                /data/adb/meta_overlayfs/modules.img \
+                /data/adb/ksu/modules.img \
+                /data/adb/modules.img; do
+                [ -f "$_mo_img" ] && return 1
+            done
+            for _mo_mnt in \
+                "$_mmp/mnt" \
+                /data/adb/meta-overlayfs/mnt \
+                /data/adb/meta_overlayfs/mnt; do
+                [ -d "$_mo_mnt" ] && return 1
+            done
+            for _mo_sh in "$_mmp"/*.sh; do
+                [ -f "$_mo_sh" ] || continue
+                if LC_ALL=C grep -Eq '(MODULE_CONTENT_DIR|modules\.img)' "$_mo_sh" 2>/dev/null; then
+                    return 1
+                fi
+            done
             return 0
             ;;
     esac
@@ -795,7 +1469,27 @@ metamodule_will_mount() {
     # post-fs-data.sh, so the firmware guard above still decides first. It has no
     # per-module config; only its own safe mode (/data/adb/nomount/disable) stops it.
     if [ "$METAMODULE_ID" = "nomount" ]; then
-        [ -f /data/adb/nomount/disable ] && return 1
+        if [ -f /data/adb/nomount/disable ]; then
+            METAMODULE_SKIP_REASON="NoMount safe mode active"
+            return 1
+        fi
+        # NoMount v2.4.0 (versionCode=875) introduced VFS file-op / SELinux
+        # regressions on redirected framework JARs (bootloop on HyperOS 4.0.6).
+        # Proactively route XNotifyFix through our in-memory tmpfs stealth mount
+        # (with skip_mount kept intact so NoMount still handles all other modules)
+        # while allowing v2.3.1 (785) and future fixed releases (> 875) to delegate.
+        _nm_vc="$(metamodule_prop_value "$_mmp" versionCode | tr -cd '0-9')"
+        _nm_ver="$(metamodule_prop_value "$_mmp" version | tr -d '\r\n')"
+        case "$_nm_ver" in
+            v2.4.0|v2.4.0\ *|v2.4.0-*|2.4.0|2.4.0\ *|2.4.0-*)
+                METAMODULE_SKIP_REASON="NoMount ${_nm_ver} has known framework JAR VFS incompatibility"
+                return 1
+                ;;
+        esac
+        if [ "$_nm_vc" = "875" ]; then
+            METAMODULE_SKIP_REASON="NoMount versionCode=875 (v2.4.0) has known framework JAR VFS incompatibility"
+            return 1
+        fi
         return 0
     fi
     [ "$METAMODULE_ID" = "mountify" ] || return 1
@@ -976,7 +1670,7 @@ verify_patched_jars() {
             exec "$@"
         ) >"$_vp_tmp/log_${_vp_idx}" 2>&1; then
             _vp_ok=1
-        elif [ -n "$_vp_boot_image" ] && ! grep -qiE 'hard|verif' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null; then
+        elif [ -n "$_vp_boot_image" ] && ! LC_ALL=C grep -qiE 'hard|verif' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null; then
             # Fallback for older ART builds that require explicit --boot-image
             set -- "$@" --boot-image="$_vp_boot_image"
             [ -n "$_vp_bcp" ] && set -- "$@" --runtime-arg "-Xbootclasspath:$_vp_bcp"
@@ -991,7 +1685,7 @@ verify_patched_jars() {
 
         if [ "$_vp_ok" -ne 1 ]; then
             VERIFY_FAILED_JAR="$_vp_dst"
-            VERIFY_FAILED_REASON="$(grep -m1 -iE 'hard|verif|reject|failure|cannot' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null)"
+            VERIFY_FAILED_REASON="$(LC_ALL=C grep -m1 -iE 'hard|verif|reject|failure|cannot' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null)"
             [ -z "$VERIFY_FAILED_REASON" ] && VERIFY_FAILED_REASON="$(tail -n 1 "$_vp_tmp/log_${_vp_idx}" 2>/dev/null)"
             return 1
         fi
@@ -1019,6 +1713,17 @@ AOT_SYS_MAP=".sysmap"
 jar_to_system_oat_base() {
     _jso_jar="$1"
     _jso_isa="$2"
+    # Canonicalize /system/system_ext/* and /system/product/* when the nested
+    # partition entry is a symlink to the real top-level partition, matching how
+    # ART and metamodule overlays resolve system_ext/product OAT paths.
+    case "$_jso_jar" in
+        /system/system_ext/*)
+            [ -L "${SYSTEM_OAT_ROOT_PREFIX}/system/system_ext" ] && _jso_jar="/system_ext/${_jso_jar#/system/system_ext/}"
+            ;;
+        /system/product/*)
+            [ -L "${SYSTEM_OAT_ROOT_PREFIX}/system/product" ] && _jso_jar="/product/${_jso_jar#/system/product/}"
+            ;;
+    esac
     case "$_jso_jar" in
         /apex/*)
             _jso_flat="$(printf '%s' "$_jso_jar" | sed 's|^/||; s|/|@|g')@classes"
@@ -1040,11 +1745,21 @@ jar_to_system_oat_base() {
 
 # Removes legacy /data/dalvik-cache artifacts owned by this module (narrow
 # pattern scope; never touches unrelated apps or odrefresh's apexdata tree).
+# Usage: purge_legacy_dalvik_cache [cache_dir] [isa]
 purge_legacy_dalvik_cache() {
+    _pld_cache="${1:-}"
+    _pld_isa="${2:-}"
     rm -f "$DALVIK_CACHE_ROOT"/*/*@framework@services.jar@classes.* 2>/dev/null
     rm -f "$DALVIK_CACHE_ROOT"/*/*@framework@miui-services.jar@classes.* 2>/dev/null
     rm -f "$DALVIK_CACHE_ROOT"/*/*apprecovery* 2>/dev/null
     rm -f "$DALVIK_CACHE_ROOT"/*/apex@*@javalib@service-* 2>/dev/null
+    if [ -n "$_pld_cache" ] && [ -n "$_pld_isa" ] && [ -s "$_pld_cache/$_pld_isa/$AOT_CACHE_MANIFEST" ]; then
+        while IFS= read -r _pld_name; do
+            [ -n "$_pld_name" ] || continue
+            case "$_pld_name" in */*|.*) continue ;; esac
+            rm -f "$DALVIK_CACHE_ROOT/$_pld_isa/$_pld_name" 2>/dev/null
+        done < "$_pld_cache/$_pld_isa/$AOT_CACHE_MANIFEST"
+    fi
     return 0
 }
 
@@ -1287,12 +2002,19 @@ stage_system_aot_overlay() {
         return 0
     fi
 
-    _so_groups="$(awk -F'|' '
+    _so_ext_sym=0
+    [ -L "${SYSTEM_OAT_ROOT_PREFIX}/system/system_ext" ] && _so_ext_sym=1
+    _so_prod_sym=0
+    [ -L "${SYSTEM_OAT_ROOT_PREFIX}/system/product" ] && _so_prod_sym=1
+
+    _so_groups="$(awk -F'|' -v ext_sym="$_so_ext_sym" -v prod_sym="$_so_prod_sym" '
         NF < 2 { next }
         {
             name = $1; tgt = $2
             if (name == "" || name ~ /\// || name ~ /^\./) next
             if (tgt == "" || index(tgt, "..") > 0) next
+            if (ext_sym == 1 && tgt ~ /^\/system\/system_ext\//) sub(/^\/system/, "", tgt)
+            if (prod_sym == 1 && tgt ~ /^\/system\/product\//) sub(/^\/system/, "", tgt)
             if (tgt ~ /^\/system\/(system_ext|product)\//) next
             if (tgt !~ /^\/(system|system_ext|product)\//) next
             if (tgt ~ /\.odex$/) {
@@ -1360,7 +2082,8 @@ EOF
         fi
         chmod 0644 "$_so_moddir/system/$_so_orel" "$_so_moddir/system/$_so_vrel" 2>/dev/null || true
         chown 0:0 "$_so_moddir/system/$_so_orel" "$_so_moddir/system/$_so_vrel" 2>/dev/null || true
-        chcon u:object_r:system_file:s0 "$_so_moddir/system/$_so_orel" "$_so_moddir/system/$_so_vrel" 2>/dev/null || true
+        _so_chcon="$(resolve_chcon)"
+        [ -n "$_so_chcon" ] && "$_so_chcon" u:object_r:system_file:s0 "$_so_moddir/system/$_so_orel" "$_so_moddir/system/$_so_vrel" 2>/dev/null || true
         _so_count=$((_so_count + 2))
 
         if [ -n "$_so_an" ] && [ -n "$_so_at" ] && [ -s "$_so_cdir/$_so_an" ]; then
@@ -1372,7 +2095,7 @@ EOF
                        cp -f "$_so_cdir/$_so_an" "$_so_moddir/system/$_so_arel" 2>/dev/null; then
                         chmod 0644 "$_so_moddir/system/$_so_arel" 2>/dev/null || true
                         chown 0:0 "$_so_moddir/system/$_so_arel" 2>/dev/null || true
-                        chcon u:object_r:system_file:s0 "$_so_moddir/system/$_so_arel" 2>/dev/null || true
+                        [ -n "$_so_chcon" ] && "$_so_chcon" u:object_r:system_file:s0 "$_so_moddir/system/$_so_arel" 2>/dev/null || true
                         _so_count=$((_so_count + 1))
                     fi
                 fi
@@ -2235,7 +2958,7 @@ notif_set() {
             _nset_pkg="${_nset_pkg#*:}"
             ;;
     esac
-    [ -n "$_nset_pkg" ] || return 1
+    is_valid_pkg_name "$_nset_pkg" || return 1
     case "$_nset_user" in
         ""|*[!0-9]*) return 1 ;;
     esac
@@ -2285,7 +3008,8 @@ collect_diagnostics() {
     _cd_mount_mode="stock"
     if [ "$_cd_live_srv" = "patched" ] || [ "$_cd_live_miui" = "patched" ]; then
         _cd_stealth=0
-        if [ -r /proc/self/mountinfo ]; then
+        _cd_mi="${DIAG_MOUNTINFO:-/proc/self/mountinfo}"
+        if [ -r "$_cd_mi" ]; then
             if awk -v s="/system/framework/services.jar" -v m="$_cd_miui_path" '
                 ($5 == s || (m != "" && $5 == m)) {
                     for (i = 6; i <= NF; i++) {
@@ -2296,7 +3020,7 @@ collect_diagnostics() {
                     }
                 }
                 END { exit found ? 0 : 1 }
-            ' /proc/self/mountinfo 2>/dev/null; then
+            ' "$_cd_mi" 2>/dev/null; then
                 _cd_stealth=1
             fi
         fi
@@ -2423,8 +3147,45 @@ collect_diagnostics() {
     if [ "$_cd_cg_frozen" -eq 1 ]; then
         _cd_greezer="monitored"
     else
-        _cd_gms_pids=$(ps -A -o PID,NAME 2>/dev/null | awk '$2 ~ /^com\.google\.android\.gms($|[:.])/ && $1 ~ /^[0-9]+$/ { out = out (out ? "," : "") $1 } END { print out }' || true)
-        [ -z "$_cd_gms_pids" ] && _cd_gms_pids=$(pidof com.google.android.gms com.google.android.gms.persistent com.google.android.gms.unstable 2>/dev/null | tr ' ' ',' || true)
+        # BusyBox ASH_STANDALONE=1 rejects Toybox `ps -A -o PID,NAME`. Prefer
+        # Android /system/bin/ps when present (unless tests override DIAG_PS_BIN
+        # or DIAG_PROC_ROOT), then BusyBox `ps -o pid,args`, then direct
+        # /proc/[0-9]*/cmdline scanning, and finally pidof.
+        _cd_gms_pids=""
+        _cd_ps_bin="${DIAG_PS_BIN:-}"
+        if [ -z "$_cd_ps_bin" ] && [ -z "${DIAG_PROC_ROOT:-}" ] && [ -x /system/bin/ps ]; then
+            _cd_ps_bin="/system/bin/ps"
+        elif [ -z "$_cd_ps_bin" ]; then
+            _cd_ps_bin="ps"
+        fi
+        if _cd_ps_out=$("$_cd_ps_bin" -A -o PID,NAME 2>/dev/null); then
+            _cd_gms_pids=$(printf '%s\n' "$_cd_ps_out" | awk '$2 ~ /^com\.google\.android\.gms($|[:.])/ && $1 ~ /^[0-9]+$/ { out = out (out ? "," : "") $1 } END { print out }' || true)
+        elif _cd_ps_out=$("$_cd_ps_bin" -o pid,args 2>/dev/null); then
+            _cd_gms_pids=$(printf '%s\n' "$_cd_ps_out" | awk '$2 ~ /^com\.google\.android\.gms($|[:.])/ && $1 ~ /^[0-9]+$/ { out = out (out ? "," : "") $1 } END { print out }' || true)
+        fi
+        if [ -z "$_cd_gms_pids" ]; then
+            _cd_proc_root="${DIAG_PROC_ROOT:-/proc}"
+            if [ -d "$_cd_proc_root" ]; then
+                for _cd_pdir in "$_cd_proc_root"/[0-9]*; do
+                    [ -r "$_cd_pdir/cmdline" ] || continue
+                    _cd_p="${_cd_pdir##*/}"
+                    case "$_cd_p" in ""|*[!0-9]*) continue ;; esac
+                    _cd_raw=""
+                    IFS= read -r _cd_raw < "$_cd_pdir/cmdline" 2>/dev/null || true
+                    case "$_cd_raw" in
+                        com.google.android.gms*)
+                            _cd_argv0=$(tr '\0' '\n' < "$_cd_pdir/cmdline" 2>/dev/null | head -n1)
+                            case "$_cd_argv0" in
+                                com.google.android.gms|com.google.android.gms:*|com.google.android.gms.*)
+                                    _cd_gms_pids="${_cd_gms_pids}${_cd_gms_pids:+,}${_cd_p}"
+                                    ;;
+                            esac
+                            ;;
+                    esac
+                done
+            fi
+        fi
+        [ -z "$_cd_gms_pids" ] && _cd_gms_pids=$(pidof com.google.android.gms com.google.android.gms.persistent com.google.android.gms.unstable com.google.android.gms:persistent 2>/dev/null | tr ' ' ',' || true)
         _cd_gz_dump="$(dumpsys greezer 2>/dev/null || true)"
         [ -z "$_cd_gz_dump" ] && _cd_gz_dump="$(cmd greezer list 2>/dev/null || true)"
         if [ -n "$_cd_gz_dump" ]; then
@@ -2596,14 +3357,39 @@ collect_diagnostics() {
     # 7. PowerKeeper gms_control & iptables gms_wall rule count
     _cd_pk_ctrl=""
     if command -v content >/dev/null 2>&1; then
-        _cd_pk_ctrl=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-          --where "name='gms_control'" 2>/dev/null | LC_ALL=C grep -io 'value=[a-z]*' | head -n1 | cut -d= -f2 | LC_ALL=C tr '[:upper:]' '[:lower:]' || true)
+        _cd_pk_rc=0
+        _cd_pk_out=$(content query --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+          --where "name='gms_control'" 2>&1) || _cd_pk_rc=$?
+        if content_op_ok "$_cd_pk_rc" "$_cd_pk_out"; then
+            _cd_pk_ctrl=$(printf '%s\n' "$_cd_pk_out" | LC_ALL=C grep -io 'value=[a-z]*' | head -n1 | cut -d= -f2 | LC_ALL=C tr '[:upper:]' '[:lower:]' || true)
+        fi
     fi
     if [ -z "$_cd_pk_ctrl" ]; then
-        _cd_glob="$(getprop ro.product.mod_device 2>/dev/null | grep -i 'global' || \
-                    getprop ro.miui.customized.region 2>/dev/null | grep -i 'global' || \
-                    getprop ro.build.characteristics 2>/dev/null | grep -i 'global' || true)"
-        if [ -n "$_cd_glob" ]; then
+        _cd_is_global=0
+        _cd_glob="$(getprop ro.product.mod_device 2>/dev/null | LC_ALL=C grep -i 'global' || \
+                    getprop ro.miui.customized.region 2>/dev/null | LC_ALL=C grep -i 'global' || \
+                    getprop ro.build.characteristics 2>/dev/null | LC_ALL=C grep -i 'global' || true)"
+        [ -n "$_cd_glob" ] && _cd_is_global=1
+        _cd_inc="$(getprop ro.build.version.incremental 2>/dev/null || true)"
+        if [ "$_cd_is_global" -eq 0 ]; then
+            case "$_cd_inc" in
+                *MIXM*|*mixm*|*EUXM*|*euxm*|*INXM*|*inxm*|*IDXM*|*idxm*|*RUXM*|*ruxm*|*TRXM*|*trxm*|*TWXM*|*twxm*|*JPXM*|*jpxm*|*KRXM*|*krxm*)
+                    _cd_is_global=1 ;;
+            esac
+        fi
+        if [ "$_cd_is_global" -eq 0 ]; then
+            _cd_breg="$(getprop ro.miui.build.region 2>/dev/null | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+            [ -z "$_cd_breg" ] && _cd_breg="$(getprop ro.vendor.miui.region 2>/dev/null | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+            case "$_cd_breg" in
+                ""|cn) ;;
+                *) _cd_is_global=1 ;;
+            esac
+        fi
+        if [ "$_cd_is_global" -eq 0 ] && [ -n "$_cd_inc" ] && command -v detect_rom_profile >/dev/null 2>&1; then
+            _cd_prof_reg="$(detect_rom_profile; printf '%s' "${ROM_REGION:-}")"
+            [ "$_cd_prof_reg" = "global" ] && _cd_is_global=1
+        fi
+        if [ "$_cd_is_global" -eq 1 ]; then
             _cd_pk_ctrl="global_na"
         else
             _cd_pk_ctrl="unknown"
@@ -2680,7 +3466,8 @@ notif_update_description() {
     else
         _nd_count="🔔 ${_nd_on} on · 🔕 ${_nd_off} off"
     fi
-    _nd_tmp="${_nd_prop}.tmp.$$"
+    _resolve_self_pid
+    _nd_tmp="${_nd_prop}.tmp.${_SELF_PID}"
     # Passed through the environment: awk -v would turn backslashes into escapes.
     if XNF_DESC="${_nd_count} — ${_nd_base}" awk '/^description=/ && !done { print "description=" ENVIRON["XNF_DESC"]; done = 1; next } { print }' \
         "$_nd_prop" > "$_nd_tmp" && [ -s "$_nd_tmp" ]; then

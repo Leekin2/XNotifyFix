@@ -4,9 +4,11 @@ import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
+import com.android.tools.smali.dexlib2.iface.ExceptionHandler;
 import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
+import com.android.tools.smali.dexlib2.iface.TryBlock;
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
@@ -137,7 +139,9 @@ public class LinkageVerifier {
                             violations.add("REGISTER FRAME UNDERFLOW in " + cd.getType() + "->" + m.getName()
                                 + ": ins_size (" + insSize + ") > registerCount (" + maxReg + ")");
                         }
+                        int totalCodeUnits = 0;
                         for (Instruction ins : m.getImplementation().getInstructions()) {
+                            totalCodeUnits += ins.getCodeUnits();
                             Opcode op = ins.getOpcode();
                             // Verify register operand bounds against allocated code item registerCount (including wide pairs)
                             if (ins instanceof OneRegisterInstruction) {
@@ -245,6 +249,23 @@ public class LinkageVerifier {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        // Verify TryBlock & ExceptionHandler code-unit bounds so malformed try ranges never reach ART
+                        for (TryBlock<? extends ExceptionHandler> tb : m.getImplementation().getTryBlocks()) {
+                            int tbStart = tb.getStartCodeAddress();
+                            int tbLen = tb.getCodeUnitCount();
+                            if (tbStart < 0 || tbLen <= 0 || tbStart + tbLen > totalCodeUnits) {
+                                violations.add("INVALID TRY BLOCK in " + cd.getType() + "->" + m.getName()
+                                    + ": range [" + tbStart + ", " + (tbStart + tbLen) + ") outside code size " + totalCodeUnits);
+                            }
+                            for (ExceptionHandler eh : tb.getExceptionHandlers()) {
+                                int handlerAddr = eh.getHandlerCodeAddress();
+                                if (handlerAddr < 0 || handlerAddr >= totalCodeUnits) {
+                                    violations.add("INVALID CATCH HANDLER in " + cd.getType() + "->" + m.getName()
+                                        + ": handler @" + handlerAddr + " outside code size " + totalCodeUnits);
                                 }
                             }
                         }
