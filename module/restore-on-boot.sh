@@ -8,8 +8,33 @@ RESTORE_SCRIPT="${RESTORE_SCRIPT:-/data/adb/service.d/fcm_notification_fix_resto
 MODULE_DIR="${MODULE_DIR:-/data/adb/modules/fcm_notification_fix}"
 MODULE_UPDATE_DIR="${MODULE_UPDATE_DIR:-/data/adb/modules_update/fcm_notification_fix}"
 
+_rob_sync() {
+    if command -v fsync >/dev/null 2>&1; then
+        for _rs_p in "$@"; do
+            [ -e "$_rs_p" ] && fsync "$_rs_p" 2>/dev/null || true
+        done
+    elif command -v sync >/dev/null 2>&1; then
+        sync 2>/dev/null || true
+    fi
+}
+
 cleanup_restore() {
-    rm -f "$RESTORE_CONF" "$RESTORE_SOUND_BACKUP" "$RESTORE_ATTEMPTS" "$RESTORE_SCRIPT" 2>/dev/null || true
+    rm -f "$RESTORE_CONF" "${RESTORE_CONF}".clean.* "${RESTORE_CONF}".tmp.* \
+          "$RESTORE_SOUND_BACKUP" "${RESTORE_SOUND_BACKUP}".clean.* "${RESTORE_SOUND_BACKUP}".tmp.* \
+          "$RESTORE_ATTEMPTS" "${RESTORE_ATTEMPTS}".tmp.* \
+          "$RESTORE_SCRIPT" "${RESTORE_SCRIPT}".tmp.* 2>/dev/null || true
+    _rob_sync "$(dirname "$RESTORE_CONF")" "$(dirname "$RESTORE_SOUND_BACKUP")" "$(dirname "$RESTORE_ATTEMPTS")" "$(dirname "$RESTORE_SCRIPT")"
+}
+
+_check_reinstalled() {
+    if { [ -d "$MODULE_DIR" ] && [ ! -f "$MODULE_DIR/remove" ]; } || [ -d "$MODULE_UPDATE_DIR" ]; then
+        cleanup_restore
+        exit 0
+    fi
+}
+
+_pm_binder_ok() {
+    command -v pm >/dev/null 2>&1 && pm path android >/dev/null 2>&1
 }
 
 # Android `content` CLI prints Java exceptions to stderr and still exits 0.
@@ -52,10 +77,7 @@ while [ "$_svc_wait" -lt "$_svc_max" ]; do
 done
 
 # A reinstall before reboot supersedes the pending uninstall restoration.
-if { [ -d "$MODULE_DIR" ] && [ ! -f "$MODULE_DIR/remove" ]; } || [ -d "$MODULE_UPDATE_DIR" ]; then
-    cleanup_restore
-    exit 0
-fi
+_check_reinstalled
 
 # Strictly bounded, two-phase wait for user 0 CE storage unlock (Direct Boot)
 # before attempting PowerKeeper, Unimportant Notifications, AppOps, or Settings
@@ -69,20 +91,24 @@ _ce_slow_s="${XNF_CE_SLOW_SLEEP:-10}"
 _ce_wait=0
 while [ "$_ce_wait" -lt "$_ce_fast_n" ]; do
     [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ] && break
-    sleep "$_ce_fast_s"
+    [ "$_ce_fast_s" -gt 0 ] 2>/dev/null && sleep "$_ce_fast_s"
     _ce_wait=$((_ce_wait + 1))
 done
 if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" != "true" ]; then
     _ce_wait=0
     while [ "$_ce_wait" -lt "$_ce_slow_n" ]; do
         [ "$(getprop sys.user.0.ce_available 2>/dev/null)" = "true" ] && break
-        sleep "$_ce_slow_s"
+        [ "$_ce_slow_s" -gt 0 ] 2>/dev/null && sleep "$_ce_slow_s"
         _ce_wait=$((_ce_wait + 1))
     done
 fi
 if [ "$(getprop sys.user.0.ce_available 2>/dev/null)" != "true" ]; then
     exit 0
 fi
+
+# Re-check after the up-to-300s CE wait in case the module was reinstalled
+# while Direct Boot was locked.
+_check_reinstalled
 
 XML="/data/user_de/0/com.android.systemui/shared_prefs/app_notification.xml"
 if [ -f "$XML" ]; then
@@ -146,19 +172,35 @@ for _u in $_active_users; do
         _add_gms_uid "$_one_uid"
     done
 done
-[ -z "$GMS_USERS" ] && GMS_USERS="0"
+_pm_healthy=0
+_pm_binder_ok && _pm_healthy=1
+
+_gms_installed=0
+if [ -n "$GMS_UIDS" ]; then
+    _gms_installed=1
+elif [ "$_pm_healthy" -eq 1 ]; then
+    if pm path com.google.android.gms >/dev/null 2>&1; then
+        _gms_installed=1
+        [ -z "$GMS_USERS" ] && GMS_USERS="0"
+    fi
+fi
 
 # Sanitize any F2FS NUL (\0) bytes in RESTORE_CONF before parsing keys
-if [ -f "$RESTORE_CONF" ]; then
+if [ -f "$RESTORE_CONF" ] && [ -r "$RESTORE_CONF" ]; then
     _rc_raw_sz=$(wc -c < "$RESTORE_CONF" 2>/dev/null | tr -cd '0-9')
     _rc_clean_sz=$(tr -d '\000' < "$RESTORE_CONF" 2>/dev/null | wc -c | tr -cd '0-9')
     if [ "${_rc_raw_sz:-0}" -ne "${_rc_clean_sz:-0}" ]; then
-        if tr -d '\000' < "$RESTORE_CONF" > "${RESTORE_CONF}.clean.$$" 2>/dev/null; then
-            chmod 0600 "${RESTORE_CONF}.clean.$$" 2>/dev/null || true
-            fsync "${RESTORE_CONF}.clean.$$" 2>/dev/null || sync 2>/dev/null || true
-            mv -f "${RESTORE_CONF}.clean.$$" "$RESTORE_CONF" 2>/dev/null || rm -f "${RESTORE_CONF}.clean.$$" 2>/dev/null
+        _rc_clean_tmp="${RESTORE_CONF}.clean.$$"
+        if tr -d '\000' < "$RESTORE_CONF" > "$_rc_clean_tmp" 2>/dev/null; then
+            chmod 0600 "$_rc_clean_tmp" 2>/dev/null || true
+            _rob_sync "$_rc_clean_tmp"
+            if mv -f "$_rc_clean_tmp" "$RESTORE_CONF" 2>/dev/null; then
+                _rob_sync "$(dirname "$RESTORE_CONF")"
+            else
+                rm -f "$_rc_clean_tmp" 2>/dev/null || true
+            fi
         else
-            rm -f "${RESTORE_CONF}.clean.$$" 2>/dev/null
+            rm -f "$_rc_clean_tmp" 2>/dev/null || true
         fi
     fi
 fi
@@ -166,42 +208,54 @@ fi
 RESTORE_FAILED=0
 _retry_sleep="${XNF_RETRY_SLEEP:-2}"
 
-# Restore the Doze whitelist ONLY when the backup explicitly recorded
-# gms_user_whitelisted=0. When the backup key is absent (e.g. module removed
-# before first boot or deviceidle failed during backup), never strip stock GMS
-# from the user whitelist.
+# Restore the Doze whitelist ONLY when GMS is installed and the backup explicitly
+# recorded gms_user_whitelisted=0. When GMS is uninstalled (e.g. Google Basic
+# Services disabled on CN ROM), skip cleanly instead of triggering false 3-boot
+# retries; when pm binder itself is unhealthy, mark RESTORE_FAILED=1 to retry.
 if [ -f "$RESTORE_CONF" ] && grep -q '^gms_user_whitelisted=0$' "$RESTORE_CONF" 2>/dev/null; then
-    cmd deviceidle whitelist -com.google.android.gms >/dev/null 2>&1 || RESTORE_FAILED=1
+    if [ "$_gms_installed" -eq 1 ]; then
+        cmd deviceidle whitelist -com.google.android.gms >/dev/null 2>&1 || RESTORE_FAILED=1
+    elif [ "$_pm_healthy" -eq 0 ]; then
+        RESTORE_FAILED=1
+    fi
 fi
 
-# Restore GMS AppOps ONLY when gms_appop:* backup entries exist in RESTORE_CONF.
-# Never reset stock GMS AppOps to "default" when no backup was ever captured.
+# Restore GMS AppOps ONLY when GMS is installed and matching per-user backup
+# entries exist in RESTORE_CONF (User 0: gms_appop:<op>; secondary users such
+# as Dual Apps User 999: gms_appop:<uid>:<op>). Never overwrite unbacked-up
+# secondary-user GMS ops with "default".
 if [ -f "$RESTORE_CONF" ] && grep -q '^gms_appop:' "$RESTORE_CONF" 2>/dev/null; then
-    for _u in $GMS_USERS; do
-        for op in $GMS_APPOPS; do
-            [ -z "$op" ] && continue
-            if [ "$_u" = "0" ]; then
-                grep -q "^gms_appop:${op}=" "$RESTORE_CONF" 2>/dev/null || continue
-                saved_mode=$(awk -F= -v key="gms_appop:$op" '
-                    $1 == key { print substr($0, index($0, "=") + 1); exit }
-                ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
-                case "$saved_mode" in
-                    allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
-                    *) mode="default" ;;
-                esac
-                cmd appops set com.google.android.gms "$op" "$mode" >/dev/null 2>&1 || RESTORE_FAILED=1
-            else
-                saved_mode=$(awk -F= -v key="gms_appop:${_u}:${op}" '
-                    $1 == key { print substr($0, index($0, "=") + 1); exit }
-                ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
-                case "$saved_mode" in
-                    allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
-                    *) mode="default" ;;
-                esac
-                cmd appops set --user "$_u" com.google.android.gms "$op" "$mode" >/dev/null 2>&1 || RESTORE_FAILED=1
-            fi
+    if [ "$_gms_installed" -eq 1 ]; then
+        for _u in $GMS_USERS; do
+            case "$_u" in ""|*[!0-9]*) continue ;; esac
+            for op in $GMS_APPOPS; do
+                [ -z "$op" ] && continue
+                if [ "$_u" = "0" ]; then
+                    grep -q "^gms_appop:${op}=" "$RESTORE_CONF" 2>/dev/null || continue
+                    saved_mode=$(awk -F= -v key="gms_appop:$op" '
+                        $1 == key { print substr($0, index($0, "=") + 1); exit }
+                    ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
+                    case "$saved_mode" in
+                        allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
+                        *) mode="default" ;;
+                    esac
+                    cmd appops set com.google.android.gms "$op" "$mode" >/dev/null 2>&1 || RESTORE_FAILED=1
+                else
+                    grep -q "^gms_appop:${_u}:${op}=" "$RESTORE_CONF" 2>/dev/null || continue
+                    saved_mode=$(awk -F= -v key="gms_appop:${_u}:${op}" '
+                        $1 == key { print substr($0, index($0, "=") + 1); exit }
+                    ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
+                    case "$saved_mode" in
+                        allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
+                        *) mode="default" ;;
+                    esac
+                    cmd appops set --user "$_u" com.google.android.gms "$op" "$mode" >/dev/null 2>&1 || RESTORE_FAILED=1
+                fi
+            done
         done
-    done
+    elif [ "$_pm_healthy" -eq 0 ]; then
+        RESTORE_FAILED=1
+    fi
 fi
 
 # Return GMS to stock freezer monitoring when first-boot service.sh had run.
@@ -241,7 +295,9 @@ if [ -f "$RESTORE_CONF" ]; then
         }
     ' "$RESTORE_CONF" 2>/dev/null)
     if [ -n "$_fsi_entries" ]; then
-        for _entry in $_fsi_entries; do
+        _fsi_pm_ok=0
+        _pm_binder_ok && _fsi_pm_ok=1
+        while IFS= read -r _entry; do
             [ -z "$_entry" ] && continue
             _fsi_u="0"
             _pkg="$_entry"
@@ -253,12 +309,20 @@ if [ -f "$RESTORE_CONF" ]; then
             esac
             case "$_fsi_u" in ""|*[!0-9]*) _fsi_u="0" ;; esac
             [ -z "$_pkg" ] && continue
-            # Skip already-uninstalled packages so they never trigger false retry failures.
-            if command -v pm >/dev/null 2>&1; then
+            # Skip already-uninstalled packages ONLY when `pm path android`
+            # confirms PackageManager binder is healthy (never silently drop
+            # packages on a transient pm binder failure).
+            if [ "$_fsi_pm_ok" -eq 1 ]; then
                 if [ "$_fsi_u" = "0" ]; then
                     pm path "$_pkg" >/dev/null 2>&1 || continue
                 else
-                    pm list packages --user "$_fsi_u" "$_pkg" 2>/dev/null | tr -d '\r' | grep -Fqx "package:${_pkg}" || continue
+                    _fsi_u_rc=0
+                    _fsi_u_out=$(pm list packages --user "$_fsi_u" "$_pkg" 2>/dev/null) || _fsi_u_rc=$?
+                    if [ "$_fsi_u_rc" -eq 0 ]; then
+                        printf '%s\n' "$_fsi_u_out" | tr -d '\r' | grep -Fqx "package:${_pkg}" || continue
+                    elif ! printf '%s\n' "$_active_users" | grep -Fqx "$_fsi_u"; then
+                        continue
+                    fi
                 fi
             fi
             _fsi_key_pkg="$_pkg"
@@ -277,7 +341,9 @@ if [ -f "$RESTORE_CONF" ]; then
                     cmd appops set --user "$_fsi_u" "$_pkg" "$_op" "$_mode" >/dev/null 2>&1 || RESTORE_FAILED=1
                 fi
             done
-        done
+        done <<EOF
+$_fsi_entries
+EOF
     fi
 
     # Restore stock Xiaomi Unimportant Notifications state (global user_fold and
@@ -299,21 +365,22 @@ if [ -f "$RESTORE_CONF" ]; then
             v = substr($0, index($0, "=") + 1)
             gsub(/\r/, "", p)
             gsub(/\r/, "", v)
-            if (p ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) print p "=" v
+            if (p ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && !seen[p]++) {
+                if (v != "-1" && v != "0" && v != "1") v = "0"
+                print p "=" v
+            }
         }
     ' "$RESTORE_CONF" 2>/dev/null)
     if [ -n "$_unfold_entries" ]; then
+        _uf_pm_ok=0
+        _pm_binder_ok && _uf_pm_ok=1
         _uf_try=0
         _uf_max="${XNF_UNFOLD_RETRIES:-5}"
         _uf_failed=0
         while [ "$_uf_try" -lt "$_uf_max" ]; do
             _uf_failed=0
             _uf_pending=""
-            _uf_old_ifs="$IFS"
-            IFS='
-'
-            for _uf_line in $_unfold_entries; do
-                IFS="$_uf_old_ifs"
+            while IFS= read -r _uf_line; do
                 [ -n "$_uf_line" ] || continue
                 _upkg="${_uf_line%%=*}"
                 _uval="${_uf_line#*=}"
@@ -321,6 +388,11 @@ if [ -f "$RESTORE_CONF" ]; then
                     -1|0|1) ;;
                     *) _uval="0" ;;
                 esac
+                # Skip uninstalled packages when pm binder is healthy so they
+                # never trigger 5x2s retries or false 3-boot RESTORE_FAILED=1.
+                if [ "$_uf_pm_ok" -eq 1 ]; then
+                    pm path "$_upkg" >/dev/null 2>&1 || continue
+                fi
                 _uf_rc=0
                 _uf_out=$(content call --uri content://statusbar.notification --method setFoldImportance \
                     --extra package:s:"$_upkg" --extra foldImportance:i:"$_uval" 2>&1) || _uf_rc=$?
@@ -329,8 +401,9 @@ if [ -f "$RESTORE_CONF" ]; then
                     _uf_pending="${_uf_pending}${_uf_pending:+
 }${_upkg}=${_uval}"
                 fi
-            done
-            IFS="$_uf_old_ifs"
+            done <<EOF
+$_unfold_entries
+EOF
             [ "$_uf_failed" -eq 0 ] && break
             _unfold_entries="$_uf_pending"
             _uf_try=$((_uf_try + 1))
@@ -418,14 +491,37 @@ _restore_sound_key() {
         settings put "$_rs_ns" "$_rs_key" "$_rs_val" >/dev/null 2>&1 || RESTORE_FAILED=1
     fi
 }
+# Sanitize any F2FS NUL (\0) bytes in RESTORE_SOUND_BACKUP before parsing, and
+# restore sound keys ONLY when the file is non-empty and contains at least one
+# recognized backup key (never delete all 11 stock sound settings on a 0-byte or
+# NUL-corrupted backup file).
+if [ -f "$RESTORE_SOUND_BACKUP" ] && [ -r "$RESTORE_SOUND_BACKUP" ]; then
+    _sb_raw_sz=$(wc -c < "$RESTORE_SOUND_BACKUP" 2>/dev/null | tr -cd '0-9')
+    _sb_clean_sz=$(tr -d '\000' < "$RESTORE_SOUND_BACKUP" 2>/dev/null | wc -c | tr -cd '0-9')
+    if [ "${_sb_raw_sz:-0}" -ne "${_sb_clean_sz:-0}" ]; then
+        _sb_clean_tmp="${RESTORE_SOUND_BACKUP}.clean.$$"
+        if tr -d '\000' < "$RESTORE_SOUND_BACKUP" > "$_sb_clean_tmp" 2>/dev/null; then
+            chmod 0600 "$_sb_clean_tmp" 2>/dev/null || true
+            _rob_sync "$_sb_clean_tmp"
+            if mv -f "$_sb_clean_tmp" "$RESTORE_SOUND_BACKUP" 2>/dev/null; then
+                _rob_sync "$(dirname "$RESTORE_SOUND_BACKUP")"
+            else
+                rm -f "$_sb_clean_tmp" 2>/dev/null || true
+            fi
+        else
+            rm -f "$_sb_clean_tmp" 2>/dev/null || true
+        fi
+    fi
+fi
+
 _sound_b_has() {
-    grep -Fq "\"$1\":" "$RESTORE_SOUND_BACKUP" 2>/dev/null
+    tr -d '\000\r' < "$RESTORE_SOUND_BACKUP" 2>/dev/null | grep -Fq "\"$1\":"
 }
 _sound_b_val() {
     _sb_key="$1"
     _sb_primary="${2:-0}"
     if _sound_b_has "$_sb_key"; then
-        sed -n "s/.*\"$_sb_key\":\"\([^\"]*\)\".*/\1/p" "$RESTORE_SOUND_BACKUP" 2>/dev/null | tr -d '\r'
+        tr -d '\000\r' < "$RESTORE_SOUND_BACKUP" 2>/dev/null | sed -n "s/.*\"$_sb_key\":\"\([^\"]*\)\".*/\1/p"
         return 0
     fi
     # Legacy single-key backup fallback: restore only into the primary namespace
@@ -437,10 +533,11 @@ _sound_b_val() {
         *)      return 0 ;;
     esac
     if ! _sound_b_has "${_sb_leg}_sys" && ! _sound_b_has "${_sb_leg}_glob" && _sound_b_has "$_sb_leg"; then
-        sed -n "s/.*\"$_sb_leg\":\"\([^\"]*\)\".*/\1/p" "$RESTORE_SOUND_BACKUP" 2>/dev/null | tr -d '\r'
+        tr -d '\000\r' < "$RESTORE_SOUND_BACKUP" 2>/dev/null | sed -n "s/.*\"$_sb_leg\":\"\([^\"]*\)\".*/\1/p"
     fi
 }
-if [ -f "$RESTORE_SOUND_BACKUP" ]; then
+if [ -s "$RESTORE_SOUND_BACKUP" ] && \
+   tr -d '\000\r' < "$RESTORE_SOUND_BACKUP" 2>/dev/null | LC_ALL=C grep -Eq '"(rnm_mute|rnm_seq_time|rnm_seq_num|cooldown_en|cooldown_en_sys|cooldown_en_glob|cooldown_all|cooldown_all_sys|cooldown_all_glob|cooldown_vib|cooldown_vib_sys|cooldown_vib_glob|mute_off_body|mute_off_body_sys|mute_off_body_glob)"[[:space:]]*:'; then
     _restore_sound_key system random_note_mode_mute_time_interval_ms "$(_sound_b_val rnm_mute)"
     _restore_sound_key system random_note_mode_sequence_time_interval_ms "$(_sound_b_val rnm_seq_time)"
     _restore_sound_key system random_note_mode_sequence_sound_number "$(_sound_b_val rnm_seq_num)"
@@ -457,19 +554,20 @@ fi
 # Restore stock lockscreen/AOD settings ONLY when backup records exist.
 # Never destructively delete stock settings when no ^(secure|system|global):
 # entries were captured (e.g. uninstall before first completed boot).
-if [ -f "$RESTORE_CONF" ] && grep -Eq '^(secure|system|global):' "$RESTORE_CONF" 2>/dev/null; then
+if [ -f "$RESTORE_CONF" ] && grep -Eq '^(secure|system|global):[^=]+=' "$RESTORE_CONF" 2>/dev/null; then
     while IFS= read -r line || [ -n "$line" ]; do
-        line=$(printf '%s' "$line" | tr -d '\r')
+        line=$(printf '%s' "$line" | tr -d '\000\r')
         case "$line" in
-            secure:*|system:*|global:*)
+            secure:*=*|system:*=*|global:*=*)
                 ns_k="${line%%=*}"
                 val="${line#*=}"
                 ns="${ns_k%%:*}"
                 k="${ns_k#*:}"
-                if [ "$val" = "null" ] || [ -z "$val" ]; then
-                    settings delete "$ns" "$k" 2>/dev/null || RESTORE_FAILED=1
+                [ -n "$k" ] || continue
+                if [ -z "$val" ] || [ "$val" = "null" ] || [ "$val" = "NULL" ]; then
+                    settings delete "$ns" "$k" >/dev/null 2>&1 || RESTORE_FAILED=1
                 else
-                    settings put "$ns" "$k" "$val" 2>/dev/null || RESTORE_FAILED=1
+                    settings put "$ns" "$k" "$val" >/dev/null 2>&1 || RESTORE_FAILED=1
                 fi
                 ;;
         esac
@@ -481,11 +579,21 @@ cmd notification cancel fcm_repatch 0 2>/dev/null || true
 rm -f /data/system/fcm_stats.json /data/system/fcm_stats.json.tmp /data/system/fcm_stats.json.tmp.* /data/system/fcm_stats.json.*.tmp 2>/dev/null || true
 
 if [ "$RESTORE_FAILED" -ne 0 ]; then
-    _r_att=$(cat "$RESTORE_ATTEMPTS" 2>/dev/null | tr -cd '0-9')
+    _r_att=$(tr -cd '0-9' < "$RESTORE_ATTEMPTS" 2>/dev/null || true)
     _r_att=$(( ${_r_att:-0} + 1 ))
     if [ "$_r_att" -lt 3 ]; then
-        echo "$_r_att" > "$RESTORE_ATTEMPTS" 2>/dev/null || true
-        exit 1
+        _r_att_tmp="${RESTORE_ATTEMPTS}.tmp.$$"
+        if printf '%s\n' "$_r_att" > "$_r_att_tmp" 2>/dev/null; then
+            chmod 0600 "$_r_att_tmp" 2>/dev/null || true
+            _rob_sync "$_r_att_tmp"
+            if mv -f "$_r_att_tmp" "$RESTORE_ATTEMPTS" 2>/dev/null; then
+                _rob_sync "$(dirname "$RESTORE_ATTEMPTS")"
+                exit 1
+            fi
+        fi
+        rm -f "$_r_att_tmp" 2>/dev/null || true
+        # If persisting the attempt counter failed (e.g. ENOSPC), avoid an
+        # infinite boot-retry loop and fall through to cleanup_restore.
     fi
 fi
 

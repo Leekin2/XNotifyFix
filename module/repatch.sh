@@ -33,6 +33,9 @@ LOG="$MODDIR/repatch.log"
 # shellcheck source=common.sh
 . "$MODDIR/common.sh"
 
+_CHCON_BIN="$(resolve_chcon 2>/dev/null || true)"
+[ -z "$_CHCON_BIN" ] && _CHCON_BIN="chcon"
+
 FLAG_PENDING="$MODDIR/repatch_pending"
 FLAG_RUNNING="$MODDIR/repatch_running"
 FLAG_FAILED="$MODDIR/repatch_failed"
@@ -51,43 +54,135 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG"
 }
 
+_atomic_write_rp() {
+    _awr_dst="$1"
+    _awr_val="$2"
+    _awr_tmp="${_awr_dst}.tmp.$$"
+    if printf '%s\n' "$_awr_val" > "$_awr_tmp" 2>/dev/null && [ -s "$_awr_tmp" ]; then
+        command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$_awr_tmp"
+        if mv -f "$_awr_tmp" "$_awr_dst" 2>/dev/null; then
+            command -v _aot_sync >/dev/null 2>&1 && _aot_sync "${_awr_dst%/*}"
+            return 0
+        fi
+    fi
+    rm -f "$_awr_tmp" 2>/dev/null
+    return 1
+}
+
 current_fp() {
     if command -v get_rom_fingerprint >/dev/null 2>&1; then
         get_rom_fingerprint
     else
-        echo "$(getprop ro.build.fingerprint)|$(getprop ro.system.build.fingerprint)|$(getprop ro.system_ext.build.fingerprint)|$(getprop ro.build.version.incremental)|$(getprop persist.sys.xms.version)"
+        _cf_xms="$(getprop ro.mi.xms.version.incremental | tr -d '\r\n')"
+        [ -z "$_cf_xms" ] && _cf_xms="$(getprop persist.sys.xms.version | tr -d '\r\n')"
+        printf '%s\n' "$(getprop ro.build.fingerprint | tr -d '\r\n')|$(getprop ro.system.build.fingerprint | tr -d '\r\n')|$(getprop ro.system_ext.build.fingerprint | tr -d '\r\n')|$(getprop ro.build.version.incremental | tr -d '\r\n')|${_cf_xms}"
     fi
 }
 
 stored_fp() {
-    cat "$MODDIR/rom.fingerprint" 2>/dev/null
+    [ -r "$MODDIR/rom.fingerprint" ] && tr -d '\000' 2>/dev/null < "$MODDIR/rom.fingerprint" | tr -d '\r\n'
 }
 
 notify() {
     cmd notification post -S bigtext -t "XNotifyFix" fcm_repatch "$1" >/dev/null 2>&1 || true
 }
 
-# Drops a running flag / lock left behind by a killed run (LMKD, SIGTERM, reboot).
-clear_stale_running() {
-    [ -f "$FLAG_RUNNING" ] || [ -d "$LOCK_DIR" ] || return 0
-    _sr_pid=""
-    [ -f "$LOCK_DIR/pid" ] && _sr_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')"
-    [ -z "$_sr_pid" ] && [ -f "$FLAG_RUNNING" ] && _sr_pid="$(cat "$FLAG_RUNNING" 2>/dev/null | tr -cd '0-9')"
-    if [ -n "$_sr_pid" ]; then
-        if ! kill -0 "$_sr_pid" 2>/dev/null; then
-            rm -rf "$LOCK_DIR" "$FLAG_RUNNING" 2>/dev/null
-            log "cleared stale running lock (previous re-patch pid $_sr_pid exited)"
+_rp_boot_id() {
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        tr -d '\r\n ' < /proc/sys/kernel/random/boot_id 2>/dev/null || true
+    fi
+}
+
+# Returns 0 if the repatch running lock/flag is stale (previous boot, dead/invalid
+# PID <= 1, or abandoned unowned lock older than STALE_RUN_SECONDS).
+# Never treats a live repatch process as stale on NTP/NITZ wall-clock jumps.
+_repatch_lock_is_stale() {
+    _rls_bid="$1"
+    [ -d "$LOCK_DIR" ] || [ -f "$FLAG_RUNNING" ] || return 1
+
+    if [ -d "$LOCK_DIR" ]; then
+        _rls_lbid=""
+        [ -r "$LOCK_DIR/boot_id" ] && _rls_lbid="$(tr -d '\000\r\n ' 2>/dev/null < "$LOCK_DIR/boot_id" || true)"
+        if [ -n "$_rls_lbid" ] && [ -n "$_rls_bid" ] && [ "$_rls_lbid" != "$_rls_bid" ]; then
             return 0
         fi
+        _rls_pid=""
+        [ -r "$LOCK_DIR/pid" ] && _rls_pid="$(tr -d '\000' 2>/dev/null < "$LOCK_DIR/pid" | tr -cd '0-9' || true)"
+        if [ -n "$_rls_pid" ]; then
+            if [ "$_rls_pid" -le 1 ] 2>/dev/null; then
+                return 0
+            fi
+            if ! kill -0 "$_rls_pid" 2>/dev/null; then
+                return 0
+            fi
+            # Live PID: check cmdline for legacy pre-boot_id PID reuse; otherwise
+            # it is a live repatch process (do NOT expire on NTP clock jumps).
+            if [ -z "$_rls_lbid" ] && [ -r "/proc/$_rls_pid/cmdline" ]; then
+                _rls_cmd="$(tr '\0' ' ' < "/proc/$_rls_pid/cmdline" 2>/dev/null || true)"
+                case "$_rls_cmd" in
+                    *repatch*|*sh*|*ash*|*mksh*|*bash*) return 1 ;;
+                    ?*) return 0 ;;
+                esac
+            fi
+            return 1
+        fi
+        # Empty pid inside LOCK_DIR: could be between mkdir and pid write (1ms),
+        # or abandoned after crash; only expire after STALE_RUN_SECONDS (or 30s if clock skewed).
+        _rls_now="$(date +%s 2>/dev/null | tr -cd '0-9' || echo 0)"
+        _rls_ts="$(stat -c %Y "$LOCK_DIR" 2>/dev/null | tr -cd '0-9' || date -r "$LOCK_DIR" +%s 2>/dev/null | tr -cd '0-9' || echo 0)"
+        if [ "${_rls_now:-0}" -gt 0 ] && [ "${_rls_ts:-0}" -gt 0 ]; then
+            if [ $((_rls_now - _rls_ts)) -gt 60 ] || [ $((_rls_ts - _rls_now)) -gt 60 ]; then
+                return 0
+            fi
+        fi
+        return 1
     fi
 
-    _sr_ref="$FLAG_RUNNING"
-    [ -f "$_sr_ref" ] || _sr_ref="$LOCK_DIR"
-    NOW="$(date +%s 2>/dev/null || echo 0)"
-    TS="$(stat -c %Y "$_sr_ref" 2>/dev/null || date -r "$_sr_ref" +%s 2>/dev/null || echo 0)"
-    if [ "$NOW" -gt 0 ] && [ "$TS" -gt 0 ] && [ "$((NOW - TS))" -gt "$STALE_RUN_SECONDS" ]; then
-        rm -rf "$LOCK_DIR" "$FLAG_RUNNING" 2>/dev/null
-        log "cleared stale running flag (previous re-patch never finished)"
+    # Orphan FLAG_RUNNING with no LOCK_DIR
+    _rls_pid=""
+    [ -r "$FLAG_RUNNING" ] && _rls_pid="$(tr -d '\000' 2>/dev/null < "$FLAG_RUNNING" | tr -cd '0-9' || true)"
+    if [ -n "$_rls_pid" ]; then
+        if [ "$_rls_pid" -le 1 ] 2>/dev/null || ! kill -0 "$_rls_pid" 2>/dev/null; then
+            return 0
+        fi
+        return 1
+    fi
+    _rls_now="$(date +%s 2>/dev/null | tr -cd '0-9' || echo 0)"
+    _rls_ts="$(stat -c %Y "$FLAG_RUNNING" 2>/dev/null | tr -cd '0-9' || date -r "$FLAG_RUNNING" +%s 2>/dev/null | tr -cd '0-9' || echo 0)"
+    if [ "${_rls_now:-0}" -gt 0 ] && [ "${_rls_ts:-0}" -gt 0 ] && [ $((_rls_now - _rls_ts)) -gt "$STALE_RUN_SECONDS" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Drops a running flag / lock left behind by a killed run (LMKD, SIGTERM, reboot)
+# atomically under a serialized .reclaim guard so concurrent calls never delete
+# a freshly acquired active lock.
+clear_stale_running() {
+    [ -f "$FLAG_RUNNING" ] || [ -d "$LOCK_DIR" ] || return 0
+    _csr_bid="$(_rp_boot_id)"
+    _repatch_lock_is_stale "$_csr_bid" || return 0
+
+    _csr_reclaim="${LOCK_DIR}.reclaim"
+    if mkdir "$_csr_reclaim" 2>/dev/null; then
+        if _repatch_lock_is_stale "$_csr_bid"; then
+            _csr_old_pid=""
+            [ -r "$LOCK_DIR/pid" ] && _csr_old_pid="$(tr -d '\000' 2>/dev/null < "$LOCK_DIR/pid" | tr -cd '0-9' || true)"
+            if [ -d "$LOCK_DIR" ]; then
+                if mv "$LOCK_DIR" "${LOCK_DIR}.stale.$$" 2>/dev/null; then
+                    rm -rf "${LOCK_DIR}.stale.$$" 2>/dev/null
+                fi
+            fi
+            rm -f "$FLAG_RUNNING" 2>/dev/null
+            log "cleared stale running lock (previous re-patch pid ${_csr_old_pid:-unknown} exited)"
+        fi
+        rmdir "$_csr_reclaim" 2>/dev/null || rm -rf "$_csr_reclaim" 2>/dev/null
+    else
+        _csr_now="$(date +%s 2>/dev/null | tr -cd '0-9' || echo 0)"
+        _csr_ts="$(stat -c %Y "$_csr_reclaim" 2>/dev/null | tr -cd '0-9' || echo 0)"
+        if [ "${_csr_now:-0}" -gt 0 ] && [ "${_csr_ts:-0}" -gt 0 ] && [ $((_csr_now - _csr_ts)) -gt 30 ]; then
+            rm -rf "$_csr_reclaim" 2>/dev/null
+        fi
     fi
 }
 
@@ -105,8 +200,8 @@ format_fp_display() {
     fi
     case "$_ffd_fp" in
         *"|"*)
-            _ffd_inc=$(echo "$_ffd_fp" | cut -d'|' -f4 2>/dev/null)
-            _ffd_xms=$(echo "$_ffd_fp" | cut -d'|' -f5 2>/dev/null)
+            _ffd_inc=$(printf '%s\n' "$_ffd_fp" | cut -d'|' -f4 2>/dev/null)
+            _ffd_xms=$(printf '%s\n' "$_ffd_fp" | cut -d'|' -f5 2>/dev/null)
             if [ -n "$_ffd_inc" ] && [ -n "$_ffd_xms" ]; then
                 case "$_ffd_inc" in
                     *"."*"$_ffd_xms"*) printf '%s\n' "$_ffd_inc" ;;
@@ -130,7 +225,8 @@ cmd_status() {
 
     CUR="$(current_fp)"
     STORED="$(stored_fp)"
-    [ -z "$STORED" ] && STORED="-"
+    _stored_np="$(printf '%s' "$STORED" | tr -d '|')"
+    [ -z "$_stored_np" ] && STORED="-"
 
     # User-friendly display versions for UI
     if command -v get_rom_display_version >/dev/null 2>&1; then
@@ -154,14 +250,12 @@ cmd_status() {
 
     if [ -f "$FLAG_RUNNING" ] || [ -d "$LOCK_DIR" ]; then
         STATE=running
-    elif [ -f "$FLAG_REBOOT" ]; then
-        STATE=reboot
     elif [ -f "$FLAG_FAILED" ]; then
         STATE=failed
-    elif [ -f "$FLAG_PENDING" ]; then
+    elif [ -f "$FLAG_PENDING" ] || [ "$STORED" = "-" ] || ! is_fingerprint_match "$STORED" "$CUR"; then
         STATE=pending
-    elif [ "$STORED" != "-" ] && ! is_fingerprint_match "$STORED" "$CUR"; then
-        STATE=pending
+    elif [ -f "$FLAG_REBOOT" ]; then
+        STATE=reboot
     elif [ "$ACTIVE" != yes ]; then
         # Firmware matches, yet the system runs (partly) stock jars: something
         # else is on top of our framework, or it was never mounted this boot.
@@ -172,12 +266,12 @@ cmd_status() {
 
     LAST="$(tail -n 1 "$LOG" 2>/dev/null | tr -d '\r')"
 
-    echo "state=$STATE"
-    echo "current=$CUR_DISPLAY"
-    echo "stored=$STORED_DISPLAY"
-    echo "active=$ACTIVE"
-    echo "conflicts=$CONFLICTS"
-    echo "last=$LAST"
+    printf '%s\n' "state=$STATE"
+    printf '%s\n' "current=$CUR_DISPLAY"
+    printf '%s\n' "stored=$STORED_DISPLAY"
+    printf '%s\n' "active=$ACTIVE"
+    printf '%s\n' "conflicts=$CONFLICTS"
+    printf '%s\n' "last=$LAST"
 }
 
 cmd_run() {
@@ -186,18 +280,43 @@ cmd_run() {
         echo "RESULT=BUSY"
         return 0
     fi
-    echo "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
-    echo "$$" > "$FLAG_RUNNING" 2>/dev/null || true
+    _run_bid="$(_rp_boot_id)"
+    [ -n "$_run_bid" ] && printf '%s\n' "$_run_bid" > "$LOCK_DIR/boot_id" 2>/dev/null || true
+    if ! { printf '%s\n' "$$" > "$LOCK_DIR/.pid.$$" 2>/dev/null && mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid" 2>/dev/null; }; then
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        echo "RESULT=FAIL"
+        return 1
+    fi
+    printf '%s\n' "$$" > "$FLAG_RUNNING" 2>/dev/null || true
 
     STAGE_DIR=""
     PUB_DIR=""
+    _REPATCH_CLEANED=0
     _repatch_cleanup() {
+        [ "$_REPATCH_CLEANED" -eq 1 ] && return 0
+        _REPATCH_CLEANED=1
         [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" 2>/dev/null
         [ -n "$PUB_DIR" ] && rm -rf "$PUB_DIR" 2>/dev/null
-        rm -rf "$MODDIR/stock.tmp.$$" "$MODDIR/cache/.build.$$" 2>/dev/null
-        rm -rf "$LOCK_DIR" "$FLAG_RUNNING" 2>/dev/null
+        rm -rf "$MODDIR/stock.tmp.$$" "$MODDIR/cache/.build.$$" \
+               "$MODDIR/patch_report.json.tmp.$$" "$MODDIR/rom.fingerprint.tmp.$$" \
+               "${TMPDIR:-/data/local/tmp}/fcm_verify.$$" 2>/dev/null
+        _own_pid=""
+        [ -r "$LOCK_DIR/pid" ] && _own_pid="$(tr -d '\000' 2>/dev/null < "$LOCK_DIR/pid" | tr -cd '0-9' || true)"
+        if [ -n "$_own_pid" ] && [ "$_own_pid" = "$$" ]; then
+            rm -rf "$LOCK_DIR" "$FLAG_RUNNING" 2>/dev/null
+        fi
     }
-    trap _repatch_cleanup EXIT INT TERM
+    _repatch_on_int() {
+        _repatch_cleanup
+        exit 130
+    }
+    _repatch_on_term() {
+        _repatch_cleanup
+        exit 143
+    }
+    trap _repatch_cleanup EXIT
+    trap _repatch_on_int INT
+    trap _repatch_on_term TERM
 
     CUR="$(current_fp)"
     PATCHER_JAR="$MODDIR/tools/patcher.jar"
@@ -205,6 +324,7 @@ cmd_run() {
     if [ ! -f "$PATCHER_JAR" ]; then
         log "re-patch aborted: patcher engine missing (re-flash the module zip)"
         touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
         notify "Firmware changed and the patch engine is missing. Re-flash the module zip to restore push notifications."
         echo "RESULT=FAIL"
         return 1
@@ -213,16 +333,27 @@ cmd_run() {
     if [ -z "$MIUI_LIVE" ]; then
         log "re-patch aborted: no miui-services.jar found on this ROM"
         touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
         echo "RESULT=FAIL"
         return 1
     fi
 
-    # Require at least 150 MB free on /data before staging and AOT compilation.
+    # Require at least 150 MB free on /data and $MODDIR before staging and AOT compilation.
     _data_free_kb=$(df -Pk /data 2>/dev/null | awk 'NR>1 {print $(NF-2)}' | tail -n 1 | tr -cd '0-9')
     if [ -n "$_data_free_kb" ] && [ "$_data_free_kb" -lt 150000 ]; then
         log "re-patch aborted: low /data storage (${_data_free_kb} KB free; 150 MB required)"
         touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
         notify "Automatic re-patch skipped: low /data storage (${_data_free_kb} KB free). Free at least 150 MB and retry."
+        echo "RESULT=FAIL"
+        return 1
+    fi
+    _mod_free_kb=$(df -Pk "$MODDIR" 2>/dev/null | awk 'NR>1 {print $(NF-2)}' | tail -n 1 | tr -cd '0-9')
+    if [ -n "$_mod_free_kb" ] && [ "$_mod_free_kb" -lt 150000 ]; then
+        log "re-patch aborted: low module storage on $MODDIR (${_mod_free_kb} KB free; 150 MB required)"
+        touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
+        notify "Automatic re-patch skipped: low module storage (${_mod_free_kb} KB free). Free at least 150 MB and retry."
         echo "RESULT=FAIL"
         return 1
     fi
@@ -233,6 +364,7 @@ cmd_run() {
     if ! REASON="$(rom_profile_supported)"; then
         log "re-patch aborted: $REASON"
         touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
         notify "Firmware changed to a profile this module cannot patch: $REASON The device stays on stock framework."
         echo "RESULT=FAIL"
         return 1
@@ -244,7 +376,8 @@ cmd_run() {
     SERVICES_READ="$SERVICES_LIVE"
     MIUI_READ="$MIUI_LIVE"
     if ! is_stock_jar "$SERVICES_LIVE" || ! is_stock_jar "$MIUI_LIVE"; then
-        _stash_fp="$(cat "$MODDIR/stock/fingerprint" 2>/dev/null)"
+        _stash_fp=""
+        [ -r "$MODDIR/stock/fingerprint" ] && _stash_fp="$(tr -d '\000' 2>/dev/null < "$MODDIR/stock/fingerprint" | tr -d '\r\n')"
         if [ -f "$MODDIR/stock/services.jar" ] && [ -f "$MODDIR/stock/miui-services.jar" ] \
             && is_fingerprint_match "$_stash_fp" "$CUR" \
             && is_stock_jar "$MODDIR/stock/services.jar" && is_stock_jar "$MODDIR/stock/miui-services.jar"; then
@@ -254,12 +387,14 @@ cmd_run() {
         elif [ -n "$_stash_fp" ] && ! is_fingerprint_match "$_stash_fp" "$CUR"; then
             log "re-patch aborted: live jars are patched and stock stash is from another firmware ($_stash_fp != $CUR)"
             touch "$FLAG_FAILED"
+            _aot_sync "$FLAG_FAILED" "$MODDIR"
             notify "Automatic re-patch aborted: framework overlay is still active on a new firmware. Disable module, reboot, and re-flash."
             echo "RESULT=FAIL"
             return 1
         else
             log "re-patch aborted: live framework jars are not stock (module overlay still active?)"
             touch "$FLAG_FAILED"
+            _aot_sync "$FLAG_FAILED" "$MODDIR"
             notify "Automatic re-patch could not run because the framework is not in its stock state. Re-flash the module zip."
             echo "RESULT=FAIL"
             return 1
@@ -268,6 +403,7 @@ cmd_run() {
 
     rm -f "$FLAG_FAILED"
     STAGE_DIR="/data/local/tmp/fcm_repatch_$$"
+    rm -rf "$STAGE_DIR" 2>/dev/null
     mkdir -p "$STAGE_DIR"
 
     CUR_DISPLAY="$(get_rom_display_version 2>/dev/null || echo "$CUR")"
@@ -290,27 +426,28 @@ cmd_run() {
     if [ "$STATUS" -ne 0 ] || [ ! -f "$STAGE_DIR/services.jar" ] || [ ! -f "$STAGE_DIR/miui-services.jar" ]; then
         log "re-patch FAILED (exit $STATUS) - device stays on stock framework"
         touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
         notify "Automatic re-patch failed on firmware $CUR_DISPLAY. The device runs on stock framework; push notifications are unfixed until the module is re-flashed."
         echo "RESULT=FAIL"
         return 1
     fi
 
-    # Same ART verifier gate as the installer. After an OTA is exactly when a
-    # changed method signature can make a hook resolve a register wrongly, and
-    # these jars are served on the next boot without anyone flashing anything.
+    # Same fail-closed ART verifier gate as customize.sh: only 0 passes and 2 skips
+    # (no dex2oat); any other exit code (including crashes/signals) fails closed.
     VERIFY_RC=0
     verify_patched_jars "$STAGE_DIR/services.jar" "$SERVICES_LIVE" \
                         "$STAGE_DIR/miui-services.jar" "$MIUI_LIVE" || VERIFY_RC=$?
-    if [ "$VERIFY_RC" -eq 1 ]; then
-        log "re-patch FAILED: ART rejected the patched $VERIFY_FAILED_JAR (${VERIFY_FAILED_REASON:-no reason given}) - device stays on stock framework"
-        touch "$FLAG_FAILED"
-        notify "Automatic re-patch for firmware $CUR_DISPLAY was rejected by the ART verifier, so it was not applied. The device runs on stock framework."
-        echo "RESULT=FAIL"
-        return 1
+    if [ "$VERIFY_RC" -eq 0 ]; then
+        log "re-patch: patched framework passes ART verification"
     elif [ "$VERIFY_RC" -eq 2 ]; then
         log "re-patch: no dex2oat on this device, patched framework left unverified"
     else
-        log "re-patch: patched framework passes ART verification"
+        log "re-patch FAILED: ART rejected or errored verifying ${VERIFY_FAILED_JAR:-framework} (rc=$VERIFY_RC, ${VERIFY_FAILED_REASON:-no reason given}) - device stays on stock framework"
+        touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
+        notify "Automatic re-patch for firmware $CUR_DISPLAY was rejected by the ART verifier, so it was not applied. The device runs on stock framework."
+        echo "RESULT=FAIL"
+        return 1
     fi
 
     PUB_DIR="$MODDIR/framework_staging_$$"
@@ -331,30 +468,88 @@ cmd_run() {
        [ "$_sz_miui_pub" -lt 1000000 ] || [ "$_sz_miui_pub" -ne "$_sz_miui_src" ]; then
         log "re-patch FAILED: staged framework JARs validation failed"
         touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
         notify "Automatic re-patch failed on firmware $CUR_DISPLAY: framework publication staging failed."
         echo "RESULT=FAIL"
         return 1
     fi
 
+    chown 0:0 "$PUB_DIR" 2>/dev/null || true
+    chmod 0755 "$PUB_DIR" 2>/dev/null || true
+    "$_CHCON_BIN" u:object_r:system_file:s0 "$PUB_DIR" 2>/dev/null || true
     for f in "$PUB_DIR/services.jar" "$PUB_DIR/miui-services.jar"; do
         chown 0:0 "$f" 2>/dev/null || true
         chmod 0644 "$f" 2>/dev/null || true
-        chcon u:object_r:system_file:s0 "$f" 2>/dev/null || true
+        "$_CHCON_BIN" u:object_r:system_file:s0 "$f" 2>/dev/null || true
     done
+    # Flush staged JARs and PUB_DIR metadata before any swap (F2FS crash safety)
+    _aot_sync "$PUB_DIR/services.jar" "$PUB_DIR/miui-services.jar" "$PUB_DIR"
 
-    # Atomic swap with .old rollback so a failed mv never leaves $MODDIR/framework absent.
-    # Never delete $MODDIR/system (or top-level partition links) while a live patched
-    # framework is actively served via OverlayFS/NoMount/meta-overlayfs (deleting the
-    # live lowerdir/target causes ESTALE/ENOENT before reboot; post-fs-data.sh rebuilds
-    # $MODDIR/system cleanly from the new $MODDIR/framework on next boot).
+    # Pre-compile system_server AOT cache (dex2oat) in archive-only staging mode
+    # BEFORE swapping $MODDIR/framework so an LMKD/power interruption during the
+    # 30-120s compile never leaves framework/ and cache/ out of sync.
+    _aot_compiled=0
+    if compile_aot_cache "$PUB_DIR/services.jar" "$SERVICES_LIVE" "$PUB_DIR/miui-services.jar" "$MIUI_LIVE" "$MODDIR/cache" "archive-only"; then
+        _aot_compiled=1
+        if [ -n "$COMPILED_DOWNSTREAM_COUNT" ] && [ "$COMPILED_DOWNSTREAM_COUNT" -gt 0 ]; then
+            log "native AOT speed compilation staged for next boot (services + $COMPILED_DOWNSTREAM_COUNT downstream components)"
+        else
+            log "native AOT speed compilation staged for next boot"
+        fi
+        if [ -n "$AOT_ARCHIVE_WARNING" ]; then
+            log "WARNING: AOT cache archive incomplete ($AOT_ARCHIVE_WARNING): the compiled cache will not survive ART's nightly cleanup"
+        fi
+        if [ -d "$MODDIR/cache" ]; then
+            for _aot_f in "$MODDIR"/cache/*/*; do
+                [ -f "$_aot_f" ] || continue
+                case "${_aot_f##*/}" in .*) continue ;; esac
+                chmod 0644 "$_aot_f" 2>/dev/null || true
+                chown 0:0 "$_aot_f" 2>/dev/null || true
+                "$_CHCON_BIN" u:object_r:system_file:s0 "$_aot_f" 2>/dev/null || true
+            done
+        fi
+    else
+        log "WARNING: native AOT compilation failed (${AOT_COMPILE_ERROR:-unknown}); stale dalvik-cache will be purged on next boot"
+    fi
+
+    # Atomic framework/ swap with .old rollback and F2FS fsync barriers.
     _fw_old="$MODDIR/framework.old.$$"
     rm -rf "$_fw_old" 2>/dev/null
+    if [ -d "$MODDIR/framework" ]; then
+        if ! mv "$MODDIR/framework" "$_fw_old" 2>/dev/null; then
+            log "re-patch FAILED: failed to rotate previous framework directory"
+            touch "$FLAG_FAILED"
+            _aot_sync "$FLAG_FAILED" "$MODDIR"
+            echo "RESULT=FAIL"
+            return 1
+        fi
+        _aot_sync "$MODDIR"
+    fi
+    if ! mv "$PUB_DIR" "$MODDIR/framework"; then
+        [ -d "$_fw_old" ] && mv "$_fw_old" "$MODDIR/framework" 2>/dev/null
+        _aot_sync "$MODDIR"
+        log "re-patch FAILED: failed to move staged framework directory"
+        touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
+        echo "RESULT=FAIL"
+        return 1
+    fi
+    PUB_DIR=""
+    _aot_sync "$MODDIR"
+    rm -rf "$_fw_old" 2>/dev/null
+    _aot_sync "$MODDIR"
+
+    # Only clean staged overlay trees AFTER framework/ swap succeeded AND only
+    # when not actively served by OverlayFS/NoMount/meta-overlayfs (deleting a
+    # live lowerdir/target causes ESTALE/ENOENT before reboot).
     _system_in_use=0
     if ! is_stock_jar "$SERVICES_LIVE" || ! is_stock_jar "$MIUI_LIVE"; then
         _system_in_use=1
-    elif [ -r /proc/self/mountinfo ] && grep -Fq "fcm_notification_fix/system" /proc/self/mountinfo 2>/dev/null; then
+    elif [ -r /proc/self/mountinfo ] && grep -Eq 'fcm_notification_fix/(system|system_ext|product)' /proc/self/mountinfo 2>/dev/null; then
         _system_in_use=1
-    elif [ ! -f "$SKIP_MOUNT" ] && [ -d "$MODDIR/system" ]; then
+    elif [ -f "$MODDIR/.delegated_metamodule" ]; then
+        _system_in_use=1
+    elif [ ! -f "$SKIP_MOUNT" ] && { [ -d "$MODDIR/system" ] || [ -d "$MODDIR/system_ext" ] || [ -d "$MODDIR/product" ]; }; then
         _system_in_use=1
     fi
     if [ "$_system_in_use" -eq 0 ]; then
@@ -362,39 +557,25 @@ cmd_run() {
     else
         log "re-patch: preserving live $MODDIR/system tree until reboot (active overlay/redirection)"
     fi
-    if [ -d "$MODDIR/framework" ]; then
-        if ! mv "$MODDIR/framework" "$_fw_old" 2>/dev/null; then
-            log "re-patch FAILED: failed to rotate previous framework directory"
-            touch "$FLAG_FAILED"
-            echo "RESULT=FAIL"
-            return 1
-        fi
-    fi
-    if ! mv "$PUB_DIR" "$MODDIR/framework"; then
-        [ -d "$_fw_old" ] && mv "$_fw_old" "$MODDIR/framework" 2>/dev/null
-        log "re-patch FAILED: failed to move staged framework directory"
-        touch "$FLAG_FAILED"
-        echo "RESULT=FAIL"
-        return 1
-    fi
-    PUB_DIR=""
-    rm -rf "$_fw_old" 2>/dev/null
 
     # Publish machine-readable patcher vector report atomically if emitted by Main.java
     if [ -s "$STAGE_DIR/patch_report.json" ]; then
         if cp -f "$STAGE_DIR/patch_report.json" "$MODDIR/patch_report.json.tmp.$$" 2>/dev/null; then
             chown 0:0 "$MODDIR/patch_report.json.tmp.$$" 2>/dev/null || true
             chmod 0644 "$MODDIR/patch_report.json.tmp.$$" 2>/dev/null || true
-            mv -f "$MODDIR/patch_report.json.tmp.$$" "$MODDIR/patch_report.json" 2>/dev/null || \
+            _aot_sync "$MODDIR/patch_report.json.tmp.$$"
+            if mv -f "$MODDIR/patch_report.json.tmp.$$" "$MODDIR/patch_report.json" 2>/dev/null; then
+                _aot_sync "$MODDIR"
+            else
                 rm -f "$MODDIR/patch_report.json.tmp.$$" 2>/dev/null
+            fi
         fi
     fi
 
     # Atomically refresh the pristine stock stash so manual upgrades keep working:
-    # stage BOTH jars and the new fingerprint in a temp dir first, verify sizes,
-    # and only swap into $MODDIR/stock when both copies succeed (prevents mixed
-    # firmware versions if one copy fails mid-way).
-    if [ -d "$MODDIR/stock" ]; then
+    # skip redundant ~50 MB self-copy when we already read from $MODDIR/stock/.
+    if [ -d "$MODDIR/stock" ] && \
+       { [ "$SERVICES_READ" != "$MODDIR/stock/services.jar" ] || [ "$MIUI_READ" != "$MODDIR/stock/miui-services.jar" ]; }; then
         _stock_tmp="$MODDIR/stock.tmp.$$"
         _stock_old="$MODDIR/stock.old.$$"
         rm -rf "$_stock_tmp" "$_stock_old" 2>/dev/null
@@ -428,42 +609,30 @@ cmd_run() {
         fi
     fi
 
-    # Pre-compile system_server AOT cache (dex2oat) in archive-only staging mode
-    # so live /data/dalvik-cache is NEVER overwritten while stock system_server
-    # is still running. post-fs-data.sh atomically deploys the staged cache on
-    # the next boot via replace_cache_once before zygote starts.
-    if compile_aot_cache "$MODDIR/framework/services.jar" "$SERVICES_LIVE" "$MODDIR/framework/miui-services.jar" "$MIUI_LIVE" "$MODDIR/cache" "archive-only"; then
-        if [ -n "$COMPILED_DOWNSTREAM_COUNT" ] && [ "$COMPILED_DOWNSTREAM_COUNT" -gt 0 ]; then
-            log "native AOT speed compilation staged for next boot (services + $COMPILED_DOWNSTREAM_COUNT downstream components)"
-        else
-            log "native AOT speed compilation staged for next boot"
-        fi
-        if [ -n "$AOT_ARCHIVE_WARNING" ]; then
-            log "WARNING: AOT cache archive incomplete ($AOT_ARCHIVE_WARNING): the compiled cache will not survive ART's nightly cleanup"
-        fi
-        if [ -d "$MODDIR/cache" ]; then
-            for _aot_f in "$MODDIR"/cache/*/*; do
-                [ -f "$_aot_f" ] || continue
-                case "${_aot_f##*/}" in .*) continue ;; esac
-                chmod 0644 "$_aot_f" 2>/dev/null || true
-                chown 0:0 "$_aot_f" 2>/dev/null || true
-                chcon u:object_r:system_file:s0 "$_aot_f" 2>/dev/null || true
-            done
-        fi
+    # Commit AOT cache marker now that framework/ is published
+    if [ "$_aot_compiled" -eq 1 ]; then
         touch "$MODDIR/replace_cache_once"
         rm -f "$MODDIR/wipe_cache_once"
+        _aot_sync "$MODDIR/replace_cache_once" "$MODDIR"
     else
-        # Fallback: signal post-fs-data to purge stale dalvik-cache on first boot.
-        # No archive either - a half-built cache must not be restored at boot.
-        log "WARNING: native AOT compilation failed (${AOT_COMPILE_ERROR:-unknown}); stale dalvik-cache will be purged on next boot"
         rm -rf "$MODDIR/cache" "$MODDIR/replace_cache_once" 2>/dev/null
         touch "$MODDIR/wipe_cache_once"
+        _aot_sync "$MODDIR/wipe_cache_once" "$MODDIR"
     fi
 
-    echo "$CUR" > "$MODDIR/rom.fingerprint"
+    # Atomically write rom.fingerprint with F2FS fsync so sudden power loss can
+    # never truncate it to 0 bytes.
+    if ! _atomic_write_rp "$MODDIR/rom.fingerprint" "$CUR"; then
+        log "re-patch FAILED: could not atomically write rom.fingerprint"
+        touch "$FLAG_FAILED"
+        _aot_sync "$FLAG_FAILED" "$MODDIR"
+        echo "RESULT=FAIL"
+        return 1
+    fi
     rm -f "$FLAG_PENDING" "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule"
     touch "$FLAG_REBOOT"
     touch "$SKIP_MOUNT"
+    _aot_sync "$FLAG_REBOOT" "$SKIP_MOUNT" "$MODDIR"
 
     # Stealth in-memory tmpfs mount will be activated by post-fs-data.sh on next boot
     log "re-patch OK for firmware $CUR_DISPLAY - reboot required to serve the new jars"

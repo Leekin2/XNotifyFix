@@ -1,18 +1,32 @@
 package com.hyperos.fcm.patcher.test;
 
+import com.android.tools.smali.dexlib2.AccessFlags;
 import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcode;
+import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MultiDexContainer;
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.HatLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.SwitchElement;
+import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload;
+import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.formats.ArrayPayload;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
 import com.android.tools.smali.dexlib2.iface.reference.StringReference;
+import com.hyperos.fcm.patcher.common.DexUtils;
 import com.hyperos.fcm.patcher.common.LinkageVerifier;
 
 import java.io.*;
@@ -25,8 +39,8 @@ import java.util.regex.Pattern;
  * Automated Multi-ROM Integration Test Runner for XNotifyFix Bytecode Patcher.
  * Verifies patcher execution, transactional commit, 4-byte DEX alignment,
  * bytecode linkage & register safety (with ported-ROM stock duplicate tolerance),
- * and semantic hook invariants across all vectors (V1-V5, V7, V8 non-regression,
- * V9, V14, V17-V20, and isGmsApp).
+ * patch_report.json vector statuses, and semantic hook invariants across all vectors
+ * (V1-V5, V7, V8 non-regression, V9, V14, V17-V21, playSound stock parity, and isGmsApp).
  */
 public class PatcherIntegrationTest {
 
@@ -128,6 +142,22 @@ public class PatcherIntegrationTest {
         System.exit(0);
     }
 
+    private static String resolveJavaExecutable() {
+        String javaHome = System.getProperty("java.home");
+        if (javaHome != null && !javaHome.isEmpty()) {
+            File binDir = new File(javaHome, "bin");
+            File javaExe = new File(binDir, "java.exe");
+            if (javaExe.isFile()) {
+                return javaExe.getAbsolutePath();
+            }
+            File javaBin = new File(binDir, "java");
+            if (javaBin.isFile()) {
+                return javaBin.getAbsolutePath();
+            }
+        }
+        return "java";
+    }
+
     private static void discoverFixturesRecursively(File dir, List<File> accumulator) {
         if (dir == null || !dir.exists() || !dir.isDirectory()) return;
         File s = new File(dir, "services.jar");
@@ -154,6 +184,13 @@ public class PatcherIntegrationTest {
 
     private static String extractJsonIntOrString(String json, String key) {
         Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"?([0-9]+)\"?").matcher(json);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    private static String extractVectorStatus(String reportJson, String vectorKey) {
+        Matcher m = Pattern.compile(
+            "\"" + Pattern.quote(vectorKey) + "\"\\s*:\\s*\\{[^}]*\"status\"\\s*:\\s*\"([^\"]+)\"")
+            .matcher(reportJson);
         return m.find() ? m.group(1).trim() : null;
     }
 
@@ -188,42 +225,50 @@ public class PatcherIntegrationTest {
 
             File versionMeta = new File(servicesSrc.getParentFile(), "version.json");
             if (versionMeta.exists()) {
+                String meta = new String(java.nio.file.Files.readAllBytes(versionMeta.toPath()), StandardCharsets.UTF_8).trim();
+                if (!meta.startsWith("{") || !meta.endsWith("}")) {
+                    tr.patchSuccess = false;
+                    tr.details += "Corrupt version.json (not a JSON object): " + versionMeta.getAbsolutePath() + ". ";
+                    return tr;
+                }
+                String metaSdk = extractJsonIntOrString(meta, "sdk");
+                String metaOs = extractJsonString(meta, "os");
+                String metaRegion = extractJsonString(meta, "region");
+                if (metaSdk == null && metaOs == null && metaRegion == null) {
+                    tr.patchSuccess = false;
+                    tr.details += "Corrupt version.json (missing sdk/os/region fields): " + versionMeta.getAbsolutePath() + ". ";
+                    return tr;
+                }
+
+                if (metaSdk != null && !metaSdk.isEmpty()) {
+                    sdkArg = metaSdk;
+                }
+                int parsedSdk;
                 try {
-                    String meta = new String(java.nio.file.Files.readAllBytes(versionMeta.toPath()), StandardCharsets.UTF_8);
-                    String metaSdk = extractJsonIntOrString(meta, "sdk");
-                    String metaOs = extractJsonString(meta, "os");
-                    String metaRegion = extractJsonString(meta, "region");
+                    parsedSdk = Integer.parseInt(sdkArg);
+                } catch (NumberFormatException nfe) {
+                    tr.patchSuccess = false;
+                    tr.details += "Invalid sdk value in version.json: '" + sdkArg + "'. ";
+                    return tr;
+                }
 
-                    if (metaSdk != null && !metaSdk.isEmpty()) {
-                        sdkArg = metaSdk;
-                    }
-                    int parsedSdk = 36;
-                    try {
-                        parsedSdk = Integer.parseInt(sdkArg);
-                    } catch (NumberFormatException ignored) {}
+                if (metaOs != null && !metaOs.isEmpty()) {
+                    osArg = normalizeOsArg(metaOs, parsedSdk);
+                } else if (metaSdk != null) {
+                    osArg = parsedSdk == 33 ? "miui14" : "hyperos";
+                }
 
-                    if (metaOs != null && !metaOs.isEmpty()) {
-                        osArg = normalizeOsArg(metaOs, parsedSdk);
-                    } else if (metaSdk != null) {
-                        osArg = parsedSdk == 33 ? "miui14" : "hyperos";
-                    }
-
-                    if (metaRegion != null && !metaRegion.isEmpty()) {
-                        regionArg = metaRegion.toLowerCase(Locale.ROOT);
-                    }
-                } catch (Exception ignored) {
+                if (metaRegion != null && !metaRegion.isEmpty()) {
+                    regionArg = metaRegion.toLowerCase(Locale.ROOT);
                 }
             }
 
-            int sdkInt = 36;
-            try {
-                sdkInt = Integer.parseInt(sdkArg);
-            } catch (NumberFormatException ignored) {}
+            int sdkInt = Integer.parseInt(sdkArg);
             boolean isHyperos = "hyperos".equalsIgnoreCase(osArg) || sdkInt >= 34;
 
-            // Execute patcher via Java sub-process
+            // Execute patcher via current JVM's java binary
             List<String> cmd = new ArrayList<>();
-            cmd.add("java");
+            cmd.add(resolveJavaExecutable());
             cmd.add("-cp");
             cmd.add(System.getProperty("java.class.path"));
             cmd.add("com.hyperos.fcm.patcher.Main");
@@ -264,13 +309,38 @@ public class PatcherIntegrationTest {
             String reportJson = new String(java.nio.file.Files.readAllBytes(patchReport.toPath()), StandardCharsets.UTF_8).trim();
             if (!reportJson.startsWith("{") || !reportJson.endsWith("}")
                     || !reportJson.contains("\"strategy\"")
-                    || !reportJson.contains("\"vectors\"")
-                    || !reportJson.contains("\"v1\"")
-                    || !reportJson.contains("\"v9\"")
-                    || !reportJson.contains("\"v21\"")) {
+                    || !reportJson.contains("\"vectors\"")) {
                 tr.patchSuccess = false;
-                tr.details += "patch_report.json malformed or missing required keys. ";
+                tr.details += "patch_report.json malformed or missing required envelope keys. ";
                 return tr;
+            }
+            String[] allReportVectors = { "v1", "v2", "v3", "v4", "v5", "v7", "v8", "v9", "v14", "v17", "v18", "v19", "v20", "v21" };
+            for (String vk : allReportVectors) {
+                String st = extractVectorStatus(reportJson, vk);
+                if (st == null || (!"pass".equals(st) && !"skip".equals(st) && !"disabled".equals(st))) {
+                    tr.patchSuccess = false;
+                    tr.details += "patch_report.json missing or invalid status for " + vk + " (" + st + "). ";
+                    return tr;
+                }
+            }
+            String[] mandatoryPassVectors = isHyperos
+                ? new String[] { "v1", "v2", "v3", "v4", "v17", "v18", "v19" }
+                : new String[] { "v1", "v2", "v4" };
+            for (String vk : mandatoryPassVectors) {
+                String st = extractVectorStatus(reportJson, vk);
+                if (!"pass".equals(st)) {
+                    tr.patchSuccess = false;
+                    tr.details += "patch_report.json expected " + vk + " status=pass, got '" + st + "'. ";
+                    return tr;
+                }
+            }
+            if (isHyperos) {
+                String v8Status = extractVectorStatus(reportJson, "v8");
+                if (!"disabled".equals(v8Status)) {
+                    tr.patchSuccess = false;
+                    tr.details += "patch_report.json expected v8 status=disabled on HyperOS, got '" + v8Status + "'. ";
+                    return tr;
+                }
             }
 
             // Verify 4-Byte DEX Offset Alignment & Uncompressed Storage in ZIP
@@ -286,8 +356,9 @@ public class PatcherIntegrationTest {
                 tr.details += "Bytecode linkage/structural integrity check failed. ";
             }
 
-            // Verify Semantic Vector Hook Invariants
-            tr.semanticVerified = verifySemanticInvariants(patchedServices, patchedMiuiServices, miuiServicesSrc, isHyperos, tr);
+            // Verify Semantic Vector Hook Invariants (with stock JARs and report cross-check)
+            tr.semanticVerified = verifySemanticInvariants(
+                patchedServices, servicesSrc, patchedMiuiServices, miuiServicesSrc, reportJson, isHyperos, tr);
             if (!tr.semanticVerified) {
                 tr.details += "Semantic vector verification failed. ";
             }
@@ -300,36 +371,107 @@ public class PatcherIntegrationTest {
         return tr;
     }
 
+    /** Returns DEX entry names ordered by ART load precedence (classes.dex, classes2.dex, ...). */
+    private static List<String> orderedDexEntries(MultiDexContainer<? extends DexBackedDexFile> container) throws IOException {
+        List<String> names = new ArrayList<>(container.getDexEntryNames());
+        names.sort((a, b) -> {
+            int ia = DexUtils.parseDexIndex(a);
+            int ib = DexUtils.parseDexIndex(b);
+            return ia != ib ? Integer.compare(ia, ib) : a.compareTo(b);
+        });
+        return names;
+    }
+
+    /** Loads the active (lowest-index DEX) ClassDef for each requested type from a Multi-DEX JAR. */
+    private static Map<String, ClassDef> loadActiveClasses(File jarFile, Set<String> wantedTypes) throws IOException {
+        Map<String, ClassDef> result = new HashMap<>();
+        if (jarFile == null || !jarFile.exists()) return result;
+        MultiDexContainer<? extends DexBackedDexFile> container = DexFileFactory.loadDexContainer(jarFile, null);
+        for (String entry : orderedDexEntries(container)) {
+            DexBackedDexFile df = container.getEntry(entry).getDexFile();
+            for (ClassDef cd : df.getClasses()) {
+                String type = cd.getType();
+                if (wantedTypes.contains(type) && !result.containsKey(type)) {
+                    result.put(type, cd);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static String methodKey(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(m.getName()).append('(');
+        for (CharSequence pt : m.getParameterTypes()) {
+            sb.append(pt);
+        }
+        sb.append(')').append(m.getReturnType());
+        return sb.toString();
+    }
+
+    private static Method findMatchingMethod(ClassDef cd, Method target) {
+        if (cd == null || target == null) return null;
+        String key = methodKey(target);
+        for (Method m : cd.getMethods()) {
+            if (key.equals(methodKey(m))) {
+                return m;
+            }
+        }
+        return null;
+    }
+
     private static boolean readsIsInternationalBuild(Method m) {
-        if (m.getImplementation() == null) return false;
+        return findIsInternationalBuildRead(m) != null;
+    }
+
+    /** Returns {@code [instructionIndex, registerA]} of the first Build.IS_INTERNATIONAL_BUILD read, or {@code null}. */
+    private static int[] findIsInternationalBuildRead(Method m) {
+        if (m == null || m.getImplementation() == null) return null;
+        int idx = 0;
         for (Instruction ins : m.getImplementation().getInstructions()) {
-            if (ins instanceof ReferenceInstruction) {
+            if (ins.getOpcode() == Opcode.SGET_BOOLEAN
+                    && ins instanceof ReferenceInstruction
+                    && ins instanceof OneRegisterInstruction) {
                 Reference ref = ((ReferenceInstruction) ins).getReference();
                 if (ref instanceof FieldReference) {
                     FieldReference fr = (FieldReference) ref;
                     if ("IS_INTERNATIONAL_BUILD".equals(fr.getName()) && fr.getDefiningClass().contains("Build")) {
-                        return true;
+                        return new int[] { idx, ((OneRegisterInstruction) ins).getRegisterA() };
                     }
                 }
             }
+            idx++;
         }
-        return false;
+        return null;
     }
 
-    private static boolean containsLiteralOne(Method m) {
-        if (m.getImplementation() == null) return false;
-        for (Instruction ins : m.getImplementation().getInstructions()) {
-            if ((ins.getOpcode() == Opcode.CONST_4 || ins.getOpcode() == Opcode.CONST_16)
+    /** Verifies that {@code patched} replaced the stock {@code sget-boolean vR, IS_INTERNATIONAL_BUILD} at {@code idx} with const 1. */
+    private static boolean replacedIntlReadWithLiteralOne(Method stock, Method patched) {
+        int[] stockSite = findIsInternationalBuildRead(stock);
+        if (stockSite == null || patched == null || patched.getImplementation() == null) {
+            return false;
+        }
+        if (readsIsInternationalBuild(patched)) {
+            return false;
+        }
+        int targetIdx = stockSite[0];
+        int targetReg = stockSite[1];
+        int idx = 0;
+        for (Instruction ins : patched.getImplementation().getInstructions()) {
+            if (idx == targetIdx) {
+                return (ins.getOpcode() == Opcode.CONST_4 || ins.getOpcode() == Opcode.CONST_16)
+                    && ins instanceof OneRegisterInstruction
+                    && ((OneRegisterInstruction) ins).getRegisterA() == targetReg
                     && ins instanceof NarrowLiteralInstruction
-                    && ((NarrowLiteralInstruction) ins).getNarrowLiteral() == 1) {
-                return true;
+                    && ((NarrowLiteralInstruction) ins).getNarrowLiteral() == 1;
             }
+            idx++;
         }
         return false;
     }
 
     private static boolean containsString(Method m, String value) {
-        if (m.getImplementation() == null) return false;
+        if (m == null || m.getImplementation() == null) return false;
         for (Instruction ins : m.getImplementation().getInstructions()) {
             if (ins instanceof ReferenceInstruction) {
                 Reference ref = ((ReferenceInstruction) ins).getReference();
@@ -342,7 +484,7 @@ public class PatcherIntegrationTest {
     }
 
     private static int countFcmFilterCalls(Method m, String... methodNames) {
-        if (m.getImplementation() == null) return 0;
+        if (m == null || m.getImplementation() == null) return 0;
         Set<String> allowed = new HashSet<>(Arrays.asList(methodNames));
         int count = 0;
         for (Instruction ins : m.getImplementation().getInstructions()) {
@@ -364,6 +506,186 @@ public class PatcherIntegrationTest {
         return countFcmFilterCalls(m, methodNames) > 0;
     }
 
+    private static int countFcmFilterCallsWithParamCount(Method m, String methodName, int paramCount, String firstParamType) {
+        if (m == null || m.getImplementation() == null) return 0;
+        int count = 0;
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if (ins instanceof ReferenceInstruction) {
+                Reference ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof MethodReference) {
+                    MethodReference mr = (MethodReference) ref;
+                    if ("Lcom/android/server/am/FcmWakeFilter;".equals(mr.getDefiningClass())
+                            && methodName.equals(mr.getName())
+                            && mr.getParameterTypes().size() == paramCount
+                            && (firstParamType == null
+                                || (paramCount > 0 && firstParamType.equals(mr.getParameterTypes().get(0).toString())))) {
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Produces a canonical signature of a method's bytecode including register count,
+     * every opcode, register operands, literals, symbolic references, branch offsets, and payloads.
+     * Any literal change (e.g. {@code const/4 v0, 1} -> {@code const/4 v0, 0}) changes the signature.
+     */
+    private static List<String> methodBytecodeSignature(Method m) {
+        List<String> sig = new ArrayList<>();
+        if (m == null || m.getImplementation() == null) return sig;
+        sig.add("regs=" + m.getImplementation().getRegisterCount());
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            StringBuilder sb = new StringBuilder(ins.getOpcode().name);
+            if (ins instanceof FiveRegisterInstruction) {
+                FiveRegisterInstruction f = (FiveRegisterInstruction) ins;
+                int rc = f.getRegisterCount();
+                sb.append(" regs=[");
+                if (rc >= 1) sb.append(f.getRegisterC());
+                if (rc >= 2) sb.append(',').append(f.getRegisterD());
+                if (rc >= 3) sb.append(',').append(f.getRegisterE());
+                if (rc >= 4) sb.append(',').append(f.getRegisterF());
+                if (rc >= 5) sb.append(',').append(f.getRegisterG());
+                sb.append(']');
+            } else if (ins instanceof RegisterRangeInstruction) {
+                RegisterRangeInstruction r = (RegisterRangeInstruction) ins;
+                sb.append(" range=").append(r.getStartRegister()).append('+').append(r.getRegisterCount());
+            } else if (ins instanceof ThreeRegisterInstruction) {
+                ThreeRegisterInstruction t = (ThreeRegisterInstruction) ins;
+                sb.append(" r=").append(t.getRegisterA()).append(',').append(t.getRegisterB()).append(',').append(t.getRegisterC());
+            } else if (ins instanceof TwoRegisterInstruction) {
+                TwoRegisterInstruction t = (TwoRegisterInstruction) ins;
+                sb.append(" r=").append(t.getRegisterA()).append(',').append(t.getRegisterB());
+            } else if (ins instanceof OneRegisterInstruction) {
+                sb.append(" r=").append(((OneRegisterInstruction) ins).getRegisterA());
+            }
+
+            if (ins instanceof WideLiteralInstruction) {
+                sb.append(" litW=").append(((WideLiteralInstruction) ins).getWideLiteral());
+            } else if (ins instanceof HatLiteralInstruction) {
+                sb.append(" litH=").append(((HatLiteralInstruction) ins).getHatLiteral());
+            } else if (ins instanceof NarrowLiteralInstruction) {
+                sb.append(" lit=").append(((NarrowLiteralInstruction) ins).getNarrowLiteral());
+            }
+
+            if (ins instanceof ReferenceInstruction) {
+                sb.append(" ref=").append(((ReferenceInstruction) ins).getReference());
+            }
+            if (ins instanceof OffsetInstruction) {
+                sb.append(" off=").append(((OffsetInstruction) ins).getCodeOffset());
+            }
+            if (ins instanceof SwitchPayload) {
+                sb.append(" sw=[");
+                for (SwitchElement se : ((SwitchPayload) ins).getSwitchElements()) {
+                    sb.append(se.getKey()).append("->").append(se.getOffset()).append(';');
+                }
+                sb.append(']');
+            }
+            if (ins instanceof ArrayPayload) {
+                ArrayPayload ap = (ArrayPayload) ins;
+                sb.append(" arr(w=").append(ap.getElementWidth()).append(")=").append(ap.getArrayElements());
+            }
+            sig.add(sb.toString());
+        }
+        return sig;
+    }
+
+    private static boolean hasWrappableGroupSite(Method m) {
+        if (m == null || m.getImplementation() == null) return false;
+        List<Instruction> insns = new ArrayList<>();
+        for (Instruction ins : m.getImplementation().getInstructions()) insns.add(ins);
+        for (int i = 0; i + 1 < insns.size(); i++) {
+            Instruction ins = insns.get(i);
+            if (!(ins instanceof ReferenceInstruction)) continue;
+            if (!(ins instanceof FiveRegisterInstruction) && !(ins instanceof RegisterRangeInstruction)) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (!(ref instanceof MethodReference)) continue;
+            MethodReference mr = (MethodReference) ref;
+            Instruction next = insns.get(i + 1);
+            if (next.getOpcode() != Opcode.MOVE_RESULT || !(next instanceof OneRegisterInstruction)) continue;
+            int resReg = ((OneRegisterInstruction) next).getRegisterA();
+            if (resReg >= 0 && resReg < 256
+                    && "suppressAlertingDueToGrouping".equals(mr.getName())
+                    && "Z".equals(mr.getReturnType())
+                    && mr.getParameterTypes().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasWrappableRateLimitSite(Method m) {
+        if (m == null || m.getImplementation() == null) return false;
+        List<Instruction> insns = new ArrayList<>();
+        for (Instruction ins : m.getImplementation().getInstructions()) insns.add(ins);
+        for (int i = 0; i + 1 < insns.size(); i++) {
+            Instruction ins = insns.get(i);
+            boolean is35c = ins instanceof FiveRegisterInstruction;
+            boolean is3rc = ins instanceof RegisterRangeInstruction;
+            if ((!is35c && !is3rc) || !(ins instanceof ReferenceInstruction)) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (!(ref instanceof MethodReference)) continue;
+            MethodReference mr = (MethodReference) ref;
+            Instruction next = insns.get(i + 1);
+            if (next.getOpcode() != Opcode.MOVE_RESULT || !(next instanceof OneRegisterInstruction)) continue;
+            int resReg = ((OneRegisterInstruction) next).getRegisterA();
+            if (resReg < 0 || resReg >= 256) continue;
+            if ("isAlertRateLimited".equals(mr.getName())
+                    && "Z".equals(mr.getReturnType())
+                    && mr.getParameterTypes().size() == 1
+                    && "Ljava/lang/String;".equals(mr.getParameterTypes().get(0).toString())) {
+                int regCount = is35c ? ((FiveRegisterInstruction) ins).getRegisterCount() : ((RegisterRangeInstruction) ins).getRegisterCount();
+                int pkgReg = is35c ? ((FiveRegisterInstruction) ins).getRegisterD() : (((RegisterRangeInstruction) ins).getStartRegister() + 1);
+                if (regCount == 2 && resReg != pkgReg
+                        && ((resReg < 16 && pkgReg < 16) || (pkgReg == resReg + 1))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAlarmPackageField(ClassDef cd) {
+        if (cd == null) return false;
+        for (Method m : cd.getMethods()) {
+            if (m.getImplementation() == null) continue;
+            for (Instruction ins : m.getImplementation().getInstructions()) {
+                if (ins.getOpcode() != Opcode.IGET_OBJECT || !(ins instanceof ReferenceInstruction)) continue;
+                Reference ref = ((ReferenceInstruction) ins).getReference();
+                if (ref instanceof FieldReference) {
+                    FieldReference fr = (FieldReference) ref;
+                    if ("Lcom/android/server/alarm/Alarm;".equals(fr.getDefiningClass())
+                            && "Ljava/lang/String;".equals(fr.getType())
+                            && ("sourcePackage".equals(fr.getName()) || "packageName".equals(fr.getName()))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEligibleAlarmExemptTarget(Method stockMethod) {
+        if (stockMethod == null || !"Z".equals(stockMethod.getReturnType()) || stockMethod.getImplementation() == null) {
+            return false;
+        }
+        int alarmIdx = -1;
+        List<? extends CharSequence> params = stockMethod.getParameterTypes();
+        for (int i = 0; i < params.size(); i++) {
+            if ("Lcom/android/server/alarm/Alarm;".equals(params.get(i).toString())) {
+                alarmIdx = i;
+                break;
+            }
+        }
+        if (alarmIdx < 0) return false;
+        MutableMethodImplementation mut = new MutableMethodImplementation(stockMethod.getImplementation());
+        int totalRegs = mut.getRegisterCount();
+        int locals = totalRegs - DexUtils.paramRegCount(stockMethod);
+        int alarmReg = DexUtils.paramRegister(stockMethod, totalRegs, alarmIdx);
+        return locals >= 1 && alarmReg >= 0 && !DexUtils.isInsideTryBlock(mut, 0);
+    }
+
     private static boolean isEligibleUnfoldTarget(Method m) {
         if (m.getImplementation() == null || !"Z".equals(m.getReturnType())) return false;
         String name = m.getName();
@@ -375,7 +697,7 @@ public class PatcherIntegrationTest {
         }
         int strCount = 0;
         boolean hasSbnOrRec = false;
-        int paramRegs = (m.getAccessFlags() & 0x0008 /* STATIC */) != 0 ? 0 : 1;
+        int paramRegs = AccessFlags.STATIC.isSet(m.getAccessFlags()) ? 0 : 1;
         for (CharSequence pt : m.getParameterTypes()) {
             String t = pt.toString();
             paramRegs += ("J".equals(t) || "D".equals(t)) ? 2 : 1;
@@ -389,253 +711,355 @@ public class PatcherIntegrationTest {
         return locals >= 1 && (hasSbnOrRec || strCount == 1);
     }
 
-    private static List<String> getPolicyManagerClinitOpcodes(File miuiJar) throws IOException {
-        List<String> sig = new ArrayList<>();
-        MultiDexContainer<? extends DexBackedDexFile> c = DexFileFactory.loadDexContainer(miuiJar, null);
-        for (String entry : c.getDexEntryNames()) {
-            DexBackedDexFile df = c.getEntry(entry).getDexFile();
-            for (ClassDef cd : df.getClasses()) {
-                if ("Lcom/miui/server/greeze/PolicyManager;".equals(cd.getType())) {
-                    for (Method m : cd.getMethods()) {
-                        if ("<clinit>".equals(m.getName()) && m.getImplementation() != null) {
-                            for (Instruction ins : m.getImplementation().getInstructions()) {
-                                sig.add(ins.getOpcode().name);
-                            }
-                            return sig;
-                        }
-                    }
-                }
+    private static List<String> getPolicyManagerClinitSignature(ClassDef pmClass) {
+        if (pmClass == null) return Collections.emptyList();
+        for (Method m : pmClass.getMethods()) {
+            if ("<clinit>".equals(m.getName()) && m.getImplementation() != null) {
+                return methodBytecodeSignature(m);
             }
         }
-        return sig;
+        return Collections.emptyList();
     }
 
-    private static boolean verifySemanticInvariants(File servicesJar, File miuiServicesJar, File stockMiuiServicesJar,
-                                                    boolean isHyperos, TestResult tr) {
+    private static boolean verifySemanticInvariants(File servicesJar, File stockServicesJar,
+                                                    File miuiServicesJar, File stockMiuiServicesJar,
+                                                    String reportJson, boolean isHyperos, TestResult tr) {
         try {
-            MultiDexContainer<? extends DexBackedDexFile> servicesContainer =
-                DexFileFactory.loadDexContainer(servicesJar, null);
-            MultiDexContainer<? extends DexBackedDexFile> miuiContainer =
-                DexFileFactory.loadDexContainer(miuiServicesJar, null);
+            Set<String> servicesTypes = new HashSet<>(Arrays.asList(
+                "Lcom/android/server/am/BroadcastController;",
+                "Lcom/android/server/am/ActivityManagerService;",
+                "Lcom/android/server/notification/NotificationAttentionHelper;"));
+            Set<String> miuiTypes = new HashSet<>(Arrays.asList(
+                "Lcom/miui/server/greeze/GreezeManagerService;",
+                "Lcom/miui/server/greeze/PolicyManager;",
+                "Lcom/miui/server/greeze/AurogonFilterManager;",
+                "Lcom/android/server/am/BroadcastQueueModernStubImpl;",
+                "Lcom/android/server/am/BroadcastQueueImpl;",
+                "Lcom/android/server/am/ActivityManagerServiceImpl;",
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;",
+                "Lcom/android/server/notification/NotificationFilterHelper;",
+                "Lcom/android/server/alarm/AlarmManagerServiceStubImpl;",
+                "Lcom/android/server/am/ProcessManagerService;"));
 
-            boolean foundVector1 = false;
-            boolean foundVector2 = false;
-            boolean foundVector3 = false;
-            boolean foundVector4 = false;
+            // Resolve only the lowest-index DEX occurrence of every class (ART classloader precedence)
+            // so a shadowed unpatched copy in classes.dex can never be masked by a patched classes2.dex.
+            Map<String, ClassDef> patchedServicesClasses = loadActiveClasses(servicesJar, servicesTypes);
+            Map<String, ClassDef> stockServicesClasses = loadActiveClasses(stockServicesJar, servicesTypes);
+            Map<String, ClassDef> patchedMiuiClasses = loadActiveClasses(miuiServicesJar, miuiTypes);
+            Map<String, ClassDef> stockMiuiClasses = loadActiveClasses(stockMiuiServicesJar, miuiTypes);
+
+            // V1: exactly ONE broadcastIntentLocked* overload calls FcmWakeFilter.applyFlags
+            int v1HookedOverloads = 0;
+            for (String v1ClsName : new String[] {
+                    "Lcom/android/server/am/BroadcastController;",
+                    "Lcom/android/server/am/ActivityManagerService;" }) {
+                ClassDef cd = patchedServicesClasses.get(v1ClsName);
+                if (cd == null) continue;
+                for (Method m : cd.getMethods()) {
+                    if (m.getName().startsWith("broadcastIntentLocked") && callsFcmFilter(m, "applyFlags")) {
+                        v1HookedOverloads++;
+                    }
+                }
+            }
+            boolean foundVector1 = (v1HookedOverloads == 1);
+
+            // V5 (separate group vs rate-limit site flags), V7, playSound stock parity, V14 services site
             boolean hasNotifAttention = false;
-            boolean foundVector5 = false;
+            boolean hasV5GroupSite = false;
+            boolean foundV5Group = false;
+            boolean hasV5RateSite = false;
+            boolean foundV5Rate = false;
             boolean foundVector7 = false;
+            String v7Mode = "none";
             boolean playSoundLeftStock = true;
-            boolean hasV14Target = false;
-            boolean foundVector14 = false;
-            boolean hasAurogonFilter = false;
-            boolean foundVector9 = false;
+            boolean hasV14ServicesTarget = false;
+            boolean foundV14Services = false;
+
+            ClassDef notifAttention = patchedServicesClasses.get("Lcom/android/server/notification/NotificationAttentionHelper;");
+            ClassDef stockNotifAttention = stockServicesClasses.get("Lcom/android/server/notification/NotificationAttentionHelper;");
+            if (notifAttention != null) {
+                hasNotifAttention = true;
+                for (Method m : notifAttention.getMethods()) {
+                    if ("shouldMuteNotificationLocked".equals(m.getName()) && m.getImplementation() != null) {
+                        Method stockMute = findMatchingMethod(stockNotifAttention, m);
+                        Method refMute = stockMute != null ? stockMute : m;
+                        if (hasWrappableGroupSite(refMute)) {
+                            hasV5GroupSite = true;
+                        }
+                        if (hasWrappableRateLimitSite(refMute)) {
+                            hasV5RateSite = true;
+                        }
+                        if (callsFcmFilter(m, "shouldSuppressGrouping")) {
+                            foundV5Group = true;
+                        }
+                        if (callsFcmFilter(m, "filterAlertRateLimited")) {
+                            foundV5Rate = true;
+                        }
+                    } else if ("buzzBeepBlinkLocked".equals(m.getName()) && m.getImplementation() != null) {
+                        int totalV7 = countFcmFilterCalls(m, "shouldCancelEffectsOnUpdate");
+                        if (totalV7 >= 2) {
+                            foundVector7 = true;
+                            int insistent1Arg = countFcmFilterCallsWithParamCount(m, "shouldCancelEffectsOnUpdate", 1, "I");
+                            int insistent2Arg = countFcmFilterCallsWithParamCount(m, "shouldCancelEffectsOnUpdate", 2, "Z");
+                            int fallback1Arg = countFcmFilterCallsWithParamCount(m, "shouldCancelEffectsOnUpdate", 1, "Z");
+                            if (insistent1Arg + insistent2Arg >= 2) {
+                                v7Mode = "insistent";
+                            } else if (fallback1Arg >= 2) {
+                                v7Mode = "fallback";
+                            } else {
+                                v7Mode = "mixed";
+                            }
+                        }
+                    } else if ("playSound".equals(m.getName()) && m.getImplementation() != null) {
+                        // CRITICAL #1 non-regression: playSound must remain byte-for-byte stock!
+                        if (callsFcmFilter(m)) {
+                            playSoundLeftStock = false;
+                        }
+                        Method stockPlaySound = findMatchingMethod(stockNotifAttention, m);
+                        if (stockPlaySound != null
+                                && !methodBytecodeSignature(stockPlaySound).equals(methodBytecodeSignature(m))) {
+                            playSoundLeftStock = false;
+                        }
+                    } else if ("isPoliteNotificationFeatureEnabled".equals(m.getName()) && m.getImplementation() != null) {
+                        hasV14ServicesTarget = true;
+                        if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
+                            foundV14Services = true;
+                        }
+                    }
+                }
+            }
+            boolean foundVector5 = (!hasV5GroupSite || foundV5Group)
+                && (!hasV5RateSite || foundV5Rate)
+                && (foundV5Group || foundV5Rate);
+
+            // V2 (separate HyperOS vs MIUI 14 checks), V3, isGmsApp
+            boolean foundV2Hyperos = false;
+            boolean foundV2MiuiRestrict = false;
+            boolean foundV2MiuiNeedAllow = false;
+            boolean foundVector3 = false;
             boolean hasIsGmsApp = false;
             boolean foundIsGmsAppStub = false;
+
+            ClassDef greeze = patchedMiuiClasses.get("Lcom/miui/server/greeze/GreezeManagerService;");
+            if (greeze != null) {
+                for (Method m : greeze.getMethods()) {
+                    if ("isAllowBroadcast".equals(m.getName()) && callsFcmFilter(m, "checkGreezeBroadcastAllow")) {
+                        foundV2Hyperos = true;
+                    } else if ("isRestrictBackgroundAction".equals(m.getName())
+                            && callsFcmFilter(m, "noteGreezeCallee")
+                            && callsFcmFilter(m, "clearGreezeCallee")) {
+                        foundV2MiuiRestrict = true;
+                    } else if ("isNeedAllowRequest".equals(m.getName())
+                            && callsFcmFilter(m, "checkGreezeAllowRequest")) {
+                        foundV2MiuiNeedAllow = true;
+                    } else if ("triggerGMSLimitAction".equals(m.getName()) && m.getImplementation() != null) {
+                        Iterator<? extends Instruction> it = m.getImplementation().getInstructions().iterator();
+                        if (it.hasNext() && it.next().getOpcode() == Opcode.RETURN_VOID) {
+                            foundVector3 = true;
+                        }
+                    } else if ("isGmsApp".equals(m.getName()) && "Z".equals(m.getReturnType())
+                            && m.getImplementation() != null) {
+                        hasIsGmsApp = true;
+                        Iterator<? extends Instruction> it = m.getImplementation().getInstructions().iterator();
+                        if (it.hasNext()) {
+                            Instruction first = it.next();
+                            if (first.getOpcode() == Opcode.CONST_4
+                                    && first instanceof NarrowLiteralInstruction
+                                    && ((NarrowLiteralInstruction) first).getNarrowLiteral() == 0
+                                    && it.hasNext() && it.next().getOpcode() == Opcode.RETURN) {
+                                foundIsGmsAppStub = true;
+                            }
+                        }
+                    }
+                }
+            }
+            boolean foundVector2 = isHyperos ? foundV2Hyperos : (foundV2MiuiRestrict && foundV2MiuiNeedAllow);
+
+            // V9: AurogonFilterManager.filter(I, String, I)Z -> FcmWakeFilter.shouldShieldFromFreeze + mContinueReason write
+            boolean hasAurogonFilter = false;
+            boolean foundVector9 = false;
+            ClassDef aurogon = patchedMiuiClasses.get("Lcom/miui/server/greeze/AurogonFilterManager;");
+            if (aurogon != null) {
+                for (Method m : aurogon.getMethods()) {
+                    List<? extends CharSequence> params = m.getParameterTypes();
+                    if ("filter".equals(m.getName()) && "Z".equals(m.getReturnType())
+                            && params.size() == 3
+                            && "I".equals(params.get(0).toString())
+                            && "Ljava/lang/String;".equals(params.get(1).toString())
+                            && "I".equals(params.get(2).toString())
+                            && m.getImplementation() != null) {
+                        hasAurogonFilter = true;
+                        boolean callsShield = callsFcmFilter(m, "shouldShieldFromFreeze");
+                        boolean hasReasonWrite = false;
+                        for (Instruction ins : m.getImplementation().getInstructions()) {
+                            if (ins.getOpcode() == Opcode.IPUT && ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof FieldReference
+                                        && "mContinueReason".equals(((FieldReference) ref).getName())) {
+                                    hasReasonWrite = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (callsShield && hasReasonWrite) {
+                            foundVector9 = true;
+                        }
+                    }
+                }
+            }
+
+            // V4: checkApplicationAutoStart (verified against stock IS_INTERNATIONAL_BUILD or shouldAllowC2dmAutoStart)
+            boolean foundVector4 = false;
+            for (String bqType : new String[] {
+                    "Lcom/android/server/am/BroadcastQueueModernStubImpl;",
+                    "Lcom/android/server/am/BroadcastQueueImpl;" }) {
+                ClassDef bq = patchedMiuiClasses.get(bqType);
+                ClassDef stockBq = stockMiuiClasses.get(bqType);
+                if (bq == null) continue;
+                for (Method m : bq.getMethods()) {
+                    if ("checkApplicationAutoStart".equals(m.getName()) && m.getImplementation() != null) {
+                        Method stockM = findMatchingMethod(stockBq, m);
+                        if (!readsIsInternationalBuild(m)) {
+                            if (callsFcmFilter(m, "shouldAllowC2dmAutoStart")) {
+                                foundVector4 = true;
+                            } else if (stockM != null && replacedIntlReadWithLiteralOne(stockM, m)) {
+                                foundVector4 = true;
+                            } else if (stockM != null && !readsIsInternationalBuild(stockM)
+                                    && containsString(m, "com.google.android.c2dm.intent.RECEIVE")) {
+                                foundVector4 = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // V17: ActivityManagerServiceImpl.checkRunningCompatibility
             boolean foundVector17 = false;
+            ClassDef amsImpl = patchedMiuiClasses.get("Lcom/android/server/am/ActivityManagerServiceImpl;");
+            if (amsImpl != null) {
+                for (Method m : amsImpl.getMethods()) {
+                    if ("checkRunningCompatibility".equals(m.getName())
+                            && !readsIsInternationalBuild(m)
+                            && callsFcmFilter(m, "shouldAllowRunningCompatibility")) {
+                        foundVector17 = true;
+                    }
+                }
+            }
+
+            // V14 (miui-services VibRateLimiter site), V18 & V21
             boolean foundVector18 = false;
-            boolean foundVector19 = false;
-            boolean hasForceStopEnable = false;
-            boolean foundVector20 = false;
+            boolean hasV14MiuiTarget = false;
+            boolean foundV14Miui = false;
             boolean hasFoldPredicate = false;
             boolean foundVector21 = false;
-
-            // Check services.jar
-            for (String entry : servicesContainer.getDexEntryNames()) {
-                DexBackedDexFile df = servicesContainer.getEntry(entry).getDexFile();
-                for (ClassDef cd : df.getClasses()) {
-                    String type = cd.getType();
-                    if ("Lcom/android/server/am/BroadcastController;".equals(type)
-                            || "Lcom/android/server/am/ActivityManagerService;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            if (m.getName().startsWith("broadcastIntentLocked")
-                                    && callsFcmFilter(m, "applyFlags", "shouldAllowFcmBroadcast")) {
-                                foundVector1 = true;
-                            }
+            for (String notifType : new String[] {
+                    "Lcom/android/server/notification/NotificationManagerServiceImpl;",
+                    "Lcom/android/server/notification/NotificationFilterHelper;" }) {
+                ClassDef cd = patchedMiuiClasses.get(notifType);
+                if (cd == null) continue;
+                for (Method m : cd.getMethods()) {
+                    if ("checkFullScreenIntent".equals(m.getName())
+                            && !readsIsInternationalBuild(m)
+                            && callsFcmFilter(m, "shouldBypassFullScreenIntent")) {
+                        foundVector18 = true;
+                    }
+                    if ("shouldSkipFrequentlyVib".equals(m.getName()) && m.getImplementation() != null) {
+                        hasV14MiuiTarget = true;
+                        if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
+                            foundV14Miui = true;
                         }
-                    } else if ("Lcom/android/server/notification/NotificationAttentionHelper;".equals(type)) {
-                        hasNotifAttention = true;
-                        for (Method m : cd.getMethods()) {
-                            if ("shouldMuteNotificationLocked".equals(m.getName())
-                                    && callsFcmFilter(m, "shouldSuppressGrouping", "filterAlertRateLimited")) {
-                                foundVector5 = true;
-                            } else if ("buzzBeepBlinkLocked".equals(m.getName())
-                                    && countFcmFilterCalls(m, "shouldCancelEffectsOnUpdate") >= 2) {
-                                foundVector7 = true;
-                            } else if ("playSound".equals(m.getName()) && m.getImplementation() != null) {
-                                // CRITICAL #1 non-regression: playSound must NEVER bypass Silent/Vibrate/DND/in-call focus!
-                                if (callsFcmFilter(m)) {
-                                    playSoundLeftStock = false;
-                                }
-                            } else if ("isPoliteNotificationFeatureEnabled".equals(m.getName()) && m.getImplementation() != null) {
-                                hasV14Target = true;
-                                if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
-                                    foundVector14 = true;
-                                }
+                    }
+                    if (isEligibleUnfoldTarget(m)) {
+                        hasFoldPredicate = true;
+                    }
+                    if (callsFcmFilter(m, "shouldPreventFold")) {
+                        foundVector21 = true;
+                    }
+                }
+            }
+
+            // V19: AlarmManagerServiceStubImpl.init (exact IS_INTERNATIONAL_BUILD -> const 1 replacement)
+            // + the 4 alarm exemption hooks (isExemptFromSsru, checkAlarmIsAllowedSend, alignAlarmLocked, adjustAlarmLocked)
+            boolean hasV19InitTarget = false;
+            boolean foundV19Init = false;
+            Set<String> v19AlarmTargets = new LinkedHashSet<>();
+            Set<String> v19AlarmHooked = new LinkedHashSet<>();
+            ClassDef alarmStub = patchedMiuiClasses.get("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;");
+            ClassDef stockAlarmStub = stockMiuiClasses.get("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;");
+            boolean stockHasAlarmPkgField = hasAlarmPackageField(stockAlarmStub != null ? stockAlarmStub : alarmStub);
+            Set<String> v19HookNames = new HashSet<>(Arrays.asList(
+                "isExemptFromSsru", "checkAlarmIsAllowedSend", "alignAlarmLocked", "adjustAlarmLocked"));
+            if (alarmStub != null) {
+                for (Method m : alarmStub.getMethods()) {
+                    if ("init".equals(m.getName()) && m.getImplementation() != null) {
+                        Method stockInit = findMatchingMethod(stockAlarmStub, m);
+                        if (stockInit != null && readsIsInternationalBuild(stockInit)) {
+                            hasV19InitTarget = true;
+                            if (replacedIntlReadWithLiteralOne(stockInit, m)) {
+                                foundV19Init = true;
+                            }
+                        } else if (stockInit == null && !readsIsInternationalBuild(m)) {
+                            foundV19Init = true;
+                        }
+                    } else if (stockHasAlarmPkgField && v19HookNames.contains(m.getName()) && m.getImplementation() != null) {
+                        Method stockAlarmM = findMatchingMethod(stockAlarmStub, m);
+                        if (isEligibleAlarmExemptTarget(stockAlarmM != null ? stockAlarmM : m)) {
+                            v19AlarmTargets.add(m.getName());
+                            if (callsFcmFilter(m, "shouldExemptAlarm")) {
+                                v19AlarmHooked.add(m.getName());
                             }
                         }
                     }
                 }
             }
+            boolean foundVector19 = (!hasV19InitTarget || foundV19Init)
+                && v19AlarmHooked.containsAll(v19AlarmTargets)
+                && (foundV19Init || !v19AlarmHooked.isEmpty());
 
-            // Check miui-services.jar
-            for (String entry : miuiContainer.getDexEntryNames()) {
-                DexBackedDexFile df = miuiContainer.getEntry(entry).getDexFile();
-                for (ClassDef cd : df.getClasses()) {
-                    String type = cd.getType();
-
-                    // Vector 2, Vector 3 & isGmsApp: GreezeManagerService
-                    if ("Lcom/miui/server/greeze/GreezeManagerService;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            if (("isAllowBroadcast".equals(m.getName()) || "isNeedAllowRequest".equals(m.getName()))
-                                    && callsFcmFilter(m)) {
-                                foundVector2 = true;
-                            } else if ("triggerGMSLimitAction".equals(m.getName()) && m.getImplementation() != null) {
-                                Iterator<? extends Instruction> it = m.getImplementation().getInstructions().iterator();
-                                if (it.hasNext() && it.next().getOpcode() == Opcode.RETURN_VOID) {
-                                    foundVector3 = true;
-                                }
-                            } else if ("isGmsApp".equals(m.getName()) && "Z".equals(m.getReturnType())
-                                    && m.getImplementation() != null) {
-                                hasIsGmsApp = true;
-                                Iterator<? extends Instruction> it = m.getImplementation().getInstructions().iterator();
-                                if (it.hasNext()) {
-                                    Instruction first = it.next();
-                                    if (first.getOpcode() == Opcode.CONST_4
-                                            && first instanceof NarrowLiteralInstruction
-                                            && ((NarrowLiteralInstruction) first).getNarrowLiteral() == 0
-                                            && it.hasNext() && it.next().getOpcode() == Opcode.RETURN) {
-                                        foundIsGmsAppStub = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Vector 9: AurogonFilterManager.filter(I, String, I)Z -> FcmWakeFilter.shouldShieldFromFreeze
-                    if ("Lcom/miui/server/greeze/AurogonFilterManager;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            List<? extends CharSequence> params = m.getParameterTypes();
-                            if ("filter".equals(m.getName()) && "Z".equals(m.getReturnType())
-                                    && params.size() == 3
-                                    && "I".equals(params.get(0).toString())
-                                    && "Ljava/lang/String;".equals(params.get(1).toString())
-                                    && "I".equals(params.get(2).toString())
-                                    && m.getImplementation() != null) {
-                                hasAurogonFilter = true;
-                                boolean callsShield = callsFcmFilter(m, "shouldShieldFromFreeze");
-                                boolean hasReasonWrite = false;
-                                for (Instruction ins : m.getImplementation().getInstructions()) {
-                                    if (ins instanceof ReferenceInstruction) {
-                                        Reference ref = ((ReferenceInstruction) ins).getReference();
-                                        if (ref instanceof FieldReference
-                                                && "mContinueReason".equals(((FieldReference) ref).getName())) {
-                                            hasReasonWrite = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (callsShield && hasReasonWrite) {
-                                    foundVector9 = true;
-                                }
-                            }
-                        }
-                    }
-
-                    // Vector 4: AutoStart C2DM Permission Bypass (must NOT still read IS_INTERNATIONAL_BUILD)
-                    if ("Lcom/android/server/am/BroadcastQueueModernStubImpl;".equals(type)
-                            || "Lcom/android/server/am/BroadcastQueueImpl;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            if ("checkApplicationAutoStart".equals(m.getName()) && m.getImplementation() != null) {
-                                if (!readsIsInternationalBuild(m)
-                                        && (callsFcmFilter(m, "shouldAllowC2dmAutoStart")
-                                            || containsLiteralOne(m)
-                                            || containsString(m, "com.google.android.c2dm.intent.RECEIVE"))) {
-                                    foundVector4 = true;
-                                }
-                            }
-                        }
-                    }
-
-                    // Vector 17: ActivityManagerServiceImpl.checkRunningCompatibility
-                    if ("Lcom/android/server/am/ActivityManagerServiceImpl;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            if ("checkRunningCompatibility".equals(m.getName())
-                                    && callsFcmFilter(m, "shouldAllowRunningCompatibility")) {
-                                foundVector17 = true;
-                            }
-                        }
-                    }
-
-                    // Vector 14 (VibRateLimiter), Vector 18 & Vector 21: NotificationManagerServiceImpl / NotificationFilterHelper
-                    if ("Lcom/android/server/notification/NotificationManagerServiceImpl;".equals(type)
-                            || "Lcom/android/server/notification/NotificationFilterHelper;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            if ("checkFullScreenIntent".equals(m.getName())
-                                    && callsFcmFilter(m, "shouldBypassFullScreenIntent")) {
-                                foundVector18 = true;
-                            }
-                            if ("shouldSkipFrequentlyVib".equals(m.getName()) && m.getImplementation() != null) {
-                                hasV14Target = true;
-                                if (callsFcmFilter(m, "shouldBypassAlertRateLimit")) {
-                                    foundVector14 = true;
-                                }
-                            }
-                            if (isEligibleUnfoldTarget(m)) {
-                                hasFoldPredicate = true;
-                            }
-                            if (callsFcmFilter(m, "shouldPreventFold")) {
-                                foundVector21 = true;
-                            }
-                        }
-                    }
-
-                    // Vector 19: AlarmManagerServiceStubImpl.init (must NOT still read IS_INTERNATIONAL_BUILD)
-                    if ("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            if ("init".equals(m.getName()) && m.getImplementation() != null) {
-                                if (!readsIsInternationalBuild(m) && containsLiteralOne(m)) {
-                                    foundVector19 = true;
-                                }
-                            }
-                        }
-                    }
-
-                    // Vector 20: ProcessManagerService.isForceStopEnable(ProcessRecord, int)Z
-                    if ("Lcom/android/server/am/ProcessManagerService;".equals(type)) {
-                        for (Method m : cd.getMethods()) {
-                            List<? extends CharSequence> params = m.getParameterTypes();
-                            if ("isForceStopEnable".equals(m.getName()) && "Z".equals(m.getReturnType())
-                                    && params.size() == 2
-                                    && "Lcom/android/server/am/ProcessRecord;".equals(params.get(0).toString())
-                                    && "I".equals(params.get(1).toString())
-                                    && m.getImplementation() != null) {
-                                hasForceStopEnable = true;
-                                if (callsFcmFilter(m, "shouldKeepNotificationsOnClean")) {
-                                    foundVector20 = true;
-                                }
-                            }
+            // V20: ProcessManagerService.isForceStopEnable(ProcessRecord, int)Z
+            boolean hasForceStopEnable = false;
+            boolean foundVector20 = false;
+            ClassDef pms = patchedMiuiClasses.get("Lcom/android/server/am/ProcessManagerService;");
+            if (pms != null) {
+                for (Method m : pms.getMethods()) {
+                    List<? extends CharSequence> params = m.getParameterTypes();
+                    if ("isForceStopEnable".equals(m.getName()) && "Z".equals(m.getReturnType())
+                            && params.size() == 2
+                            && "Lcom/android/server/am/ProcessRecord;".equals(params.get(0).toString())
+                            && "I".equals(params.get(1).toString())
+                            && m.getImplementation() != null) {
+                        hasForceStopEnable = true;
+                        if (callsFcmFilter(m, "shouldKeepNotificationsOnClean")) {
+                            foundVector20 = true;
                         }
                     }
                 }
             }
 
-            // Vector 8 non-regression: PolicyManager.<clinit> must remain stock (CN_MODEL preserved)
+            // V8 non-regression: PolicyManager.<clinit> must remain byte-for-byte stock (opcode + registers + literals + refs)
             boolean v8Preserved = true;
-            if (isHyperos && stockMiuiServicesJar != null && stockMiuiServicesJar.exists()) {
-                List<String> stockPm = getPolicyManagerClinitOpcodes(stockMiuiServicesJar);
-                List<String> patchedPm = getPolicyManagerClinitOpcodes(miuiServicesJar);
-                v8Preserved = stockPm.equals(patchedPm);
+            if (isHyperos && stockMiuiClasses.containsKey("Lcom/miui/server/greeze/PolicyManager;")) {
+                List<String> stockPm = getPolicyManagerClinitSignature(stockMiuiClasses.get("Lcom/miui/server/greeze/PolicyManager;"));
+                List<String> patchedPm = getPolicyManagerClinitSignature(patchedMiuiClasses.get("Lcom/miui/server/greeze/PolicyManager;"));
+                v8Preserved = !stockPm.isEmpty() && stockPm.equals(patchedPm);
             }
 
-            boolean ok = foundVector1 && foundVector2 && foundVector4;
+            boolean v14Ok = (!hasV14ServicesTarget || foundV14Services) && (!hasV14MiuiTarget || foundV14Miui);
+            boolean reportConsistent = true;
+            if (isHyperos && reportJson != null) {
+                if (hasNotifAttention && !"pass".equals(extractVectorStatus(reportJson, "v5"))) reportConsistent = false;
+                if (hasNotifAttention && !"pass".equals(extractVectorStatus(reportJson, "v7"))) reportConsistent = false;
+                if (hasAurogonFilter && !"pass".equals(extractVectorStatus(reportJson, "v9"))) reportConsistent = false;
+                if ((hasV14ServicesTarget || hasV14MiuiTarget) && !"pass".equals(extractVectorStatus(reportJson, "v14"))) reportConsistent = false;
+                if (hasForceStopEnable && !"pass".equals(extractVectorStatus(reportJson, "v20"))) reportConsistent = false;
+                if (hasFoldPredicate && !"pass".equals(extractVectorStatus(reportJson, "v21"))) reportConsistent = false;
+            }
+
+            boolean ok = foundVector1 && foundVector2 && foundVector4 && reportConsistent;
             if (isHyperos) {
-                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved && playSoundLeftStock;
+                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved && playSoundLeftStock && v14Ok;
                 if (hasNotifAttention) {
                     ok = ok && foundVector5 && foundVector7;
-                }
-                if (hasV14Target) {
-                    ok = ok && foundVector14;
                 }
                 if (hasAurogonFilter) {
                     ok = ok && foundVector9;
@@ -651,26 +1075,25 @@ public class PatcherIntegrationTest {
                 }
             }
 
-            System.out.println("  -> Vectors: [V1=" + foundVector1 + ", V2=" + foundVector2
+            String summary = "[V1=" + foundVector1 + "(overloads=" + v1HookedOverloads + ")"
+                + ", V2=" + foundVector2 + (isHyperos ? "" : "(restrict=" + foundV2MiuiRestrict + ",needAllow=" + foundV2MiuiNeedAllow + ")")
                 + ", V3=" + foundVector3 + ", V4=" + foundVector4
-                + ", V5=" + foundVector5 + ", V7=" + foundVector7
+                + ", V5=" + foundVector5 + "(grp=" + foundV5Group + "/" + hasV5GroupSite + ",rate=" + foundV5Rate + "/" + hasV5RateSite + ")"
+                + ", V7=" + foundVector7 + "(" + v7Mode + ")"
                 + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
-                + ", V14=" + foundVector14 + (hasV14Target ? "" : "(n/a)")
+                + ", V14_svc=" + (hasV14ServicesTarget ? String.valueOf(foundV14Services) : "n/a")
+                + ", V14_miui=" + (hasV14MiuiTarget ? String.valueOf(foundV14Miui) : "n/a")
                 + ", playSoundStock=" + playSoundLeftStock
                 + ", V17=" + foundVector17 + ", V18=" + foundVector18
-                + ", V19=" + foundVector19 + ", V20=" + foundVector20
+                + ", V19=" + foundVector19 + "(init=" + foundV19Init + ",alarms=" + v19AlarmHooked.size() + "/" + v19AlarmTargets.size() + ")"
+                + ", V20=" + foundVector20
                 + ", V21=" + foundVector21 + (hasFoldPredicate ? "" : "(n/a)")
-                + ", isGmsApp=" + foundIsGmsAppStub + "]");
+                + ", isGmsApp=" + foundIsGmsAppStub
+                + ", reportOk=" + reportConsistent + "]";
+            System.out.println("  -> Vectors: " + summary);
 
             if (!ok) {
-                tr.details += "Semantic invariants missing: [V1=" + foundVector1 + ", V2=" + foundVector2
-                    + ", V3=" + foundVector3 + ", V4=" + foundVector4
-                    + ", V5=" + foundVector5 + ", V7=" + foundVector7
-                    + ", V8_untouched=" + v8Preserved + ", V9=" + foundVector9
-                    + ", V14=" + foundVector14 + ", playSoundStock=" + playSoundLeftStock
-                    + ", V17=" + foundVector17 + ", V18=" + foundVector18
-                    + ", V19=" + foundVector19 + ", V20=" + foundVector20 + ", V21=" + foundVector21
-                    + ", isGmsApp=" + foundIsGmsAppStub + "]. ";
+                tr.details += "Semantic invariants missing: " + summary + ". ";
             }
             return ok;
 

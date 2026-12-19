@@ -22,10 +22,13 @@ jobs:
   unit-tests:
     name: Unit, Shell & i18n Test Suite
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -38,11 +41,16 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Generate tr_TR.UTF-8 Locale (Turkish dotless-i regression tests)
+        run: |
+          sudo locale-gen tr_TR.UTF-8 >/dev/null
+          locale -a | grep -Eiq '^tr_TR\.utf-?8$'
+
       - name: Restore Test Dependencies Cache
         uses: actions/cache@v4
         with:
           path: .deps/*.jar
-          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
+          key: patcher-deps-nosdk-${{ runner.os }}-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
 
       - name: Run Fast Unit & Shell Tests
         run: |
@@ -52,25 +60,76 @@ jobs:
   generate-matrix:
     name: Load ROM Matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Parse ROM Matrix
+      - name: Parse & Validate ROM Matrix
         id: set-matrix
         run: |
-          MATRIX_JSON=$(python3 -c "import json; m = json.load(open('tests/rom_matrix.json')); print(json.dumps(m.get('archetypes', [])))")
-          echo "matrix=$MATRIX_JSON" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          MATRIX_JSON=$(python3 - <<'PY'
+          import hashlib, json, re, sys
+          SAFE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
+          with open("tests/rom_matrix.json", "r", encoding="utf-8") as f:
+              m = json.load(f)
+          arches = m.get("archetypes") if isinstance(m, dict) else None
+          if not isinstance(arches, list) or not arches:
+              sys.exit("[!] tests/rom_matrix.json: 'archetypes' must be a non-empty list")
+          out, seen = [], set()
+          for i, a in enumerate(arches):
+              if not isinstance(a, dict):
+                  sys.exit(f"[!] archetype #{i} is not an object")
+              for key in ("codename", "version"):
+                  if not isinstance(a.get(key), str) or not SAFE.match(a[key]):
+                      sys.exit(f"[!] archetype #{i}: invalid {key!r}: {a.get(key)!r}")
+              if a["codename"] in seen:
+                  sys.exit(f"[!] duplicate codename {a['codename']!r}")
+              seen.add(a["codename"])
+              if not isinstance(a.get("sdk"), int) or isinstance(a.get("sdk"), bool) or not 29 <= a["sdk"] <= 40:
+                  sys.exit(f"[!] archetype {a['codename']}: invalid sdk {a.get('sdk')!r}")
+              if a.get("region") not in ("cn", "global"):
+                  sys.exit(f"[!] archetype {a['codename']}: invalid region {a.get('region')!r}")
+              if a.get("os", "hyperos") not in ("hyperos", "hyperos3", "hyperos4", "miui14"):
+                  sys.exit(f"[!] archetype {a['codename']}: invalid os {a.get('os')!r}")
+              if "url" in a and (not isinstance(a["url"], str) or not re.match(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/%+-]+$", a["url"])):
+                  sys.exit(f"[!] archetype {a['codename']}: invalid url")
+              device = a.get("device", a["codename"])
+              if not isinstance(device, str) or len(device) > 64 or re.search(r"[^A-Za-z0-9 ._()+-]", device):
+                  sys.exit(f"[!] archetype {a['codename']}: invalid device label")
+              # Every field that changes which ROM gets fetched is part of the
+              # fixture cache key, so a matrix edit can never hit a stale cache.
+              ident = {k: a.get(k) for k in ("codename", "version", "sdk", "os", "region", "url")}
+              ident["fetcher"] = hashlib.sha256(open("tests/fetch_rom_jars.py", "rb").read()).hexdigest()
+              cache_hash = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16]
+              out.append({
+                  "codename": a["codename"],
+                  "version": a["version"],
+                  "device": device,
+                  "cache_hash": cache_hash,
+              })
+          print(json.dumps(out, separators=(",", ":")))
+          PY
+          )
+          echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          echo "$MATRIX_JSON"
 
   test-matrix:
     name: "Test Fixture: ${{ matrix.device }} (${{ matrix.codename }})"
     needs: [unit-tests, generate-matrix]
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
       FCM_WORK_DIR: /tmp/fcm_work
+      # Untrusted-ish matrix values are passed through the environment and only
+      # ever expanded as quoted shell variables (no ${{ }} inside run: scripts).
+      CODENAME: ${{ matrix.codename }}
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +138,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -97,56 +158,81 @@ jobs:
 
       - name: Install Android Build Tools
         run: |
-          yes | sdkmanager --licenses || true
+          yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Restore Test Dependencies Cache
+      - name: Restore Build Dependencies Cache
         uses: actions/cache@v4
         with:
           path: .deps/*.jar
-          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
+          key: patcher-deps-sdk-${{ runner.os }}-${{ hashFiles('build.sh') }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Cache Binary Tools
-        uses: actions/cache@v4
-        with:
-          path: .deps/bin
-          key: patcher-tools-${{ runner.os }}-${{ hashFiles('tests/fetch_rom_jars.py') }}
-
       - name: Restore Single ROM Fixture Cache
         id: cache-fixture
         uses: actions/cache/restore@v4
         with:
           path: tests/fixtures/${{ matrix.codename }}
-          key: rom-fixture-${{ matrix.codename }}-${{ matrix.version }}
+          key: rom-fixture-${{ matrix.codename }}-${{ matrix.cache_hash }}
+
+      - name: Restore Binary Tools Cache
+        id: cache-tools
+        if: steps.cache-fixture.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .deps/bin
+          key: patcher-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/fetch_rom_jars.py') }}
 
       - name: Fetch ROM Fixture
         if: steps.cache-fixture.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
           mkdir -p tests/fixtures
-          python3 tests/fetch_rom_jars.py --fetch ${{ matrix.codename }}
+          python3 tests/fetch_rom_jars.py --fetch "$CODENAME"
+          test -s "tests/fixtures/$CODENAME/services.jar"
+          test -s "tests/fixtures/$CODENAME/version.json"
+
+      - name: Check Binary Tools Completeness
+        id: tools-complete
+        if: steps.cache-fixture.outputs.cache-hit != 'true' && steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          # Only cache a complete toolset; an apt-get fallback leaves .deps/bin
+          # partial and must not be frozen under an immutable cache key.
+          complete=true
+          for t in payload-dumper-go 7zz extract.erofs fsck.erofs; do
+            [ -x ".deps/bin/$t" ] || complete=false
+          done
+          echo "complete=$complete" >> "$GITHUB_OUTPUT"
+
+      - name: Save Binary Tools Cache
+        if: steps.tools-complete.outputs.complete == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .deps/bin
+          key: patcher-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/fetch_rom_jars.py') }}
 
       - name: Save Single ROM Fixture Cache (Pre-Test)
         if: steps.cache-fixture.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: tests/fixtures/${{ matrix.codename }}
-          key: rom-fixture-${{ matrix.codename }}-${{ matrix.version }}
+          key: rom-fixture-${{ matrix.codename }}-${{ matrix.cache_hash }}
 
       - name: Upload ROM Fixture Artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rom-fixture-${{ matrix.codename }}-${{ matrix.version }}
+          name: rom-fixture-${{ matrix.codename }}-${{ matrix.cache_hash }}
           path: tests/fixtures/${{ matrix.codename }}
           if-no-files-found: ignore
           retention-days: 3
 
       - name: Run Integration Test for Fixture
         run: |
+          set -euo pipefail
           chmod +x tests/run_ci_tests.sh
-          ./tests/run_ci_tests.sh --integration-only tests/fixtures/${{ matrix.codename }}
+          ./tests/run_ci_tests.sh --integration-only "tests/fixtures/$CODENAME"

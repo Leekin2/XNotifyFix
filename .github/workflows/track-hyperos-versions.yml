@@ -7,17 +7,26 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+concurrency:
+  group: track-hyperos-versions
+  cancel-in-progress: false
 
 jobs:
   track-and-update:
     name: Check Latest Xiaomi HyperOS OTA Releases
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,12 +36,71 @@ jobs:
       - name: Check Live Releases & Update rom_matrix.json
         run: |
           set -euo pipefail
-          python3 tests/fetch_rom_jars.py --update-matrix
+          cp tests/rom_matrix.json "$RUNNER_TEMP/rom_matrix.before.json"
+          timeout 600 python3 tests/fetch_rom_jars.py --update-matrix
+
+      - name: Validate Updated rom_matrix.json Schema
+        run: |
+          set -euo pipefail
+          # The new versions come from an external tracker; never propose a PR
+          # with malformed or suspicious data (it feeds CI cache keys, download
+          # URLs and fixture paths).
+          python3 - "$RUNNER_TEMP/rom_matrix.before.json" <<'PY'
+          import json, re, sys
+          SAFE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
+          VERSION = re.compile(r"^(OS[0-9]+(\.[0-9]+){3}|V[0-9]+(\.[0-9]+){3})\.[A-Z0-9]{4,12}(\.[A-Z0-9]{1,8})?$")
+          URL = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/%+-]+$")
+          ALLOWED = {"codename", "device", "version", "sdk", "region", "os", "url", "track_latest"}
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              before = json.load(f)
+          with open("tests/rom_matrix.json", "r", encoding="utf-8") as f:
+              after = json.load(f)
+          errs = []
+          old = {a.get("codename"): a for a in before.get("archetypes", [])}
+          arches = after.get("archetypes") if isinstance(after, dict) else None
+          if not isinstance(arches, list) or not arches:
+              sys.exit("[!] 'archetypes' must be a non-empty list")
+          if sorted(a.get("codename", "") for a in arches if isinstance(a, dict)) != sorted(old):
+              errs.append("set of codenames changed (the tracker may only update versions)")
+          for a in arches:
+              if not isinstance(a, dict):
+                  errs.append(f"non-object archetype: {a!r}")
+                  continue
+              cn = a.get("codename")
+              extra = set(a) - ALLOWED
+              if extra:
+                  errs.append(f"{cn}: unexpected keys {sorted(extra)}")
+              if not isinstance(cn, str) or not SAFE.match(cn):
+                  errs.append(f"invalid codename {cn!r}")
+              v = a.get("version")
+              if not isinstance(v, str) or not SAFE.match(v) or not VERSION.match(v):
+                  errs.append(f"{cn}: invalid version {v!r}")
+              if not isinstance(a.get("sdk"), int) or isinstance(a.get("sdk"), bool) or not 29 <= a["sdk"] <= 40:
+                  errs.append(f"{cn}: invalid sdk {a.get('sdk')!r}")
+              if a.get("region") not in ("cn", "global"):
+                  errs.append(f"{cn}: invalid region {a.get('region')!r}")
+              if a.get("os", "hyperos") not in ("hyperos", "hyperos3", "hyperos4", "miui14"):
+                  errs.append(f"{cn}: invalid os {a.get('os')!r}")
+              if "url" in a and (not isinstance(a["url"], str) or not URL.match(a["url"])):
+                  errs.append(f"{cn}: invalid url")
+              prev = old.get(cn)
+              if prev:
+                  for k in ("sdk", "region", "os", "device"):
+                      if a.get(k) != prev.get(k):
+                          errs.append(f"{cn}: field {k!r} changed ({prev.get(k)!r} -> {a.get(k)!r})")
+                  if not prev.get("track_latest") and a.get("version") != prev.get("version"):
+                      errs.append(f"{cn}: version changed although track_latest is not set")
+          if errs:
+              for e in errs:
+                  print(f"[!] rom_matrix.json validation failed: {e}", file=sys.stderr)
+              sys.exit(1)
+          print("[*] rom_matrix.json schema OK")
+          PY
 
       - name: Check for Matrix Changes
         id: git_check
         run: |
-          if git status --porcelain tests/rom_matrix.json | grep -q "tests/rom_matrix.json"; then
+          if git status --porcelain -- tests/rom_matrix.json | grep -q "tests/rom_matrix.json"; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "[*] Changes detected in tests/rom_matrix.json"
           else
@@ -44,12 +112,17 @@ jobs:
         if: steps.git_check.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # NOTE: PRs opened with GITHUB_TOKEN do not trigger pull_request
+          # workflows. Provide a narrowly scoped token (GitHub App or
+          # fine-grained PAT: contents+pull-requests on this repo only) as the
+          # MATRIX_PR_TOKEN secret to get CI on the generated PR.
+          token: ${{ secrets.MATRIX_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          add-paths: tests/rom_matrix.json
           commit-message: "chore(matrix): auto-update HyperOS tracked firmware versions"
-          title: "🤖 Auto-Update HyperOS Target Matrix"
+          title: "Auto-Update HyperOS Target Matrix"
           body: |
-            ### 📲 Automated Xiaomi HyperOS Version Tracker
+            ### Automated Xiaomi HyperOS Version Tracker
             New Xiaomi HyperOS / MIUI OTA firmware updates have been detected by the weekly tracking workflow.
-            `tests/rom_matrix.json` has been updated with the latest live versions.
+            `tests/rom_matrix.json` has been updated with the latest live versions (schema-validated).
           branch: "auto-update-hyperos-matrix"
           delete-branch: true

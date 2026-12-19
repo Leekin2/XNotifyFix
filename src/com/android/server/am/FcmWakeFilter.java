@@ -53,6 +53,7 @@ public class FcmWakeFilter {
     public static final long WAKE_GRACE_DURATION_MS = 15_000L;
     public static final String ACTION_DUMP_STATS = "com.google.android.c2dm.intent.XNF_DUMP_STATS";
 
+    private static final String GOOGLE_ACTION_PREFIX = "com.google.android.";
     private static final String C2DM_PREFIX = "com.google.android.c2dm.intent.";
     private static final String ACTION_C2DM_RECEIVE = "com.google.android.c2dm.intent.RECEIVE";
     private static final String ACTION_C2DM_REGISTRATION = "com.google.android.c2dm.intent.REGISTRATION";
@@ -76,6 +77,7 @@ public class FcmWakeFilter {
     private static final String GSF_PKG_DOT_PREFIX = "com.google.android.gsf.";
     private static final String GAPPS_PROC = "com.google.process.gapps";
     private static final String GSERVICES_PROC = "com.google.process.gservices";
+    private static final String GOOGLE_PROC_PREFIX = "com.google.process.";
     private static final String SYSTEM_ANDROID_PKG = "android";
     private static final String SYSTEMUI_PKG = "com.android.systemui";
     private static final long PENDING_CALLEE_TTL_MS = 2000L;
@@ -197,9 +199,18 @@ public class FcmWakeFilter {
     // GROUP_ALERT_BYPASS (default off). The old GROUP_ALERT_FIX key had no hook behind it
     // since upstream v1.4, so it is ignored instead of silently changing behaviour on upgrade.
     private static volatile ConfigSnapshot sConfig = ConfigSnapshot.DEFAULT;
-    private static volatile long sLastModified = -1;
-    private static volatile long sLastLength = -1;
+    // Sentinel convention:
+    //   sLastModified == -1L                     : unloaded or transient read error
+    //   sLastModified == 0L && sLastLength < 0L  : config file absent (DEFAULT active)
+    //   sLastModified >= 0L && sLastLength >= 0L : config file loaded (even if mtime == 0 on RTC reset)
+    private static volatile long sLastModified = -1L;
+    private static volatile long sLastLength = -1L;
     private static volatile int sConsecutiveErrors = 0;
+
+    private static volatile android.os.FileObserver sFileObserver;
+    private static final AtomicLong sLastRetryTimestamp = new AtomicLong(0);
+    private static final long RETRY_INTERVAL_MS = 5000;
+    private static final long MAX_RETRY_INTERVAL_MS = 60000;
 
     static {
         // Start FileObserver BEFORE initial config read so writes occurring during boot
@@ -207,11 +218,6 @@ public class FcmWakeFilter {
         startConfigWatcher();
         syncConfigInternal(false);
     }
-
-    private static volatile android.os.FileObserver sFileObserver;
-    private static final AtomicLong sLastRetryTimestamp = new AtomicLong(0);
-    private static final long RETRY_INTERVAL_MS = 5000;
-    private static final long MAX_RETRY_INTERVAL_MS = 60000;
 
     private static void logWarn(String msg, Throwable t) {
         try {
@@ -240,6 +246,52 @@ public class FcmWakeFilter {
         }
     }
 
+    /**
+     * Detects silent inotify_add_watch() failure in AOSP android.os.FileObserver.startWatching(),
+     * which does not throw when SELinux/ENOSPC rejects the watch and instead leaves mDescriptors = [-1].
+     * Returns true when reflection fields are unavailable (e.g. host test stubs) so stubs remain unaffected.
+     */
+    private static boolean isObserverWatchActive(android.os.FileObserver observer) {
+        if (observer == null) return false;
+        try {
+            Class<?> foClass = android.os.FileObserver.class;
+            try {
+                java.lang.reflect.Field f = foClass.getDeclaredField("mDescriptors");
+                f.setAccessible(true);
+                Object val = f.get(observer);
+                if (val instanceof int[]) {
+                    int[] descs = (int[]) val;
+                    if (descs.length == 0) return false;
+                    for (int i = 0; i < descs.length; i++) {
+                        if (descs[i] >= 0) return true;
+                    }
+                    return false;
+                }
+                if (val == null) {
+                    return false;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // Fall through to legacy single-descriptor field check
+            }
+            try {
+                java.lang.reflect.Field f = foClass.getDeclaredField("mDescriptor");
+                f.setAccessible(true);
+                Object val = f.get(observer);
+                if (val instanceof Number) {
+                    return ((Number) val).intValue() >= 0;
+                }
+                if (val == null) {
+                    return false;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // Host stub or OEM implementation without known descriptor fields
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     private static void startConfigWatcher() {
         synchronized (sReloadLock) {
             try {
@@ -251,6 +303,8 @@ public class FcmWakeFilter {
                 }
                 File confDir = new File(CONF_DIR);
                 if (!confDir.isDirectory() || !confDir.canRead()) {
+                    sConsecutiveErrors = Math.min(sConsecutiveErrors + 1, 10);
+                    sLastRetryTimestamp.set(SystemClock.elapsedRealtime());
                     return;
                 }
                 // Watch parent directory so atomic `mv -f` replacement never orphans the inode watch,
@@ -274,21 +328,50 @@ public class FcmWakeFilter {
                             return;
                         }
                         if ((event & (DELETE_SELF | MOVE_SELF | IN_IGNORED)) != 0) {
-                            sFileObserver = null;
-                            startConfigWatcher();
-                            syncConfigInternal(true);
+                            synchronized (sReloadLock) {
+                                if (sFileObserver != this) {
+                                    return;
+                                }
+                                // Explicitly stopWatching before replacing so MOVE_SELF never leaks a kernel watch.
+                                try {
+                                    this.stopWatching();
+                                } catch (Throwable ignored) {}
+                                sFileObserver = null;
+                                startConfigWatcher();
+                                syncConfigInternal(true);
+                            }
                             return;
                         }
                         if (!CONF_NAME.equals(path)) {
                             return;
                         }
-                        syncConfigInternal(true);
+                        // Pure metadata events (chmod/chown/chcon after mv) do not need forced re-parse
+                        // when mtime+length already match the cached snapshot (0 disk read / 0 GC).
+                        boolean isAttribOnly = (event & android.os.FileObserver.ATTRIB) != 0
+                            && (event & (android.os.FileObserver.CLOSE_WRITE
+                                | FO_MOVED_FROM | FO_MOVED_TO | FO_CREATE | FO_DELETE)) == 0;
+                        syncConfigInternal(!isAttribOnly);
                     }
                 };
                 observer.startWatching();
+                if (!isObserverWatchActive(observer)) {
+                    try {
+                        observer.stopWatching();
+                    } catch (Throwable ignored) {}
+                    sFileObserver = null;
+                    sConsecutiveErrors = Math.min(sConsecutiveErrors + 1, 10);
+                    sLastRetryTimestamp.set(SystemClock.elapsedRealtime());
+                    logWarn("Config FileObserver startWatching failed (invalid watch descriptor)", null);
+                    return;
+                }
                 sFileObserver = observer;
+                if (sLastModified >= 0L) {
+                    sConsecutiveErrors = 0;
+                }
             } catch (Throwable t) {
                 sFileObserver = null;
+                sConsecutiveErrors = Math.min(sConsecutiveErrors + 1, 10);
+                sLastRetryTimestamp.set(SystemClock.elapsedRealtime());
                 logWarn("Failed to start config FileObserver", t);
             }
         }
@@ -389,8 +472,9 @@ public class FcmWakeFilter {
     public static boolean shouldBypassAlertRateLimit(String pkg) {
         try {
             checkConfig();
-            if (!sConfig.unthrottleAlertEnabled) return false;
-            return isPackageAllowed(pkg);
+            ConfigSnapshot cfg = sConfig;
+            if (!cfg.unthrottleAlertEnabled) return false;
+            return isPackageAllowedInSnapshot(cfg, pkg);
         } catch (Throwable ignored) {
             return false;
         }
@@ -446,6 +530,12 @@ public class FcmWakeFilter {
         }
     }
 
+    private static boolean mayBeGmsProcess(String name) {
+        return name.startsWith(GMS_PKG)
+            || name.startsWith(GSF_PKG)
+            || name.startsWith(GOOGLE_PROC_PREFIX);
+    }
+
     private static boolean isGmsPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) {
             return false;
@@ -496,6 +586,13 @@ public class FcmWakeFilter {
             return false;
         }
         try {
+            // Fast path: avoid basePackage() substring allocation for non-GMS subprocesses when no grace is active.
+            if (!mayBeGmsProcess(pkg)) {
+                long now = SystemClock.elapsedRealtime();
+                if (now >= sMaxWakeGraceUntil.get() || sWakeGraceUntil.isEmpty()) {
+                    return false;
+                }
+            }
             String base = basePackage(pkg);
             if (base == null || base.isEmpty()) {
                 return false;
@@ -544,6 +641,13 @@ public class FcmWakeFilter {
             return false;
         }
         try {
+            // Fast path: avoid basePackage() substring allocation for non-GMS subprocesses when no grace is active.
+            if (!mayBeGmsProcess(pkg)) {
+                long now = SystemClock.elapsedRealtime();
+                if (now >= sMaxWakeGraceUntil.get() || sWakeGraceUntil.isEmpty()) {
+                    return false;
+                }
+            }
             String base = basePackage(pkg);
             if (base == null || base.isEmpty()) {
                 return false;
@@ -565,20 +669,14 @@ public class FcmWakeFilter {
      */
     public static boolean shouldThawBackgroundAction(String callerPkgName, String calleePkgName) {
         try {
-            String calleeBase = basePackage(calleePkgName);
-            if (calleeBase != null) {
-                calleeBase = calleeBase.trim();
-            }
+            String calleeBase = trimToNull(basePackage(calleePkgName));
             if (isGmsPackage(calleeBase)) {
                 return true;
             }
-            if (calleeBase != null && !calleeBase.isEmpty() && isInActiveWakeGrace(calleeBase, true)) {
+            if (calleeBase != null && isInActiveWakeGrace(calleeBase, true)) {
                 return true;
             }
-            String callerBase = basePackage(callerPkgName);
-            if (callerBase != null) {
-                callerBase = callerBase.trim();
-            }
+            String callerBase = trimToNull(basePackage(callerPkgName));
             if (!isGmsPackage(callerBase)) {
                 return false;
             }
@@ -587,14 +685,14 @@ public class FcmWakeFilter {
             boolean allowed;
             if (cfg.currentMode == MODE_ALL) {
                 allowed = true;
-            } else if (calleeBase == null || calleeBase.isEmpty()) {
+            } else if (calleeBase == null) {
                 allowed = (cfg.currentMode == MODE_BLACKLIST);
             } else {
-                allowed = isPackageAllowed(calleeBase);
+                allowed = isPackageAllowedInSnapshot(cfg, calleeBase);
             }
             if (allowed) {
                 sGreezeThawed.incrementAndGet();
-                if (cfg.wakeGraceEnabled && calleeBase != null && !calleeBase.isEmpty()) {
+                if (cfg.wakeGraceEnabled && calleeBase != null) {
                     stampWakeGrace(calleeBase);
                 }
                 return true;
@@ -623,14 +721,11 @@ public class FcmWakeFilter {
             if (cfg.currentMode == MODE_ALL) {
                 return true;
             }
-            String pkg = basePackage(targetPkg);
-            if (pkg != null) {
-                pkg = pkg.trim();
-            }
-            if (pkg == null || pkg.isEmpty()) {
+            String pkg = trimToNull(basePackage(targetPkg));
+            if (pkg == null) {
                 return cfg.currentMode == MODE_BLACKLIST;
             }
-            return isPackageAllowed(pkg);
+            return isPackageAllowedInSnapshot(cfg, pkg);
         } catch (Throwable ignored) {
             return false;
         }
@@ -683,10 +778,19 @@ public class FcmWakeFilter {
     private static void stampWakeGrace(String pkg) {
         String base = basePackage(pkg);
         if (base == null || base.isEmpty() || isGmsPackage(base)) return;
-        long now = SystemClock.elapsedRealtime();
-        long deadline = now + WAKE_GRACE_DURATION_MS;
         synchronized (sWakeGraceLock) {
-            if (sWakeGraceUntil.size() >= MAX_WAKE_GRACE_ENTRIES && !sWakeGraceUntil.containsKey(base)) {
+            // Re-check config under sWakeGraceLock so concurrent WAKE_GRACE=0 reload cannot be undone by a stale stamp.
+            if (!sConfig.wakeGraceEnabled) {
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            long deadline = now + WAKE_GRACE_DURATION_MS;
+            Long existing = sWakeGraceUntil.get(base);
+            if (existing != null && existing.longValue() >= deadline) {
+                advanceMaxWakeGrace(existing.longValue());
+                return;
+            }
+            if (existing == null && sWakeGraceUntil.size() >= MAX_WAKE_GRACE_ENTRIES) {
                 String oldestKey = null;
                 long oldestVal = Long.MAX_VALUE;
                 for (Iterator<Map.Entry<String, Long>> it = sWakeGraceUntil.entrySet().iterator(); it.hasNext(); ) {
@@ -720,7 +824,6 @@ public class FcmWakeFilter {
             return false;
         }
     }
-
 
     /**
      * Hooked at the head of GreezeManagerService.isRestrictBackgroundAction(...) on MIUI 14.
@@ -761,35 +864,37 @@ public class FcmWakeFilter {
             PendingCallee pending = sPendingCallee.get();
             sPendingCallee.remove();
 
-            if (!isGmsPackage(callerPkgName) || pending == null) {
+            String callerBase = trimToNull(basePackage(callerPkgName));
+            if (!isGmsPackage(callerBase) || pending == null) {
                 return -1;
             }
             long age = SystemClock.elapsedRealtime() - pending.timestampMs;
             if (age < 0L || age > PENDING_CALLEE_TTL_MS) {
                 return -1;
             }
-            String callee = pending.name;
+            String targetPkg = trimToNull(basePackage(pending.name));
+            // Always allow GMS/GSF callees under every mode (including WHITELIST) so internal
+            // GMS/GSF IPC is never blocked by returning 0 and overriding stock thaw protection.
+            if (isGmsPackage(targetPkg)) {
+                return 1;
+            }
             checkConfig();
             ConfigSnapshot cfg = sConfig;
-            String targetPkg = basePackage(callee);
-            if (targetPkg != null) {
-                targetPkg = targetPkg.trim();
-            }
             if (cfg.currentMode == MODE_ALL) {
                 sGreezeThawed.incrementAndGet();
-                if (cfg.wakeGraceEnabled && targetPkg != null && !targetPkg.isEmpty()) {
+                if (cfg.wakeGraceEnabled && targetPkg != null) {
                     stampWakeGrace(targetPkg);
                 }
                 return 1;
             }
-            if (targetPkg == null || targetPkg.isEmpty()) {
+            if (targetPkg == null) {
                 if (cfg.currentMode == MODE_BLACKLIST) {
                     sGreezeThawed.incrementAndGet();
                     return 1;
                 }
                 return 0;
             }
-            if (isPackageAllowed(targetPkg)) {
+            if (isPackageAllowedInSnapshot(cfg, targetPkg)) {
                 sGreezeThawed.incrementAndGet();
                 if (cfg.wakeGraceEnabled) {
                     stampWakeGrace(targetPkg);
@@ -813,6 +918,12 @@ public class FcmWakeFilter {
         } catch (Throwable ignored) {
             return processName;
         }
+    }
+
+    private static String trimToNull(String s) {
+        if (s == null) return null;
+        String t = s.trim();
+        return t.isEmpty() ? null : t;
     }
 
     /**
@@ -843,8 +954,13 @@ public class FcmWakeFilter {
             }
 
             if (ACTION_DUMP_STATS.equals(action)) {
-                int uid = hasCallingUid ? callingUid : android.os.Binder.getCallingUid();
-                maybeDumpStats(uid);
+                // Fail closed on the 1-arg fallback: broadcastIntentLocked* runs after
+                // Binder.clearCallingIdentity(), so Binder.getCallingUid() returns SYSTEM_UID (1000)
+                // even for unprivileged 3rd-party callers.
+                if (!hasCallingUid) {
+                    return;
+                }
+                maybeDumpStats(callingUid);
                 return;
             }
 
@@ -866,7 +982,7 @@ public class FcmWakeFilter {
                 // No explicit package targeted, allow delivery if in blacklist mode
                 allowed = (cfg.currentMode == MODE_BLACKLIST);
             } else {
-                allowed = isPackageAllowed(targetPkg);
+                allowed = isPackageAllowedInSnapshot(cfg, targetPkg);
             }
 
             if (allowed) {
@@ -917,22 +1033,26 @@ public class FcmWakeFilter {
         if (action == null) {
             return -1;
         }
-        String targetPkg = basePackage(calleePkgName);
-        if (targetPkg != null) {
-            targetPkg = targetPkg.trim();
+        // Hot-path zero-allocation pre-filter: all handled actions start with "com.google.android."
+        // or equal ACTION_CONNECTIVITY_CHANGE. Unrelated Screen-OFF broadcasts exit immediately.
+        boolean isGoogleAction = action.startsWith(GOOGLE_ACTION_PREFIX);
+        if (!isGoogleAction && !ACTION_CONNECTIVITY_CHANGE.equals(action)) {
+            return -1;
+        }
+        String targetPkg = trimToNull(basePackage(calleePkgName));
+        if (!isGoogleAction) {
+            // ACTION_CONNECTIVITY_CHANGE: let GMS/GSF rebuild its MCS push socket while screen is off
+            return isGmsPackage(targetPkg) ? 1 : -1;
         }
         // GMS/GSF is unconditionally shielded by shouldShieldFromFreeze() without stamping sWakeGraceUntil,
         // so keepalive broadcasts never degrade the 0-allocation fast-path for unrelated apps.
         // Restrict keepalive / gcm.* / c2dm retry exemptions strictly to GMS/GSF receivers (or unspecified
         // target) so 3rd-party GcmNetworkManager jobs (e.g. ACTION_TASK_READY) cannot bypass Greeze.
         if (isGmsKeepaliveAction(action)) {
-            if (targetPkg == null || targetPkg.isEmpty() || isGmsPackage(targetPkg)) {
+            if (targetPkg == null || isGmsPackage(targetPkg)) {
                 return 1;
             }
             return -1;
-        }
-        if (ACTION_CONNECTIVITY_CHANGE.equals(action) && isGmsPackage(targetPkg)) {
-            return 1; // Let GMS/GSF rebuild its MCS push socket on Wi-Fi <-> cellular transitions while screen is off
         }
         if (!action.startsWith(C2DM_PREFIX)) {
             return -1; // Not C2DM, pass through to stock Greeze policy
@@ -951,15 +1071,15 @@ public class FcmWakeFilter {
             boolean allowed;
             if (cfg.currentMode == MODE_ALL) {
                 allowed = true; // Allow all C2DM thaws
-            } else if (targetPkg == null || targetPkg.isEmpty()) {
+            } else if (targetPkg == null) {
                 allowed = (cfg.currentMode == MODE_BLACKLIST);
             } else {
-                allowed = isPackageAllowed(targetPkg);
+                allowed = isPackageAllowedInSnapshot(cfg, targetPkg);
             }
 
             if (allowed) {
                 sGreezeThawed.incrementAndGet();
-                if (cfg.wakeGraceEnabled && targetPkg != null && !targetPkg.isEmpty()) {
+                if (cfg.wakeGraceEnabled && targetPkg != null) {
                     stampWakeGrace(targetPkg);
                 }
                 return 1;
@@ -1024,6 +1144,9 @@ public class FcmWakeFilter {
                 fos = new FileOutputStream(tmpFile);
                 fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
                 fos.flush();
+                try {
+                    fos.getFD().sync();
+                } catch (Throwable ignored) {}
                 fos.close();
                 fos = null;
                 tmpFile.setReadable(true, false);
@@ -1064,8 +1187,8 @@ public class FcmWakeFilter {
             return false;
         }
         try {
-            String pkg = calleePkgName;
-            if (pkg == null || pkg.isEmpty()) {
+            String pkg = trimToNull(calleePkgName);
+            if (pkg == null) {
                 pkg = getTargetPackage(intent);
             }
             return isAllowBroadcast(intent.getAction(), pkg);
@@ -1090,21 +1213,24 @@ public class FcmWakeFilter {
     public static String getTargetPackage(Intent intent) {
         if (intent == null) return null;
         try {
-            String targetPkg = intent.getPackage();
+            String targetPkg = trimToNull(intent.getPackage());
             if (targetPkg == null) {
                 ComponentName cmp = intent.getComponent();
                 if (cmp != null) {
-                    targetPkg = cmp.getPackageName();
+                    targetPkg = trimToNull(cmp.getPackageName());
                 }
             }
-            if (targetPkg == null && intent.getSelector() != null) {
-                targetPkg = intent.getSelector().getPackage();
-                if (targetPkg == null && intent.getSelector().getComponent() != null) {
-                    targetPkg = intent.getSelector().getComponent().getPackageName();
+            if (targetPkg == null) {
+                Intent selector = intent.getSelector();
+                if (selector != null) {
+                    targetPkg = trimToNull(selector.getPackage());
+                    if (targetPkg == null) {
+                        ComponentName selCmp = selector.getComponent();
+                        if (selCmp != null) {
+                            targetPkg = trimToNull(selCmp.getPackageName());
+                        }
+                    }
                 }
-            }
-            if (targetPkg != null) {
-                targetPkg = targetPkg.trim();
             }
             return targetPkg;
         } catch (Throwable ignored) {
@@ -1126,34 +1252,38 @@ public class FcmWakeFilter {
         }
     }
 
+    private static boolean isPackageAllowedInSnapshot(ConfigSnapshot cfg, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (cfg.currentMode == MODE_ALL) return true;
+
+        Boolean cached = cfg.decisionCache.get(pkg);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+
+        Set<String> set = cfg.packageFilterSet;
+        boolean inSet = set.contains(pkg) || set.contains(pkg.toLowerCase(Locale.ROOT));
+        boolean allowed;
+        if (cfg.currentMode == MODE_WHITELIST) {
+            allowed = inSet;
+        } else if (cfg.currentMode == MODE_BLACKLIST) {
+            allowed = !inSet;
+        } else {
+            allowed = true;
+        }
+
+        if (cfg.decisionCache.size() > MAX_DECISION_CACHE_SIZE) {
+            cfg.decisionCache.clear();
+        }
+        cfg.decisionCache.put(pkg, Boolean.valueOf(allowed));
+        return allowed;
+    }
+
     public static boolean isPackageAllowed(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         try {
             checkConfig();
-            ConfigSnapshot cfg = sConfig;
-            if (cfg.currentMode == MODE_ALL) return true;
-
-            Boolean cached = cfg.decisionCache.get(pkg);
-            if (cached != null) {
-                return cached.booleanValue();
-            }
-
-            Set<String> set = cfg.packageFilterSet;
-            boolean inSet = set.contains(pkg) || set.contains(pkg.toLowerCase(Locale.ROOT));
-            boolean allowed;
-            if (cfg.currentMode == MODE_WHITELIST) {
-                allowed = inSet;
-            } else if (cfg.currentMode == MODE_BLACKLIST) {
-                allowed = !inSet;
-            } else {
-                allowed = true;
-            }
-
-            if (cfg.decisionCache.size() > MAX_DECISION_CACHE_SIZE) {
-                cfg.decisionCache.clear();
-            }
-            cfg.decisionCache.put(pkg, Boolean.valueOf(allowed));
-            return allowed;
+            return isPackageAllowedInSnapshot(sConfig, pkg);
         } catch (Throwable t) {
             logWarn("isPackageAllowed failed", t);
             return sConfig.currentMode == MODE_ALL;
@@ -1189,18 +1319,25 @@ public class FcmWakeFilter {
         synchronized (sReloadLock) {
             try {
                 if (confFile == null || !confFile.exists()) {
-                    sConsecutiveErrors = 0;
-                    if (sLastModified != 0 || force) {
+                    // Only reset backoff counter when the FileObserver is healthy; otherwise keep
+                    // exponential backoff active so fallback retries do not hammer /data/system every 5s.
+                    if (sFileObserver != null) {
+                        sConsecutiveErrors = 0;
+                    }
+                    // Reset to DEFAULT if previously unloaded (-1), previously loaded (sLastLength >= 0,
+                    // including mtime == 0 on early-boot RTC reset), or forced.
+                    if (sLastModified != 0L || sLastLength >= 0L || force) {
                         sConfig = ConfigSnapshot.DEFAULT;
-                        sLastModified = 0;
-                        sLastLength = -1;
+                        sLastLength = -1L;
+                        sLastModified = 0L;
                     }
                     return;
                 }
 
                 long modified = confFile.lastModified();
                 long length = confFile.length();
-                if (!force && modified == sLastModified && length == sLastLength && sLastModified > 0) {
+                if (!force && sLastModified >= 0L && sLastLength >= 0L
+                        && modified == sLastModified && length == sLastLength) {
                     return; // In-memory cache is valid, 0 disk I/O
                 }
 
@@ -1225,59 +1362,75 @@ public class FcmWakeFilter {
                         if (line.isEmpty() || line.startsWith("#")) {
                             continue;
                         }
-                        if (line.equalsIgnoreCase("MODE=WHITELIST") || line.equalsIgnoreCase("MODE=SELECTED")) {
-                            mode = MODE_WHITELIST;
-                        } else if (line.equalsIgnoreCase("MODE=BLACKLIST") || line.equalsIgnoreCase("MODE=BLOCK")) {
-                            mode = MODE_BLACKLIST;
-                        } else if (line.equalsIgnoreCase("MODE=ALL")) {
-                            mode = MODE_ALL;
-                        } else if (line.equalsIgnoreCase("WAKE_GRACE=0") || line.equalsIgnoreCase("WAKE_GRACE=FALSE")) {
-                            wakeGrace = false;
-                        } else if (line.equalsIgnoreCase("WAKE_GRACE=1") || line.equalsIgnoreCase("WAKE_GRACE=TRUE")) {
-                            wakeGrace = true;
-                        } else if (line.equalsIgnoreCase("GROUP_ALERT_BYPASS=0") || line.equalsIgnoreCase("GROUP_ALERT_BYPASS=FALSE")) {
-                            groupAlertFix = false;
-                        } else if (line.equalsIgnoreCase("GROUP_ALERT_BYPASS=1") || line.equalsIgnoreCase("GROUP_ALERT_BYPASS=TRUE")) {
-                            groupAlertFix = true;
-                        } else if (line.equalsIgnoreCase("ANTI_MUTE_UPDATE=0") || line.equalsIgnoreCase("ANTI_MUTE_UPDATE=FALSE")) {
-                            antiMuteUpdate = false;
-                        } else if (line.equalsIgnoreCase("ANTI_MUTE_UPDATE=1") || line.equalsIgnoreCase("ANTI_MUTE_UPDATE=TRUE")) {
-                            antiMuteUpdate = true;
-                        } else if (line.equalsIgnoreCase("UNTHROTTLE_ALERT=0") || line.equalsIgnoreCase("UNTHROTTLE_ALERT=FALSE")) {
-                            unthrottleAlert = false;
-                        } else if (line.equalsIgnoreCase("UNTHROTTLE_ALERT=1") || line.equalsIgnoreCase("UNTHROTTLE_ALERT=TRUE")) {
-                            unthrottleAlert = true;
-                        } else if (line.equalsIgnoreCase("KEEP_NOTIF=OFF") || line.equalsIgnoreCase("KEEP_NOTIF=0")) {
-                            keepMode = KEEP_OFF;
-                        } else if (line.equalsIgnoreCase("KEEP_NOTIF=SELECTED")) {
-                            keepMode = KEEP_SELECTED;
-                        } else if (line.equalsIgnoreCase("KEEP_NOTIF=ALL")) {
-                            keepMode = KEEP_ALL;
-                        } else if (line.equalsIgnoreCase("UNFOLD_NOTIF=OFF") || line.equalsIgnoreCase("UNFOLD_NOTIF=0")) {
-                            unfoldMode = UNFOLD_OFF;
-                        } else if (line.equalsIgnoreCase("UNFOLD_NOTIF=SELECTED") || line.equalsIgnoreCase("UNFOLD_NOTIF=1")) {
-                            unfoldMode = UNFOLD_SELECTED;
-                        } else if (line.equalsIgnoreCase("UNFOLD_NOTIF=ALL") || line.equalsIgnoreCase("UNFOLD_NOTIF=2")) {
-                            unfoldMode = UNFOLD_ALL;
-                        } else if (line.regionMatches(true, 0, "KEEP_PKG=", 0, 9)) {
-                            String keepPkg = line.substring(9).trim();
-                            if (!keepPkg.isEmpty()) {
-                                newKeepSet.add(keepPkg);
-                                newKeepSet.add(keepPkg.toLowerCase(Locale.ROOT));
+                        int eq = line.indexOf('=');
+                        if (eq > 0) {
+                            String key = line.substring(0, eq).trim().toUpperCase(Locale.ROOT);
+                            String val = line.substring(eq + 1).trim();
+                            if ("MODE".equals(key)) {
+                                if ("WHITELIST".equalsIgnoreCase(val) || "SELECTED".equalsIgnoreCase(val)) {
+                                    mode = MODE_WHITELIST;
+                                } else if ("BLACKLIST".equalsIgnoreCase(val) || "BLOCK".equalsIgnoreCase(val)) {
+                                    mode = MODE_BLACKLIST;
+                                } else if ("ALL".equalsIgnoreCase(val)) {
+                                    mode = MODE_ALL;
+                                }
+                            } else if ("WAKE_GRACE".equals(key)) {
+                                if ("0".equals(val) || "FALSE".equalsIgnoreCase(val)) {
+                                    wakeGrace = false;
+                                } else if ("1".equals(val) || "TRUE".equalsIgnoreCase(val)) {
+                                    wakeGrace = true;
+                                }
+                            } else if ("GROUP_ALERT_BYPASS".equals(key)) {
+                                if ("0".equals(val) || "FALSE".equalsIgnoreCase(val)) {
+                                    groupAlertFix = false;
+                                } else if ("1".equals(val) || "TRUE".equalsIgnoreCase(val)) {
+                                    groupAlertFix = true;
+                                }
+                            } else if ("ANTI_MUTE_UPDATE".equals(key)) {
+                                if ("0".equals(val) || "FALSE".equalsIgnoreCase(val)) {
+                                    antiMuteUpdate = false;
+                                } else if ("1".equals(val) || "TRUE".equalsIgnoreCase(val)) {
+                                    antiMuteUpdate = true;
+                                }
+                            } else if ("UNTHROTTLE_ALERT".equals(key)) {
+                                if ("0".equals(val) || "FALSE".equalsIgnoreCase(val)) {
+                                    unthrottleAlert = false;
+                                } else if ("1".equals(val) || "TRUE".equalsIgnoreCase(val)) {
+                                    unthrottleAlert = true;
+                                }
+                            } else if ("KEEP_NOTIF".equals(key)) {
+                                if ("OFF".equalsIgnoreCase(val) || "0".equals(val)) {
+                                    keepMode = KEEP_OFF;
+                                } else if ("SELECTED".equalsIgnoreCase(val)) {
+                                    keepMode = KEEP_SELECTED;
+                                } else if ("ALL".equalsIgnoreCase(val)) {
+                                    keepMode = KEEP_ALL;
+                                }
+                            } else if ("UNFOLD_NOTIF".equals(key)) {
+                                if ("OFF".equalsIgnoreCase(val) || "0".equals(val)) {
+                                    unfoldMode = UNFOLD_OFF;
+                                } else if ("SELECTED".equalsIgnoreCase(val) || "1".equals(val)) {
+                                    unfoldMode = UNFOLD_SELECTED;
+                                } else if ("ALL".equalsIgnoreCase(val) || "2".equals(val)) {
+                                    unfoldMode = UNFOLD_ALL;
+                                }
+                            } else if ("KEEP_PKG".equals(key)) {
+                                if (!val.isEmpty()) {
+                                    newKeepSet.add(val);
+                                    newKeepSet.add(val.toLowerCase(Locale.ROOT));
+                                }
+                            } else if ("UNFOLD_PKG".equals(key)) {
+                                if (!val.isEmpty()) {
+                                    newUnfoldSet.add(val);
+                                    newUnfoldSet.add(val.toLowerCase(Locale.ROOT));
+                                }
+                            } else if ("FSI_PKG".equals(key)) {
+                                if (!val.isEmpty()) {
+                                    newFsiSet.add(val);
+                                    newFsiSet.add(val.toLowerCase(Locale.ROOT));
+                                }
                             }
-                        } else if (line.regionMatches(true, 0, "UNFOLD_PKG=", 0, 11)) {
-                            String unfoldPkg = line.substring(11).trim();
-                            if (!unfoldPkg.isEmpty()) {
-                                newUnfoldSet.add(unfoldPkg);
-                                newUnfoldSet.add(unfoldPkg.toLowerCase(Locale.ROOT));
-                            }
-                        } else if (line.regionMatches(true, 0, "FSI_PKG=", 0, 8)) {
-                            String fsiPkg = line.substring(8).trim();
-                            if (!fsiPkg.isEmpty()) {
-                                newFsiSet.add(fsiPkg);
-                                newFsiSet.add(fsiPkg.toLowerCase(Locale.ROOT));
-                            }
-                        } else if (!line.contains("=")) {
+                        } else if (eq < 0) {
                             newFilterSet.add(line);
                             newFilterSet.add(line.toLowerCase(Locale.ROOT));
                         }
@@ -1310,15 +1463,18 @@ public class FcmWakeFilter {
                         sMaxWakeGraceUntil.set(0L);
                     }
                 }
-                sLastModified = modified;
                 sLastLength = length;
-                sConsecutiveErrors = 0;
+                sLastModified = modified;
+                if (sFileObserver != null) {
+                    sConsecutiveErrors = 0;
+                }
             } catch (Throwable t) {
-                // Failsafe fallback: preserve last valid snapshot on transient read/EACCES errors
-                // and let checkConfig bounded retry self-heal once permissions/file recover.
-                sLastModified = -1;
-                sLastLength = -1;
+                // Failsafe fallback: preserve last valid snapshot on transient read/EACCES errors.
+                // Publish backoff state BEFORE sLastModified = -1 so checkConfig() immediately honors it.
                 sConsecutiveErrors = Math.min(sConsecutiveErrors + 1, 10);
+                sLastRetryTimestamp.set(SystemClock.elapsedRealtime());
+                sLastLength = -1L;
+                sLastModified = -1L;
                 logWarn("syncConfigInternal failed", t);
             }
         }

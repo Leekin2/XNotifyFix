@@ -15,6 +15,12 @@ import threading
 import time
 import struct
 import queue
+import platform
+import tempfile
+import traceback
+import zipfile
+import zlib
+import http.client
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
@@ -24,10 +30,18 @@ DEPS_BIN_DIR = os.path.join(PROJECT_DIR, ".deps", "bin")
 WORK_DIR = os.environ.get("FCM_WORK_DIR") or os.path.join(PROJECT_DIR, ".deps", "work")
 TRACKER_YAML_URL = "https://raw.githubusercontent.com/XiaomiFirmwareUpdater/miui-updates-tracker/master/data/latest.yml"
 
-PAYLOAD_DUMPER_URL = "https://github.com/ssut/payload-dumper-go/releases/download/2.0.2/payload-dumper-go_2.0.2_linux_amd64.tar.gz"
-SEVEN_ZIP_URL = "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-x64.tar.xz"
-EROFS_TOOLS_URL_X86 = "https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip"
-EROFS_TOOLS_URL_AARCH64 = "https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_aarch64.zip"
+PAYLOAD_DUMPER_URLS = {
+    "amd64": "https://github.com/ssut/payload-dumper-go/releases/download/2.0.2/payload-dumper-go_2.0.2_linux_amd64.tar.gz",
+    "arm64": "https://github.com/ssut/payload-dumper-go/releases/download/2.0.2/payload-dumper-go_2.0.2_linux_arm64.tar.gz",
+}
+SEVEN_ZIP_URLS = {
+    "amd64": "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-x64.tar.xz",
+    "arm64": "https://github.com/ip7z/7zip/releases/download/24.09/7z2409-linux-arm64.tar.xz",
+}
+EROFS_TOOLS_URLS = {
+    "amd64": "https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_x86_64.zip",
+    "arm64": "https://github.com/sekaiacg/erofs-tools/releases/download/v1.8.10-251217/erofs-utils-v1.8.10-gee46dd74-251217-Linux_aarch64.zip",
+}
 
 ANDROID_TO_SDK = {
     "13": 33,
@@ -41,6 +55,67 @@ ANDROID_TO_SDK = {
 JAR_PARTITIONS = ["system", "system_ext", "mi_ext"]
 USER_AGENT = "Mozilla/5.0"
 HTTP_TIMEOUT = 8
+TOOL_DOWNLOAD_TIMEOUT = 60
+ZIP_STORED = 0
+ZIP_DEFLATED = 8
+
+# Transient network/HTTP failures. Programming errors (TypeError, AttributeError, ...)
+# are intentionally NOT included so they surface instead of being silently retried.
+NET_ERRORS = (OSError, http.client.HTTPException, RuntimeError, ValueError)
+
+def _env_flag(name, default=False):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    print(f"[!] Warning: unrecognized boolean value {name}={raw!r}; using default ({default}).")
+    return default
+
+def _tool_arch():
+    """Return 'amd64'/'arm64' for supported Linux hosts, else None."""
+    if platform.system().lower() != "linux":
+        return None
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "amd64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    return None
+
+def _tool_url(table, tool_name):
+    arch = _tool_arch()
+    if arch is None or arch not in table:
+        print(f"[!] No prebuilt {tool_name} download for {platform.system()}/{platform.machine()} "
+              "(supported: Linux x86_64/aarch64). Install it manually and put it on PATH.")
+        return None
+    return table[arch]
+
+def _download_file(url, dest_path, timeout=TOOL_DOWNLOAD_TIMEOUT):
+    """Download url to dest_path atomically (temp file + replace) with a socket timeout."""
+    dest_dir = os.path.dirname(os.path.abspath(dest_path))
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(dest_path) + ".", suffix=".tmp", dir=dest_dir)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, os.fdopen(fd, "wb") as f:
+            fd = None
+            shutil.copyfileobj(resp, f, 1024 * 1024)
+        if os.path.getsize(tmp) == 0:
+            raise RuntimeError(f"empty download from {url}")
+        os.replace(tmp, dest_path)
+        tmp = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 def load_matrix():
     if not os.path.exists(MATRIX_FILE):
@@ -64,6 +139,10 @@ def _best_effort_install(package):
 
     if shutil.which("fsck.erofs") and package == "erofs-utils":
         return True
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    has_sudo = shutil.which("sudo") is not None
+    if not is_root and not has_sudo:
+        return False
     for probe, install in (
         ("apt-get", ["apt-get", "install", "-y"]),
         ("pacman", ["pacman", "-S", "--noconfirm"]),
@@ -71,97 +150,108 @@ def _best_effort_install(package):
     ):
         if shutil.which(probe) is None:
             continue
+        cmd = install + [package] if is_root else ["sudo", "-n"] + install + [package]
         try:
-            res = subprocess.run(["sudo", "-n"] + install + [package],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  timeout=300)
             if res.returncode == 0:
                 return True
-
-            if os.geteuid() == 0:
-                res = subprocess.run(install + [package],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     timeout=300)
-                if res.returncode == 0:
-                    return True
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"[!] {' '.join(cmd)} failed: {e}")
     return False
 
 def _safe_extract_tar(tar, dest_dir):
     dest_real = os.path.realpath(dest_dir)
+    safe_members = []
     for member in tar.getmembers():
         member_path = os.path.realpath(os.path.join(dest_real, member.name))
         if not (member_path == dest_real or member_path.startswith(dest_real + os.sep)):
             raise RuntimeError(f"Unsafe tar member path: {member.name}")
-    if sys.version_info >= (3, 12):
-        tar.extractall(dest_dir, filter="data")
+        # Links (tar-slip via symlink/hardlink target), devices and FIFOs are never needed
+        # for the tool archives we unpack; refuse them instead of trusting linkname.
+        if member.issym() or member.islnk() or member.isdev():
+            raise RuntimeError(f"Refusing unsafe tar member (link/device): {member.name}")
+        if not (member.isfile() or member.isdir()):
+            raise RuntimeError(f"Refusing unsupported tar member type: {member.name}")
+        member.mode &= 0o755  # drop setuid/setgid/sticky and group/other write bits
+        safe_members.append(member)
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(dest_dir, members=safe_members, filter="data")
     else:
-        tar.extractall(dest_dir)
+        tar.extractall(dest_dir, members=safe_members)
 
 def ensure_tools():
 
     os.makedirs(DEPS_BIN_DIR, exist_ok=True)
     env_path = os.environ.get("PATH", "")
-    if DEPS_BIN_DIR not in env_path:
-        os.environ["PATH"] = f"{DEPS_BIN_DIR}:{env_path}"
+    path_entries = [os.path.normcase(os.path.abspath(p)) for p in env_path.split(os.pathsep) if p]
+    if os.path.normcase(os.path.abspath(DEPS_BIN_DIR)) not in path_entries:
+        os.environ["PATH"] = DEPS_BIN_DIR + (os.pathsep + env_path if env_path else "")
+
+    tool_errors = NET_ERRORS + (tarfile.TarError, zipfile.BadZipFile)
 
     payload_bin = shutil.which("payload-dumper-go")
     if not payload_bin:
         payload_dest = os.path.join(DEPS_BIN_DIR, "payload-dumper-go")
         if not os.path.isfile(payload_dest):
-            print("[*] Downloading payload-dumper-go (HTTP range OTA extractor)...")
-            tar_path = os.path.join(PROJECT_DIR, ".deps", "payload-dumper-go.tar.gz")
-            try:
-                urllib.request.urlretrieve(PAYLOAD_DUMPER_URL, tar_path)
-                with tarfile.open(tar_path, "r:gz") as tar:
-                    _safe_extract_tar(tar, DEPS_BIN_DIR)
-                os.chmod(payload_dest, 0o755)
-                print("[✓] Installed payload-dumper-go to .deps/bin/")
-            except Exception as e:
-                print(f"[!] Failed to auto-download payload-dumper-go: {e}")
+            url = _tool_url(PAYLOAD_DUMPER_URLS, "payload-dumper-go")
+            if url:
+                print("[*] Downloading payload-dumper-go (HTTP range OTA extractor)...")
+                tar_path = os.path.join(PROJECT_DIR, ".deps", "payload-dumper-go.tar.gz")
+                try:
+                    _download_file(url, tar_path)
+                    with tarfile.open(tar_path, "r:gz") as tar:
+                        _safe_extract_tar(tar, DEPS_BIN_DIR)
+                    os.chmod(payload_dest, 0o755)
+                    print("[✓] Installed payload-dumper-go to .deps/bin/")
+                except tool_errors as e:
+                    print(f"[!] Failed to auto-download payload-dumper-go: {e}")
 
     seven_zip_bin = shutil.which("7zz") or shutil.which("7z")
     if not seven_zip_bin:
         seven_zip_dest = os.path.join(DEPS_BIN_DIR, "7zz")
         if not os.path.isfile(seven_zip_dest):
-            print("[*] Downloading 7zz (image & archive extractor)...")
-            xz_path = os.path.join(PROJECT_DIR, ".deps", "7z.tar.xz")
-            try:
-                req = urllib.request.Request(SEVEN_ZIP_URL, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req) as resp, open(xz_path, "wb") as f:
-                    f.write(resp.read())
-                with tarfile.open(xz_path, "r:xz") as tar:
-                    _safe_extract_tar(tar, DEPS_BIN_DIR)
-                os.chmod(seven_zip_dest, 0o755)
-                print("[✓] Installed 7zz to .deps/bin/")
-            except Exception as e:
-                print(f"[!] Failed to auto-download 7zz: {e}")
+            url = _tool_url(SEVEN_ZIP_URLS, "7zz")
+            if url:
+                print("[*] Downloading 7zz (image & archive extractor)...")
+                xz_path = os.path.join(PROJECT_DIR, ".deps", "7z.tar.xz")
+                try:
+                    _download_file(url, xz_path)
+                    with tarfile.open(xz_path, "r:xz") as tar:
+                        _safe_extract_tar(tar, DEPS_BIN_DIR)
+                    os.chmod(seven_zip_dest, 0o755)
+                    print("[✓] Installed 7zz to .deps/bin/")
+                except tool_errors as e:
+                    print(f"[!] Failed to auto-download 7zz: {e}")
 
     erofs_bin = shutil.which("extract.erofs") or shutil.which("fsck.erofs")
     if not erofs_bin:
         extract_dest = os.path.join(DEPS_BIN_DIR, "extract.erofs")
         fsck_dest = os.path.join(DEPS_BIN_DIR, "fsck.erofs")
         if not (os.path.isfile(extract_dest) or os.path.isfile(fsck_dest)):
-            print("[*] Downloading erofs-tools (EROFS partition extractor)...")
-            import platform
-            machine = platform.machine().lower()
-            erofs_url = EROFS_TOOLS_URL_AARCH64 if ("aarch64" in machine or "arm64" in machine) else EROFS_TOOLS_URL_X86
-            zip_path = os.path.join(PROJECT_DIR, ".deps", "erofs-tools.zip")
-            try:
-                req = urllib.request.Request(erofs_url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=20) as resp, open(zip_path, "wb") as f:
-                    f.write(resp.read())
-                import zipfile
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    for name in zf.namelist():
-                        target = os.path.join(DEPS_BIN_DIR, os.path.basename(name))
-                        with open(target, "wb") as out_f:
-                            out_f.write(zf.read(name))
-                        os.chmod(target, 0o755)
-                print("[✓] Installed erofs-tools to .deps/bin/")
-            except Exception as e:
-                print(f"[!] Failed to auto-download erofs-tools: {e}")
+            erofs_url = _tool_url(EROFS_TOOLS_URLS, "erofs-tools")
+            installed = False
+            if erofs_url:
+                print("[*] Downloading erofs-tools (EROFS partition extractor)...")
+                zip_path = os.path.join(PROJECT_DIR, ".deps", "erofs-tools.zip")
+                try:
+                    _download_file(erofs_url, zip_path)
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            base = os.path.basename(info.filename)
+                            if not base or base in (".", ".."):
+                                continue
+                            target = os.path.join(DEPS_BIN_DIR, base)
+                            with zf.open(info) as src_f, open(target, "wb") as out_f:
+                                shutil.copyfileobj(src_f, out_f)
+                            os.chmod(target, 0o755)
+                    installed = True
+                    print("[✓] Installed erofs-tools to .deps/bin/")
+                except tool_errors as e:
+                    print(f"[!] Failed to auto-download erofs-tools: {e}")
+            if not installed:
                 if _best_effort_install("erofs-utils") and (shutil.which("fsck.erofs") or shutil.which("extract.erofs")):
                     print("[✓] Installed erofs-utils (EROFS partition extraction).")
                 else:
@@ -200,7 +290,7 @@ def fetch_latest_ota_records():
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             content = resp.read().decode("utf-8")
-    except Exception as e:
+    except (OSError, http.client.HTTPException, UnicodeDecodeError) as e:
         print(f"[!] Failed to fetch OTA tracker YAML: {e}")
         return []
 
@@ -304,7 +394,7 @@ def check_and_update_matrix(matrix, auto_update=False):
 
     summary_path = os.getenv("GITHUB_STEP_SUMMARY")
     if summary_path and summary_markdown:
-        with open(summary_path, "a") as sf:
+        with open(summary_path, "a", encoding="utf-8") as sf:
             sf.write("### 📲 Xiaomi HyperOS Firmware Updates Discovered\n\n")
             sf.write("| Device (Codename) | Previous Matrix Version | New Live Version | Base OS | Download Link |\n")
             sf.write("| :--- | :--- | :--- | :--- | :--- |\n")
@@ -371,14 +461,15 @@ def probe_remote_size(url):
                 if resp.status == 206:
                     cr = resp.headers.get("Content-Range", "")
                     if "/" in cr:
-                        total = int(cr.rsplit("/", 1)[1])
+                        total_str = cr.rsplit("/", 1)[1].strip()
+                        total = int(total_str) if total_str.isdigit() else 0
                         if total > 0:
                             return total
                 elif resp.status == 200 and range_hdr == "bytes=0-0":
-                    cl = resp.headers.get("Content-Length", "")
-                    if cl and int(cl) > 0:
+                    cl = resp.headers.get("Content-Length", "").strip()
+                    if cl.isdigit() and int(cl) > 0:
                         return int(cl)
-        except Exception:
+        except NET_ERRORS:
             continue
     return None
 
@@ -391,20 +482,31 @@ def benchmark_mirror(url, sample_bytes=524288, timeout=4.0):
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+            if resp.status != 206:
+                # A 200 here means the mirror ignored Range: never read the full (multi-GB) body.
+                return {
+                    "ok": False,
+                    "status": resp.status,
+                    "speed_mbps": 0.0,
+                    "ping_ms": 0.0,
+                    "size": None,
+                    "error": f"HTTP {resp.status} (no Range support)",
+                }
+            data = resp.read(sample_bytes)
             dt = max(time.time() - t0, 1e-6)
             speed = (len(data) / dt) / (1024 * 1024)
             cr = resp.headers.get("Content-Range", "")
-            total_size = int(cr.rsplit("/", 1)[1]) if "/" in cr else None
+            total_str = cr.rsplit("/", 1)[1].strip() if "/" in cr else ""
+            total_size = int(total_str) if total_str.isdigit() else None
             return {
-                "ok": resp.status in (200, 206) and len(data) > 0,
+                "ok": len(data) > 0,
                 "status": resp.status,
                 "speed_mbps": speed,
                 "ping_ms": dt * 1000,
                 "size": total_size,
                 "error": None,
             }
-    except Exception as e:
+    except NET_ERRORS as e:
         return {
             "ok": False,
             "status": None,
@@ -545,7 +647,7 @@ class RangeClient:
                         f"{self.url} ignored HTTP Range (status {resp.status}); "
                         "mirror does not support partial downloads")
                 return resp
-            except Exception as e:
+            except NET_ERRORS as e:
                 last_err = e
                 if attempt + 1 < max_retries:
                     time.sleep(0.3 * (2 ** attempt))
@@ -590,8 +692,9 @@ class HttpRangeZipReader:
             while pos + 46 <= len(cd_bytes):
                 if cd_bytes[pos:pos+4] != b"\x50\x4b\x01\x02":
                     break
+                compress_method = struct.unpack_from("<H", cd_bytes, pos + 10)[0]
                 comp_size, uncomp_size = struct.unpack_from("<II", cd_bytes, pos + 20)
-                name_len, extra_len = struct.unpack_from("<HH", cd_bytes, pos + 28)
+                name_len, extra_len, comment_len = struct.unpack_from("<HHH", cd_bytes, pos + 28)
                 rel_offset = struct.unpack_from("<I", cd_bytes, pos + 42)[0]
                 filename = cd_bytes[pos+46:pos+46+name_len].decode("utf-8", "ignore")
 
@@ -619,9 +722,10 @@ class HttpRangeZipReader:
                     "comp_size": comp_size,
                     "uncomp_size": uncomp_size,
                     "local_header_offset": rel_offset,
+                    "method": compress_method,
                 }
-                pos += 46 + name_len + extra_len
-        except Exception as e:
+                pos += 46 + name_len + extra_len + comment_len
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError, struct.error) as e:
             print(f"[!] Warning: HTTP Range ZIP inspection error: {e}")
 
     def download_file_range(self, filename, dest_path, workers=None):
@@ -630,8 +734,20 @@ class HttpRangeZipReader:
         entry = self.entries[filename]
         header_offset = entry["local_header_offset"]
         comp_size = entry["comp_size"]
+        uncomp_size = entry["uncomp_size"]
+        method = entry.get("method", 0)
+        if method not in (ZIP_STORED, ZIP_DEFLATED):
+            print(f"[!] {filename}: unsupported ZIP compression method {method}.")
+            return False
 
-        local_header = self.client.read_range(header_offset, header_offset + 29)
+        try:
+            local_header = self.client.read_range(header_offset, header_offset + 29)
+        except NET_ERRORS as e:
+            print(f"[!] {filename}: failed to read local file header: {e}")
+            return False
+        if len(local_header) < 30 or local_header[:4] != b"\x50\x4b\x03\x04":
+            print(f"[!] {filename}: invalid local file header.")
+            return False
         name_len, extra_len = struct.unpack_from("<HH", local_header, 26)
         data_offset = header_offset + 30 + name_len + extra_len
 
@@ -640,24 +756,82 @@ class HttpRangeZipReader:
             if cand not in urls:
                 urls.append(cand)
 
+        if comp_size == 0:
+            if uncomp_size != 0:
+                return False
+            open(dest_path, "wb").close()
+            return True
+
         if comp_size <= 8 * 1024 * 1024:
             for u in urls:
                 try:
                     rc = RangeClient(u)
                     data = rc.read_range(data_offset, data_offset + comp_size - 1)
-                    if len(data) == comp_size:
-                        with open(dest_path, "wb") as f:
-                            f.write(data)
-                        return True
-                except Exception:
+                except NET_ERRORS:
                     continue
+                if len(data) != comp_size:
+                    continue
+                if method == ZIP_DEFLATED:
+                    try:
+                        data = zlib.decompress(data, -15)
+                    except zlib.error as e:
+                        print(f"[!] {filename}: DEFLATE decompression failed: {e}")
+                        continue
+                    if len(data) != uncomp_size:
+                        print(f"[!] {filename}: decompressed size mismatch "
+                              f"({len(data)} != {uncomp_size}).")
+                        continue
+                with open(dest_path, "wb") as f:
+                    f.write(data)
+                return True
             return False
 
-        return ParallelRangeDownloader(
-            urls, dest_path, comp_size,
+        if method == ZIP_STORED:
+            return ParallelRangeDownloader(
+                urls, dest_path, comp_size,
+                absolute_start=data_offset, workers=workers,
+                label=filename,
+            ).run()
+
+        # Large DEFLATE entry: fetch the compressed stream in parallel, then inflate it.
+        raw_path = dest_path + ".deflate"
+        if not ParallelRangeDownloader(
+            urls, raw_path, comp_size,
             absolute_start=data_offset, workers=workers,
             label=filename,
-        ).run()
+        ).run():
+            return False
+        try:
+            _inflate_file(raw_path, dest_path, uncomp_size)
+        except (zlib.error, ValueError) as e:
+            print(f"[!] {filename}: DEFLATE decompression failed: {e}")
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+            return False
+        finally:
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
+        return True
+
+def _inflate_file(src_path, dest_path, expected_size):
+    d = zlib.decompressobj(-15)
+    written = 0
+    with open(src_path, "rb") as src, open(dest_path, "wb") as dst:
+        for block in iter(lambda: src.read(4 * 1024 * 1024), b""):
+            out = d.decompress(block)
+            written += len(out)
+            dst.write(out)
+        out = d.flush()
+        written += len(out)
+        dst.write(out)
+    if not d.eof:
+        raise ValueError("truncated DEFLATE stream")
+    if written != expected_size:
+        raise ValueError(f"decompressed size mismatch ({written} != {expected_size})")
 
 class ParallelRangeDownloader:
 
@@ -685,6 +859,9 @@ class ParallelRangeDownloader:
         self.done_chunks = set()
         self.downloaded = 0
         self.lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.io_lock = threading.Lock()
+        self.fatal_error = None
         self.stop = threading.Event()
         self.last_progress = time.time()
 
@@ -696,15 +873,22 @@ class ParallelRangeDownloader:
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 state = json.load(f)
+            if not isinstance(state, dict):
+                raise ValueError("progress state is not a JSON object")
             url_match = state.get("url") == self.urls[0] or state.get("fingerprint") == self.fingerprint
-            if (url_match and
+            # Resume only if the partially written destination still exists at its preallocated size;
+            # otherwise the recorded chunks no longer correspond to data on disk.
+            dest_ok = (os.path.isfile(self.dest_path) and
+                       os.path.getsize(self.dest_path) == self.size)
+            if (url_match and dest_ok and
                 state.get("size") == self.size and
                 state.get("absolute_start") == self.absolute_start and
                 state.get("chunk_size") == self.chunk_size):
-                self.done_chunks = set(i for i in state.get("done", []) if 0 <= i < self.total_chunks)
+                self.done_chunks = set(i for i in state.get("done", [])
+                                       if isinstance(i, int) and 0 <= i < self.total_chunks)
                 return
-        except Exception:
-            pass
+        except (OSError, ValueError) as e:
+            print(f"[!] Ignoring unreadable download state {self.state_path}: {e}")
 
         self.done_chunks = set()
         try:
@@ -718,22 +902,67 @@ class ParallelRangeDownloader:
                 pass
 
     def _save_state(self):
-        tmp = self.state_path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({
-                    "fingerprint": self.fingerprint,
-                    "url": self.urls[0],
-                    "size": self.size,
-                    "absolute_start": self.absolute_start,
-                    "chunk_size": self.chunk_size,
-                    "done": sorted(self.done_chunks),
-                }, f)
-            os.replace(tmp, self.state_path)
-        except OSError:
-            pass
+        # Serialize writers so an older snapshot can never replace a newer one, take the
+        # snapshot under self.lock (workers mutate done_chunks concurrently) and write via a
+        # unique temp file so concurrent os.replace() calls never share a path.
+        with self.state_lock:
+            with self.lock:
+                done = sorted(self.done_chunks)
+            state = {
+                "fingerprint": self.fingerprint,
+                "url": self.urls[0],
+                "size": self.size,
+                "absolute_start": self.absolute_start,
+                "chunk_size": self.chunk_size,
+                "done": done,
+            }
+            state_dir = os.path.dirname(os.path.abspath(self.state_path))
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(prefix=os.path.basename(self.state_path) + ".",
+                                           suffix=".tmp", dir=state_dir)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(state, f)
+                os.replace(tmp, self.state_path)
+                tmp = None
+            except OSError as e:
+                print(f"\n[!] Could not save download progress ({self.state_path}): {e}")
+            finally:
+                if tmp is not None:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+
+    def _write_at(self, fd, data, pos):
+        view = memoryview(data)
+        if hasattr(os, "pwrite"):
+            while view:
+                n = os.pwrite(fd, view, pos)
+                view = view[n:]
+                pos += n
+            return
+        # Windows has no os.pwrite: the shared fd offset must be guarded by a lock.
+        with self.io_lock:
+            os.lseek(fd, pos, os.SEEK_SET)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
 
     def _worker(self, wid, fd, work_queue):
+        try:
+            self._worker_loop(wid, fd, work_queue)
+        except _FatalWriteError:
+            pass
+        except Exception as e:
+            # Programming errors must not be swallowed: record, stop everyone, show traceback.
+            with self.lock:
+                if self.fatal_error is None:
+                    self.fatal_error = e
+            self.stop.set()
+            traceback.print_exc()
+
+    def _worker_loop(self, wid, fd, work_queue):
         consecutive_failures = 0
 
         while not self.stop.is_set() and len(self.done_chunks) < self.total_chunks:
@@ -773,7 +1002,15 @@ class ParallelRangeDownloader:
 
                             if len(chunk) == want and (len(chunk) / read_dt) < 150 * 1024:
                                 break
-                            os.pwrite(fd, chunk, pos)
+                            try:
+                                self._write_at(fd, chunk, pos)
+                            except OSError as e:
+                                # Local disk error (ENOSPC, EIO, ...): retrying mirrors cannot help.
+                                with self.lock:
+                                    if self.fatal_error is None:
+                                        self.fatal_error = e
+                                self.stop.set()
+                                raise _FatalWriteError() from e
                             pos += len(chunk)
                             with self.lock:
                                 self.downloaded += len(chunk)
@@ -782,12 +1019,13 @@ class ParallelRangeDownloader:
                         with self.lock:
                             self.done_chunks.add(idx)
                             self.last_progress = time.time()
-                        if idx % 8 == 0 or len(self.done_chunks) == self.total_chunks:
+                            all_done = len(self.done_chunks) == self.total_chunks
+                        if idx % 8 == 0 or all_done:
                             self._save_state()
                         success = True
                         consecutive_failures = 0
                         break
-                except Exception:
+                except NET_ERRORS:
                     time.sleep(0.1)
 
             if success:
@@ -827,7 +1065,7 @@ class ParallelRangeDownloader:
                   f"chunks already present (~{resumed//1048576} MB).")
             self.downloaded = min(resumed, self.size)
 
-        fd = os.open(self.dest_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(self.dest_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
         os.ftruncate(fd, self.size)
 
         work_queue = queue.Queue()
@@ -856,7 +1094,7 @@ class ParallelRangeDownloader:
             os.close(fd)
             sys.stdout.write("\n")
 
-        ok = len(self.done_chunks) == self.total_chunks
+        ok = len(self.done_chunks) == self.total_chunks and self.fatal_error is None
         if ok and os.path.isfile(self.dest_path):
             actual = os.path.getsize(self.dest_path)
             ok = (actual == self.size)
@@ -871,7 +1109,16 @@ class ParallelRangeDownloader:
             print(f"[!] Download incomplete for {self.label} "
                   f"({len(self.done_chunks)}/{self.total_chunks} chunks). "
                   "Progress saved; re-run to resume.")
+        err = self.fatal_error
+        if err is not None:
+            if isinstance(err, OSError):
+                print(f"[!] Local write error while downloading {self.label}: {err}")
+            else:
+                raise err
         return ok
+
+class _FatalWriteError(Exception):
+    """Internal: aborts a worker after a local disk write failure."""
 
 EROFS_MAGIC = b"\xe2\xe1\xf5\xe0"
 
@@ -972,6 +1219,10 @@ def extract_jars_from_partition_images(images_dir, target_dir, keep_temp=False):
         for r, _, f_list in os.walk(tmp_extract):
             for f in f_list:
                 src = os.path.join(r, f)
+                # Skip (possibly dangling) symlinks such as
+                # /system/framework/miui-services.jar -> /mi_ext/framework/miui-services.jar
+                if os.path.islink(src) or not os.path.isfile(src):
+                    continue
                 if f == "services.jar" and not found_services and os.path.getsize(src) > 1024:
                     shutil.copy2(src, target_services)
                     found_services = True
@@ -1009,8 +1260,8 @@ def _read_payload_expected_hash(zip_reader, work_dir):
             for line in f:
                 if line.startswith("FILE_HASH="):
                     return line.split("=", 1)[1].strip()
-    except Exception:
-        pass
+    except NET_ERRORS as e:
+        print(f"[!] Could not read payload_properties.txt ({e}); SHA256 verification skipped.")
     finally:
         try:
             os.remove(tmp)
@@ -1045,8 +1296,8 @@ def stream_and_extract_remote_ota(ota_url, target_dir, preferred_mirror=None, wo
     if direct_services and direct_miui:
         s_entry = zip_reader.entries[direct_services[0]]
         m_entry = zip_reader.entries[direct_miui[0]]
-        if s_entry["comp_size"] == s_entry["uncomp_size"] and m_entry["comp_size"] == m_entry["uncomp_size"]:
-            print("[*] Found STORED framework JARs in remote ZIP! Streaming directly...")
+        if s_entry.get("method") in (ZIP_STORED, ZIP_DEFLATED) and m_entry.get("method") in (ZIP_STORED, ZIP_DEFLATED):
+            print("[*] Found framework JARs in remote ZIP! Streaming directly...")
             ok_s = zip_reader.download_file_range(direct_services[0], os.path.join(target_dir, "services.jar"), workers=workers)
             ok_m = zip_reader.download_file_range(direct_miui[0], os.path.join(target_dir, "miui-services.jar"), workers=workers)
             if ok_s and ok_m:
@@ -1054,7 +1305,8 @@ def stream_and_extract_remote_ota(ota_url, target_dir, preferred_mirror=None, wo
             print("[!] Direct JAR streaming failed - falling back to payload route.")
 
     payload_entry = zip_reader.entries.get("payload.bin")
-    if payload_entry and payload_entry["comp_size"] != payload_entry["uncomp_size"]:
+    if payload_entry and (payload_entry.get("method") != ZIP_STORED or
+                          payload_entry["comp_size"] != payload_entry["uncomp_size"]):
         print("[!] payload.bin is compressed inside the ZIP - unsupported variant.")
         return False
 
@@ -1130,12 +1382,23 @@ def stream_and_extract_remote_ota(ota_url, target_dir, preferred_mirror=None, wo
 
         if not success:
             fallback_partitions = ["product", "odm"]
+            # Separate dump dir so the primary images are not rescanned.
+            dump_dir_fb = os.path.join(WORK_DIR, "dumped_fallback")
+            shutil.rmtree(dump_dir_fb, ignore_errors=True)
+            os.makedirs(dump_dir_fb, exist_ok=True)
             print("[*] Primary partitions did not yield both JARs. Dumping secondary partitions (product, odm)...")
             cmd_fb = [payload_dumper, "-c", workers_count, "-no-verify", "-p", ",".join(fallback_partitions),
-                      "-o", dump_dir, final_payload]
+                      "-o", dump_dir_fb, final_payload]
             res_fb = subprocess.run(cmd_fb, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if res_fb.returncode == 0:
-                success = extract_jars_from_partition_images(dump_dir, target_dir, keep_temp=keep_payload)
+                success = extract_jars_from_partition_images(dump_dir_fb, target_dir, keep_temp=keep_payload)
+            else:
+                print(f"[!] payload-dumper-go (secondary partitions) failed with exit code {res_fb.returncode}:")
+                print("\n".join((res_fb.stdout or "").splitlines()[-15:]))
+            if not keep_payload:
+                shutil.rmtree(dump_dir_fb, ignore_errors=True)
+            else:
+                print(f"[*] Preserving secondary dumped partitions: {dump_dir_fb}")
 
         if not keep_payload:
             shutil.rmtree(dump_dir, ignore_errors=True)
@@ -1222,7 +1485,11 @@ def fetch_rom_jars(target_identifier, matrix, preferred_mirror=None, workers=Non
     return False
 
 def run_tests_for_fixture():
-    cmd = [os.path.join(SCRIPT_DIR, "run_ci_tests.sh")]
+    bash = shutil.which("bash")
+    if not bash:
+        print("[!] bash not found on PATH; cannot run tests/run_ci_tests.sh")
+        return False
+    cmd = [bash, os.path.join(SCRIPT_DIR, "run_ci_tests.sh")]
     res = subprocess.run(cmd, cwd=PROJECT_DIR)
     return res.returncode == 0
 
@@ -1238,7 +1505,7 @@ def main():
     parser.add_argument("--mirror", type=str, help="Force mirror (e.g. 'aliyun', 'cdnorg', 'bn', 'bigota', or full hostname)")
     parser.add_argument("-w", "--workers", type=int, default=None, help="Number of parallel range download workers (default: 12)")
     parser.add_argument("--test-mirrors", nargs="?", const="default", help="Benchmark and speed-test all known Xiaomi mirror servers")
-    parser.add_argument("--keep-payload", "--keep-temp", dest="keep_payload", action="store_true", default=bool(os.environ.get("FCM_KEEP_PAYLOAD")), help="Do not delete downloaded payload.bin or dumped partition images (for debugging/testing extraction)")
+    parser.add_argument("--keep-payload", "--keep-temp", dest="keep_payload", action="store_true", default=_env_flag("FCM_KEEP_PAYLOAD"), help="Do not delete downloaded payload.bin or dumped partition images (for debugging/testing extraction)")
     parser.add_argument("--test", action="store_true", help="Run integration tests after fetching")
 
     args = parser.parse_args()
@@ -1258,9 +1525,11 @@ def main():
         cname = args.codename or "custom_device"
         ver = args.version or "custom_version"
         target_dir = os.path.join(FIXTURES_DIR, cname, ver)
-        stream_and_extract_remote_ota(args.url, target_dir, preferred_mirror=args.mirror, workers=args.workers, keep_payload=args.keep_payload)
-        if args.test:
-            run_tests_for_fixture()
+        if not stream_and_extract_remote_ota(args.url, target_dir, preferred_mirror=args.mirror, workers=args.workers, keep_payload=args.keep_payload):
+            print("[!] Remote OTA streaming/extraction failed.")
+            sys.exit(1)
+        if args.test and not run_tests_for_fixture():
+            sys.exit(1)
         return
 
     if args.check_latest:
@@ -1289,8 +1558,8 @@ def main():
             if not fetch_rom_jars(args.fetch, matrix, preferred_mirror=args.mirror, workers=args.workers, keep_payload=args.keep_payload):
                 sys.exit(1)
 
-        if args.test:
-            run_tests_for_fixture()
+        if args.test and not run_tests_for_fixture():
+            sys.exit(1)
         return
 
     list_tracked_roms(matrix)

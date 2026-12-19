@@ -2,9 +2,12 @@ package com.hyperos.fcm.patcher.test;
 
 import android.content.ComponentName;
 import android.content.Intent;
+import android.os.Binder;
 import android.os.FileObserver;
+import android.os.SystemClock;
 import com.android.server.am.FcmWakeFilter;
 import com.android.tools.smali.dexlib2.AccessFlags;
+import com.android.tools.smali.dexlib2.DexFileFactory;
 import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.builder.BuilderInstruction;
@@ -13,11 +16,14 @@ import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.DexFile;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MethodParameter;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableExceptionHandler;
@@ -26,16 +32,20 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter;
 import com.android.tools.smali.dexlib2.immutable.ImmutableTryBlock;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction;
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10t;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11n;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction12x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21s;
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21t;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22c;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction23x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c;
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction3rc;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference;
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
 import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.hyperos.fcm.patcher.common.AlignedJarRepacker;
@@ -53,10 +63,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -124,12 +136,12 @@ public class PatcherUnitTest {
         ctor.setAccessible(true);
         Object snap = ctor.newInstance(
             mode,
-            normalizedSet(pkgs),
-            normalizedSet(fsi),
+            exactSet(pkgs),
+            exactSet(fsi),
             keepMode,
-            normalizedSet(keepPkgs),
+            exactSet(keepPkgs),
             unfoldMode,
-            normalizedSet(unfoldPkgs),
+            exactSet(unfoldPkgs),
             wakeGrace,
             groupFix,
             antiMute,
@@ -140,13 +152,14 @@ public class PatcherUnitTest {
         cfgField.set(null, snap);
     }
 
-    private static Set<String> normalizedSet(Set<String> in) {
-        Set<String> out = new HashSet<>();
-        for (String s : in) {
-            out.add(s);
-            out.add(s.toLowerCase(Locale.ROOT));
-        }
-        return Collections.unmodifiableSet(out);
+    /**
+     * Installs the given entries verbatim. The test deliberately does NOT add lower-case
+     * variants itself: Locale.ROOT folding is the production code's job (query-side in the
+     * FcmWakeFilter lookups, parse-side in syncConfigFromFile), and pre-folding here would
+     * let a lookup short-circuit on {@code set.contains(pkg)} so the folding path never runs.
+     */
+    private static Set<String> exactSet(Set<String> in) {
+        return Collections.unmodifiableSet(new HashSet<>(in));
     }
 
     private static void testFcmWakeFilter() throws Exception {
@@ -178,13 +191,30 @@ public class PatcherUnitTest {
         expectInt("MODE_ALL checkGreezeBroadcastAllow non-C2DM -> -1", -1, FcmWakeFilter.checkGreezeBroadcastAllow("android.intent.action.BOOT", "com.any.app"));
         expectTrue("MODE_ALL FSI remains strict opt-in (false when empty)", !FcmWakeFilter.shouldBypassFullScreenIntent("com.any.app"));
 
+        // Host stub contract checks: SystemClock monotonic >= 0, ComponentName null NPE, Binder default fail-closed
+        long t0 = SystemClock.elapsedRealtime();
+        long t1 = SystemClock.elapsedRealtime();
+        expectTrue("SystemClock.elapsedRealtime() is non-negative and monotonic", t0 > 0L && t1 >= t0);
+        boolean compNpe = false;
+        try {
+            new ComponentName((String) null, ".Receiver");
+        } catch (NullPointerException expected) {
+            compNpe = true;
+        }
+        expectTrue("ComponentName(null, cls) throws NullPointerException", compNpe);
+        expectTrue("Binder.getCallingUid() defaults to unprivileged UID (fail-closed)",
+            Binder.getCallingUid() != 0 && Binder.getCallingUid() != 1000 && Binder.getCallingUid() != 2000);
+
         // MODE_WHITELIST + Turkish Locale.ROOT test
+        // Store strictly lower-case entries in the snapshot (no exact uppercase key) and query with
+        // ASCII uppercase 'I' under tr_TR. The initial set.contains(pkg) MUST miss so that production
+        // pkg.toLowerCase(Locale.ROOT) runs (default Locale tr_TR would map 'I' -> U+0131 and fail).
         Locale savedLocale = Locale.getDefault();
         try {
             Locale.setDefault(new Locale("tr", "TR"));
-            Set<String> wl = new HashSet<>(Arrays.asList("com.example.chat", "com.example.INSTA"));
-            Set<String> fsi = new HashSet<>(Collections.singletonList("com.example.VOIP"));
-            Set<String> keep = new HashSet<>(Collections.singletonList("com.example.SIGNAL"));
+            Set<String> wl = new HashSet<>(Arrays.asList("com.example.chat", "com.example.insta"));
+            Set<String> fsi = new HashSet<>(Collections.singletonList("com.example.voip"));
+            Set<String> keep = new HashSet<>(Collections.singletonList("com.example.signal"));
             installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, wl, fsi,
                 FcmWakeFilter.KEEP_SELECTED, keep, true, false, true);
 
@@ -192,9 +222,10 @@ public class PatcherUnitTest {
             FcmWakeFilter.applyFlags(allowed);
             expectTrue("WHITELIST allows listed pkg", (allowed.getFlags() & FcmWakeFilter.FLAG_INCLUDE_STOPPED_PACKAGES) != 0);
 
-            Intent turkishCase = new Intent(C2DM).setPackage("com.example.insta");
+            Intent turkishCase = new Intent(C2DM).setPackage("com.example.INSTA");
             FcmWakeFilter.applyFlags(turkishCase);
-            expectTrue("WHITELIST Locale.ROOT match under tr_TR", (turkishCase.getFlags() & FcmWakeFilter.FLAG_INCLUDE_STOPPED_PACKAGES) != 0);
+            expectTrue("WHITELIST Locale.ROOT match under tr_TR (uppercase I query)",
+                (turkishCase.getFlags() & FcmWakeFilter.FLAG_INCLUDE_STOPPED_PACKAGES) != 0);
 
             Intent blocked = new Intent(C2DM).setPackage("com.example.blocked");
             FcmWakeFilter.applyFlags(blocked);
@@ -207,12 +238,14 @@ public class PatcherUnitTest {
             expectTrue("shouldAllowRunningCompatibility denied", !FcmWakeFilter.shouldAllowRunningCompatibility(new ComponentName("com.example.blocked", ".Svc")));
             expectTrue("shouldAllowRunningCompatibility null", !FcmWakeFilter.shouldAllowRunningCompatibility(null));
 
-            // FSI opt-in under tr_TR
-            expectTrue("FSI allows listed pkg under tr_TR", FcmWakeFilter.shouldBypassFullScreenIntent("com.example.voip"));
+            // FSI opt-in under tr_TR (uppercase I query forces toLowerCase(Locale.ROOT))
+            expectTrue("FSI allows listed pkg under tr_TR (uppercase I query)",
+                FcmWakeFilter.shouldBypassFullScreenIntent("com.example.VOIP"));
             expectTrue("FSI denies unlisted pkg", !FcmWakeFilter.shouldBypassFullScreenIntent("com.example.chat"));
 
-            // KEEP_NOTIF=SELECTED under tr_TR
-            expectTrue("KEEP_SELECTED keeps listed pkg under tr_TR", FcmWakeFilter.shouldKeepNotificationsOnClean("com.example.signal"));
+            // KEEP_NOTIF=SELECTED under tr_TR (uppercase I query forces toLowerCase(Locale.ROOT))
+            expectTrue("KEEP_SELECTED keeps listed pkg under tr_TR (uppercase I query)",
+                FcmWakeFilter.shouldKeepNotificationsOnClean("com.example.SIGNAL"));
             expectTrue("KEEP_SELECTED ignores unlisted pkg", !FcmWakeFilter.shouldKeepNotificationsOnClean("com.example.chat"));
             expectTrue("KEEP_SELECTED ignores null/empty", !FcmWakeFilter.shouldKeepNotificationsOnClean(""));
 
@@ -341,19 +374,20 @@ public class PatcherUnitTest {
             maxGraceAtomic.set(0L);
         }
 
-        // Phase 3: Vector 21 UNFOLD_NOTIF / UNFOLD_PKG + Locale.ROOT
+        // Phase 3: Vector 21 UNFOLD_NOTIF / UNFOLD_PKG + Locale.ROOT (uppercase I query against lower-case set)
         Locale savedLocale2 = Locale.getDefault();
         try {
             Locale.setDefault(new Locale("tr", "TR"));
             installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
                 FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
-                true, FcmWakeFilter.UNFOLD_OFF, Collections.singleton("com.example.MAIL"));
-            expectTrue("UNFOLD_OFF never unfolds", !FcmWakeFilter.shouldPreventFold("com.example.mail"));
+                true, FcmWakeFilter.UNFOLD_OFF, Collections.singleton("com.example.mail"));
+            expectTrue("UNFOLD_OFF never unfolds", !FcmWakeFilter.shouldPreventFold("com.example.MAIL"));
 
             installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
                 FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
-                true, FcmWakeFilter.UNFOLD_SELECTED, Collections.singleton("com.example.MAIL"));
-            expectTrue("UNFOLD_SELECTED matches listed pkg under tr_TR", FcmWakeFilter.shouldPreventFold("com.example.mail"));
+                true, FcmWakeFilter.UNFOLD_SELECTED, Collections.singleton("com.example.mail"));
+            expectTrue("UNFOLD_SELECTED matches listed pkg under tr_TR (uppercase I query)",
+                FcmWakeFilter.shouldPreventFold("com.example.MAIL"));
             expectTrue("UNFOLD_SELECTED ignores unlisted pkg", !FcmWakeFilter.shouldPreventFold("com.example.other"));
             expectTrue("UNFOLD_SELECTED ignores null/empty", !FcmWakeFilter.shouldPreventFold(""));
 
@@ -410,24 +444,66 @@ public class PatcherUnitTest {
         expectTrue("FileObserver triggers reload on MOVED_TO fcm_wake.conf",
             lastModField.getLong(null) != 12345L);
 
-        // DELETE_SELF and IN_IGNORED clear sFileObserver so watcher can self-heal
+        // DELETE_SELF and IN_IGNORED retire the old watcher so startConfigWatcher can self-heal.
+        // Assert against host /data/system readability so the test stays valid on both Linux/Windows
+        // hosts without /data/system and Android/device environments where /data/system exists.
+        File hostConfDir = new File("/data/system");
+        boolean hostConfDirReadable = hostConfDir.isDirectory() && hostConfDir.canRead();
         obsField.set(null, realWatcher);
+        lastModField.setLong(null, 12345L);
         realWatcher.onEvent(FileObserver.DELETE_SELF, null);
-        expectTrue("FileObserver clears sFileObserver on DELETE_SELF", obsField.get(null) == null);
+        Object afterDelObs = obsField.get(null);
+        expectTrue("FileObserver retires old watcher and reloads on DELETE_SELF",
+            afterDelObs != realWatcher
+                && (hostConfDirReadable ? afterDelObs != null : afterDelObs == null)
+                && lastModField.getLong(null) != 12345L);
+        if (afterDelObs instanceof FileObserver) {
+            ((FileObserver) afterDelObs).stopWatching();
+        }
         obsField.set(null, realWatcher);
+        lastModField.setLong(null, 12345L);
         realWatcher.onEvent(0x8000 /* IN_IGNORED */, null);
-        expectTrue("FileObserver clears sFileObserver on IN_IGNORED", obsField.get(null) == null);
+        Object afterIgnObs = obsField.get(null);
+        expectTrue("FileObserver retires old watcher and reloads on IN_IGNORED",
+            afterIgnObs != realWatcher
+                && (hostConfDirReadable ? afterIgnObs != null : afterIgnObs == null)
+                && lastModField.getLong(null) != 12345L);
+        if (afterIgnObs instanceof FileObserver) {
+            ((FileObserver) afterIgnObs).stopWatching();
+        }
 
-        // Non-forced syncConfigInternal when file already absent (sLastModified==0) preserves custom snapshot;
-        // and shouldCancelEffectsOnUpdate(false) fast-path does NOT call checkConfig()
-        installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.persist.app"), Collections.emptySet(),
-            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
-            true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
-        Object customSnap = cfgField.get(null);
-        obsField.set(null, null);
-        lastModField.setLong(null, -1L);
-        expectTrue("shouldCancelEffectsOnUpdate(false) fast-path skips checkConfig()",
-            !FcmWakeFilter.shouldCancelEffectsOnUpdate(false) && cfgField.get(null) == customSnap);
+        // Non-forced syncConfigFromFile on a guaranteed-absent temp file preserves custom snapshot
+        // when sLastModified == 0, while forced=true resets to DEFAULT; and
+        // shouldCancelEffectsOnUpdate(false) fast-path skips checkConfig() completely.
+        java.lang.reflect.Method syncFileForAbsent = FcmWakeFilter.class.getDeclaredMethod(
+            "syncConfigFromFile", File.class, boolean.class);
+        syncFileForAbsent.setAccessible(true);
+        File absentTmpDir = Files.createTempDirectory("xnf_absent_conf_").toFile();
+        try {
+            File missingConf = new File(absentTmpDir, "definitely_missing.conf");
+            installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.persist.app"), Collections.emptySet(),
+                FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+                true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+            Object customSnap = cfgField.get(null);
+            lastModField.setLong(null, 0L);
+            syncFileForAbsent.invoke(null, missingConf, false);
+            expectTrue("non-forced syncConfigFromFile when already absent (sLastModified==0) preserves custom snapshot",
+                cfgField.get(null) == customSnap);
+            syncFileForAbsent.invoke(null, missingConf, true);
+            expectTrue("forced syncConfigFromFile when file absent resets snapshot to DEFAULT",
+                cfgField.get(null) != customSnap);
+
+            installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.persist.app"), Collections.emptySet(),
+                FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+                true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+            Object customSnap2 = cfgField.get(null);
+            obsField.set(null, null);
+            lastModField.setLong(null, -1L);
+            expectTrue("shouldCancelEffectsOnUpdate(false) fast-path skips checkConfig()",
+                !FcmWakeFilter.shouldCancelEffectsOnUpdate(false) && cfgField.get(null) == customSnap2);
+        } finally {
+            deleteRecursively(absentTmpDir);
+        }
 
         // Hook null/exception safety guards across all public entry points
         installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
@@ -476,7 +552,7 @@ public class PatcherUnitTest {
             deleteRecursively(statsDir);
         }
 
-        // XNF_DUMP_STATS calling UID guard via applyFlags(Intent, int callingUid) (#152)
+        // XNF_DUMP_STATS calling UID guard + 2s STATS_DUMP_MIN_INTERVAL_MS rate-limit (#152)
         Field lastDumpField = FcmWakeFilter.class.getDeclaredField("sLastStatsDumpMs");
         lastDumpField.setAccessible(true);
         AtomicLong lastDump = (AtomicLong) lastDumpField.get(null);
@@ -495,13 +571,39 @@ public class PatcherUnitTest {
                 expectTrue("applyFlags(Intent, " + privUid + ") accepts privileged UID", lastDump.get() > 0L);
             }
 
-            // Legacy 1-arg overload still honors Binder.getCallingUid()
+            // 2s stats dump rate-limit
+            lastDump.set(0L);
+            System.setProperty("xnf.test.elapsedRealtime", "500000");
+            FcmWakeFilter.applyFlags(new Intent(FcmWakeFilter.ACTION_DUMP_STATS), 0);
+            expectTrue("first privileged stats dump records timestamp 500000", lastDump.get() == 500_000L);
+            System.setProperty("xnf.test.elapsedRealtime", "501000");
+            FcmWakeFilter.applyFlags(new Intent(FcmWakeFilter.ACTION_DUMP_STATS), 0);
+            expectTrue("stats dump within 2s interval is rate-limited", lastDump.get() == 500_000L);
+            System.setProperty("xnf.test.elapsedRealtime", "502500");
+            FcmWakeFilter.applyFlags(new Intent(FcmWakeFilter.ACTION_DUMP_STATS), 0);
+            expectTrue("stats dump after >=2s interval succeeds", lastDump.get() == 502_500L);
+
+            // Legacy 1-arg applyFlags(Intent) has no verified callingUid (!hasCallingUid):
+            // XNF_DUMP_STATS MUST fail-closed regardless of Binder.getCallingUid() (only 2-arg applyFlags(Intent, uid) may trigger dump).
+            lastDump.set(0L);
+            System.clearProperty("xnf.test.callingUid");
+            FcmWakeFilter.applyFlags(new Intent(FcmWakeFilter.ACTION_DUMP_STATS));
+            expectTrue("legacy applyFlags(Intent) rejects XNF_DUMP_STATS with default fail-closed Binder UID", lastDump.get() == 0L);
+
             lastDump.set(0L);
             System.setProperty("xnf.test.callingUid", "10123");
+            expectInt("Binder.getCallingUid() honors xnf.test.callingUid=10123", 10123, Binder.getCallingUid());
             FcmWakeFilter.applyFlags(new Intent(FcmWakeFilter.ACTION_DUMP_STATS));
             expectTrue("legacy applyFlags(Intent) ignores unprivileged Binder UID 10123", lastDump.get() == 0L);
+
+            lastDump.set(0L);
+            System.setProperty("xnf.test.callingUid", "0");
+            expectInt("Binder.getCallingUid() honors xnf.test.callingUid=0", 0, Binder.getCallingUid());
+            FcmWakeFilter.applyFlags(new Intent(FcmWakeFilter.ACTION_DUMP_STATS));
+            expectTrue("legacy applyFlags(Intent) stays fail-closed even when Binder UID is 0", lastDump.get() == 0L);
         } finally {
             System.clearProperty("xnf.test.callingUid");
+            System.clearProperty("xnf.test.elapsedRealtime");
         }
 
         // GMS MCS/GCM/C2DM keepalive + GMS CONNECTIVITY_CHANGE under restrictive empty MODE_WHITELIST:
@@ -686,11 +788,21 @@ public class PatcherUnitTest {
             maxGraceAtomic.set(0L);
         }
 
-        // clearGreezeCallee() zero-arg helper clears ThreadLocal
+        // clearGreezeCallee() zero-arg helper clears ThreadLocal + PENDING_CALLEE_TTL_MS (2000ms) expiration
         FcmWakeFilter.noteGreezeCallee("com.example.chat");
         FcmWakeFilter.clearGreezeCallee();
         expectInt("clearGreezeCallee() clears ThreadLocal so checkGreezeAllowRequest -> -1", -1,
             FcmWakeFilter.checkGreezeAllowRequest("com.google.android.gms"));
+        try {
+            System.setProperty("xnf.test.elapsedRealtime", "400000");
+            FcmWakeFilter.noteGreezeCallee("com.example.chat");
+            System.setProperty("xnf.test.elapsedRealtime", "402500");
+            expectInt("PENDING_CALLEE_TTL_MS expires stale callee after >2000ms", -1,
+                FcmWakeFilter.checkGreezeAllowRequest("com.google.android.gms"));
+        } finally {
+            System.clearProperty("xnf.test.elapsedRealtime");
+            FcmWakeFilter.clearGreezeCallee();
+        }
 
         // HIGH #5a/#5d: Multi-thread stress test on stampWakeGrace + AtomicLong sMaxWakeGraceUntil + 64-entry bound
         installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
@@ -739,9 +851,12 @@ public class PatcherUnitTest {
             maxGraceAtomic.set(0L);
         }
 
-        // HIGH #5c / MEDIUM #11: Real file I/O config parsing + transient read error preservation + recovery
+        // HIGH #5c / MEDIUM #11: Real file I/O config parsing under tr_TR (uppercase I Locale.ROOT),
+        // legacy GROUP_ALERT_FIX=1 ignored, WAKE_GRACE=0 reload cleanup, transient read error & recovery
         File confDir = Files.createTempDirectory("xnf_conf_io_").toFile();
+        Locale savedLocaleIo = Locale.getDefault();
         try {
+            Locale.setDefault(new Locale("tr", "TR"));
             java.lang.reflect.Method syncFileMethod = FcmWakeFilter.class.getDeclaredMethod(
                 "syncConfigFromFile", File.class, boolean.class);
             syncFileMethod.setAccessible(true);
@@ -753,25 +868,43 @@ public class PatcherUnitTest {
                 + "ANTI_MUTE_UPDATE=0\n"
                 + "UNTHROTTLE_ALERT=1\n"
                 + "KEEP_NOTIF=SELECTED\n"
-                + "KEEP_PKG=com.io.keep\n"
+                + "KEEP_PKG=com.io.KEEP_I\n"
                 + "UNFOLD_NOTIF=SELECTED\n"
-                + "UNFOLD_PKG=com.io.unfold\n"
-                + "FSI_PKG=com.io.fsi\n"
-                + "com.io.allowed\n";
+                + "UNFOLD_PKG=com.io.UNFOLD_I\n"
+                + "FSI_PKG=com.io.FSI_I\n"
+                + "com.io.ALLOWED_I\n";
             Files.write(realConf.toPath(), confContent.getBytes(StandardCharsets.UTF_8));
             obsField.set(null, realWatcher); // keep checkConfig() from touching /data/system
             syncFileMethod.invoke(null, realConf, true);
-            expectTrue("syncConfigFromFile loaded WHITELIST package", FcmWakeFilter.isPackageAllowed("com.io.allowed"));
+            expectTrue("syncConfigFromFile loaded WHITELIST package with Locale.ROOT under tr_TR",
+                FcmWakeFilter.isPackageAllowed("com.io.allowed_i"));
             expectTrue("syncConfigFromFile blocked unlisted package", !FcmWakeFilter.isPackageAllowed("com.io.other"));
-            expectTrue("syncConfigFromFile loaded UNTHROTTLE_ALERT=1", FcmWakeFilter.shouldBypassAlertRateLimit("com.io.allowed"));
+            expectTrue("syncConfigFromFile loaded UNTHROTTLE_ALERT=1", FcmWakeFilter.shouldBypassAlertRateLimit("com.io.allowed_i"));
             expectTrue("syncConfigFromFile loaded GROUP_ALERT_BYPASS=1", !FcmWakeFilter.shouldSuppressGrouping(true));
             expectTrue("syncConfigFromFile loaded ANTI_MUTE_UPDATE=0", FcmWakeFilter.shouldCancelEffectsOnUpdate(true));
-            expectTrue("syncConfigFromFile loaded KEEP_PKG", FcmWakeFilter.shouldKeepNotificationsOnClean("com.io.keep"));
-            expectTrue("syncConfigFromFile loaded UNFOLD_PKG", FcmWakeFilter.shouldPreventFold("com.io.unfold"));
-            expectTrue("syncConfigFromFile loaded FSI_PKG", FcmWakeFilter.shouldBypassFullScreenIntent("com.io.fsi"));
+            expectTrue("syncConfigFromFile loaded KEEP_PKG with Locale.ROOT under tr_TR",
+                FcmWakeFilter.shouldKeepNotificationsOnClean("com.io.keep_i"));
+            expectTrue("syncConfigFromFile loaded UNFOLD_PKG with Locale.ROOT under tr_TR",
+                FcmWakeFilter.shouldPreventFold("com.io.unfold_i"));
+            expectTrue("syncConfigFromFile loaded FSI_PKG with Locale.ROOT under tr_TR",
+                FcmWakeFilter.shouldBypassFullScreenIntent("com.io.fsi_i"));
 
-            // Simulate transient read error (reading a directory as file throws IOException)
+            // Stamp wake grace, then reload with WAKE_GRACE=0 + legacy GROUP_ALERT_FIX=1:
+            // WAKE_GRACE=0 must clear sWakeGraceUntil & sMaxWakeGraceUntil, and GROUP_ALERT_FIX=1 must be ignored.
+            FcmWakeFilter.applyFlags(new Intent(C2DM).setPackage("com.io.allowed_i"));
+            expectTrue("wake grace active before WAKE_GRACE=0 reload", !graceMap.isEmpty() && maxGraceAtomic.get() > 0L);
+            File legacyConf = new File(confDir, "fcm_wake_legacy.conf");
+            String legacyContent = "MODE=ALL\nWAKE_GRACE=0\nGROUP_ALERT_FIX=1\n";
+            Files.write(legacyConf.toPath(), legacyContent.getBytes(StandardCharsets.UTF_8));
+            syncFileMethod.invoke(null, legacyConf, true);
+            expectTrue("WAKE_GRACE=0 config reload clears sWakeGraceUntil and sMaxWakeGraceUntil",
+                graceMap.isEmpty() && maxGraceAtomic.get() == 0L);
+            expectTrue("legacy GROUP_ALERT_FIX=1 key is ignored (stock grouping preserved)",
+                FcmWakeFilter.shouldSuppressGrouping(true));
+
+            // Restore realConf and simulate transient read error (reading a directory throws IOException):
             // Must preserve last valid snapshot and mark sLastModified=-1 / sConsecutiveErrors>0.
+            syncFileMethod.invoke(null, realConf, true);
             Object validSnap = cfgField.get(null);
             syncFileMethod.invoke(null, confDir, true);
             expectTrue("syncConfigFromFile preserves last valid snapshot on read error", cfgField.get(null) == validSnap);
@@ -784,10 +917,11 @@ public class PatcherUnitTest {
             syncFileMethod.invoke(null, realConf, false);
             expectInt("syncConfigFromFile resets sConsecutiveErrors on recovery", 0, errField.getInt(null));
         } finally {
+            Locale.setDefault(savedLocaleIo);
             deleteRecursively(confDir);
         }
 
-        // isPackageInFilterSet must call checkConfig() and reflect updated config snapshots (incl. Locale.ROOT)
+        // isPackageInFilterSet must call checkConfig(), apply Locale.ROOT on uppercase I, and honor exponential backoff
         Field lastRetryField = FcmWakeFilter.class.getDeclaredField("sLastRetryTimestamp");
         lastRetryField.setAccessible(true);
         AtomicLong lastRetry = (AtomicLong) lastRetryField.get(null);
@@ -797,40 +931,55 @@ public class PatcherUnitTest {
         try {
             Locale.setDefault(new Locale("tr", "TR"));
             installTestSnapshot(FcmWakeFilter.MODE_WHITELIST,
-                new HashSet<>(Arrays.asList("com.stale.filter.app", "com.example.UPPER")),
+                new HashSet<>(Arrays.asList("com.stale.filter.app", "com.example.upperi")),
                 Collections.emptySet(), FcmWakeFilter.KEEP_OFF, Collections.emptySet(),
                 false, true, false, true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
             expectTrue("isPackageInFilterSet returns true for listed pkg",
                 FcmWakeFilter.isPackageInFilterSet("com.stale.filter.app"));
-            expectTrue("isPackageInFilterSet matches Locale.ROOT under tr_TR",
-                FcmWakeFilter.isPackageInFilterSet("com.example.upper"));
+            expectTrue("isPackageInFilterSet matches Locale.ROOT under tr_TR (uppercase I query)",
+                FcmWakeFilter.isPackageInFilterSet("com.example.UPPERI"));
             expectTrue("isPackageInFilterSet returns false for empty string",
                 !FcmWakeFilter.isPackageInFilterSet(""));
 
             // Updating snapshot immediately reflects added/removed packages
+            String sentinelPkg = "com.xnf.unit.sentinel.fresh.app";
             installTestSnapshot(FcmWakeFilter.MODE_WHITELIST,
-                Collections.singleton("com.fresh.filter.app"),
+                Collections.singleton(sentinelPkg),
                 Collections.emptySet(), FcmWakeFilter.KEEP_OFF, Collections.emptySet(),
                 false, true, false, true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
             expectTrue("isPackageInFilterSet sees newly added pkg in updated config",
-                FcmWakeFilter.isPackageInFilterSet("com.fresh.filter.app"));
+                FcmWakeFilter.isPackageInFilterSet(sentinelPkg));
             expectTrue("isPackageInFilterSet drops removed pkg in updated config",
                 !FcmWakeFilter.isPackageInFilterSet("com.stale.filter.app"));
 
-            // Invalidate watcher/timestamp so checkConfig() MUST run on next isPackageInFilterSet call
-            Object staleSnap = cfgField.get(null);
+            // checkConfig() exponential backoff: with sConsecutiveErrors=2, retryInterval = 5000 << 2 = 20000ms
+            Object backoffSnap = cfgField.get(null);
             obsField.set(null, null);
             lastModField.setLong(null, -1L);
-            lastRetry.set(0L);
-            consecErrsField.setInt(null, 0);
-            System.setProperty("xnf.test.elapsedRealtime", "600000");
+            lastRetry.set(600_000L);
+            consecErrsField.setInt(null, 2);
+            System.setProperty("xnf.test.elapsedRealtime", "610000"); // +10s < 20s backoff
+            expectTrue("checkConfig() respects exponential backoff (10s < 20s skips reload)",
+                FcmWakeFilter.isPackageInFilterSet(sentinelPkg)
+                    && cfgField.get(null) == backoffSnap
+                    && lastRetry.get() == 600_000L);
 
-            boolean afterReload = FcmWakeFilter.isPackageInFilterSet("com.fresh.filter.app");
-            expectTrue("isPackageInFilterSet calls checkConfig() and clears stale package on reload", !afterReload);
-            expectTrue("isPackageInFilterSet checkConfig() replaced stale ConfigSnapshot", cfgField.get(null) != staleSnap);
-            expectTrue("isPackageInFilterSet checkConfig() updated sLastModified from -1 to 0", lastModField.getLong(null) == 0L);
-            expectTrue("isPackageInFilterSet checkConfig() advanced sLastRetryTimestamp", lastRetry.get() == 600_000L);
+            // Advance past 20s backoff -> checkConfig() MUST execute and replace stale snapshot
+            System.setProperty("xnf.test.elapsedRealtime", "625000"); // +25s >= 20s backoff
+            boolean afterReload = FcmWakeFilter.isPackageInFilterSet(sentinelPkg);
+            File hostConfFile = new File(FcmWakeFilter.CONF_PATH);
+            long expectedMod = hostConfFile.exists() ? hostConfFile.lastModified() : 0L;
+            expectTrue("isPackageInFilterSet calls checkConfig() after backoff and clears stale package", !afterReload);
+            expectTrue("isPackageInFilterSet checkConfig() replaced stale ConfigSnapshot", cfgField.get(null) != backoffSnap);
+            expectTrue("isPackageInFilterSet checkConfig() updated sLastModified consistently with host",
+                lastModField.getLong(null) == expectedMod);
+            expectTrue("isPackageInFilterSet checkConfig() advanced sLastRetryTimestamp", lastRetry.get() == 625_000L);
         } finally {
+            Object maybeWatcher = obsField.get(null);
+            if (maybeWatcher instanceof FileObserver) {
+                ((FileObserver) maybeWatcher).stopWatching();
+            }
+            obsField.set(null, null);
             Locale.setDefault(savedLocale3);
             System.clearProperty("xnf.test.elapsedRealtime");
         }
@@ -1041,7 +1190,10 @@ public class PatcherUnitTest {
         expectTrue("hookShouldSkipFrequentlyVib patches 15s VibRateLimiter gate",
             patchedVib != null && methodCalls(patchedVib, "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassAlertRateLimit"));
 
-        // wrapMuteReasons: wraps both suppressAlertingDueToGrouping & isAlertRateLimited, skips resReg == pkgReg
+        // wrapMuteReasons:
+        //   (a) wraps both suppressAlertingDueToGrouping & isAlertRateLimited when resReg != pkgReg
+        //   (b) skips isAlertRateLimited when resReg == pkgReg (avoids ART VerifyError)
+        //   (c) supports 3rc (INVOKE_VIRTUAL_RANGE) & high registers >= 16 via INVOKE_STATIC_RANGE
         java.lang.reflect.Method wrapMute = Hyperos3A16CnServicesPatcher.class.getDeclaredMethod(
             "wrapMuteReasons", Method.class, String[].class);
         wrapMute.setAccessible(true);
@@ -1064,6 +1216,57 @@ public class PatcherUnitTest {
             && methodCalls(patchedMute, "Lcom/android/server/am/FcmWakeFilter;", "shouldSuppressGrouping")
             && methodCalls(patchedMute, "Lcom/android/server/am/FcmWakeFilter;", "filterAlertRateLimited"));
 
+        // (b) resReg == pkgReg (v3 overwritten by move-result v3): must skip filterAlertRateLimited while still wrapping grouping
+        Method mockMuteCollision = new ImmutableMethod(
+            "Lcom/android/server/notification/NotificationAttentionHelper;", "shouldMuteNotificationLocked",
+            Collections.emptyList(), "I", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(5, Arrays.asList(
+                new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0,
+                    new ImmutableMethodReference("Landroid/app/Notification;", "suppressAlertingDueToGrouping", Collections.emptyList(), "Z")),
+                new ImmutableInstruction11x(Opcode.MOVE_RESULT, 1),
+                new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 3, 0, 0, 0,
+                    new ImmutableMethodReference("Lcom/android/server/notification/NotificationUsageStats;", "isAlertRateLimited", Collections.singletonList("Ljava/lang/String;"), "Z")),
+                new ImmutableInstruction11x(Opcode.MOVE_RESULT, 3), // collides with pkgReg v3!
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        String[] collisionNote = new String[1];
+        Method patchedMuteCollision = (Method) wrapMute.invoke(null, mockMuteCollision, collisionNote);
+        expectTrue("wrapMuteReasons skips isAlertRateLimited when resReg == pkgReg",
+            patchedMuteCollision != null
+            && methodCalls(patchedMuteCollision, "Lcom/android/server/am/FcmWakeFilter;", "shouldSuppressGrouping")
+            && !methodCalls(patchedMuteCollision, "Lcom/android/server/am/FcmWakeFilter;", "filterAlertRateLimited"));
+
+        // (c) 3rc INVOKE_VIRTUAL_RANGE with high registers >= 16 (resReg=v17, pkgReg=v18 -> pkgReg == resReg + 1)
+        Method mockMuteRange = new ImmutableMethod(
+            "Lcom/android/server/notification/NotificationAttentionHelper;", "shouldMuteNotificationLocked",
+            Collections.emptyList(), "I", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(20, Arrays.asList(
+                new ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 16, 1,
+                    new ImmutableMethodReference("Landroid/app/Notification;", "suppressAlertingDueToGrouping", Collections.emptyList(), "Z")),
+                new ImmutableInstruction11x(Opcode.MOVE_RESULT, 16),
+                new ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 17, 2,
+                    new ImmutableMethodReference("Lcom/android/server/notification/NotificationUsageStats;", "isAlertRateLimited", Collections.singletonList("Ljava/lang/String;"), "Z")),
+                new ImmutableInstruction11x(Opcode.MOVE_RESULT, 17),
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        String[] rangeNote = new String[1];
+        Method patchedMuteRange = (Method) wrapMute.invoke(null, mockMuteRange, rangeNote);
+        boolean rangeUsedStaticRange = false;
+        if (patchedMuteRange != null && patchedMuteRange.getImplementation() != null) {
+            int staticRangeHits = 0;
+            for (Instruction ins : patchedMuteRange.getImplementation().getInstructions()) {
+                if (ins.getOpcode() == Opcode.INVOKE_STATIC_RANGE && ins instanceof ReferenceInstruction) {
+                    String refStr = ((ReferenceInstruction) ins).getReference().toString();
+                    if (refStr.contains("shouldSuppressGrouping") || refStr.contains("filterAlertRateLimited")) {
+                        staticRangeHits++;
+                    }
+                }
+            }
+            rangeUsedStaticRange = (staticRangeHits == 2);
+        }
+        expectTrue("wrapMuteReasons wraps 3rc high-register (>=16) sites using INVOKE_STATIC_RANGE",
+            patchedMuteRange != null && rangeUsedStaticRange);
+
         // V20 hookIsForceStopEnable
         java.lang.reflect.Method hookForceStop = Hyperos3A16CnMiuiServicesPatcher.class.getDeclaredMethod(
             "hookIsForceStopEnable", Method.class);
@@ -1083,7 +1286,10 @@ public class PatcherUnitTest {
         expectTrue("hookIsForceStopEnable injects shouldKeepNotificationsOnClean",
             patchedForceStop != null && methodCalls(patchedForceStop, "Lcom/android/server/am/FcmWakeFilter;", "shouldKeepNotificationsOnClean"));
 
-        // 10. HIGH #3: DexUtils.patchCheckApplicationAutoStart injects shouldAllowC2dmAutoStart & zeroes IS_INTERNATIONAL_BUILD
+        // 10. HIGH #3: DexUtils.patchCheckApplicationAutoStart:
+        //   (a) primary path injects shouldAllowC2dmAutoStart & replaces IS_INTERNATIONAL_BUILD with const 0
+        //   (b) fallback path (insufficient locals) replaces IS_INTERNATIONAL_BUILD with const 1
+        //   (c) hasC2dmAutoStartBypass path returns original method when ROM already bypasses C2DM
         Method mockAutoStart = new ImmutableMethod(
             "Lcom/android/server/am/BroadcastQueueModernStubImpl;", "checkApplicationAutoStart",
             Arrays.asList(
@@ -1108,17 +1314,82 @@ public class PatcherUnitTest {
         expectTrue("patchCheckApplicationAutoStart injects shouldAllowC2dmAutoStart",
             patchedV4 != null && methodCalls(patchedV4, "Lcom/android/server/am/FcmWakeFilter;", "shouldAllowC2dmAutoStart"));
         boolean v4StillReadsIntl = false;
+        Integer v4IntlReplacementLit = null;
         if (patchedV4 != null && patchedV4.getImplementation() != null) {
+            List<Instruction> v4Insns = new ArrayList<>();
             for (Instruction ins : patchedV4.getImplementation().getInstructions()) {
+                v4Insns.add(ins);
                 if (ins instanceof ReferenceInstruction && ((ReferenceInstruction) ins).getReference().toString().contains("IS_INTERNATIONAL_BUILD")) {
                     v4StillReadsIntl = true;
                 }
             }
+            // The original SGET_BOOLEAN v2, IS_INTERNATIONAL_BUILD was directly before final RETURN v2
+            if (v4Insns.size() >= 2) {
+                Instruction replaced = v4Insns.get(v4Insns.size() - 2);
+                if ((replaced.getOpcode() == Opcode.CONST_4 || replaced.getOpcode() == Opcode.CONST_16)
+                        && replaced instanceof OneRegisterInstruction
+                        && ((OneRegisterInstruction) replaced).getRegisterA() == 2
+                        && replaced instanceof NarrowLiteralInstruction) {
+                    v4IntlReplacementLit = ((NarrowLiteralInstruction) replaced).getNarrowLiteral();
+                }
+            }
         }
         expectTrue("patchCheckApplicationAutoStart eliminates IS_INTERNATIONAL_BUILD read", !v4StillReadsIntl);
+        expectTrue("patchCheckApplicationAutoStart zeroes IS_INTERNATIONAL_BUILD (const v2, 0) on primary path",
+            Integer.valueOf(0).equals(v4IntlReplacementLit));
 
-        // 11. MEDIUM #7 & #8: Synthetic JAR tests for V17/V18 targetReg==paramReg guard,
-        // MIUI 14 clearGreezeCallee on ownLocals==1 & try/throw, and duplicate shadowing detection
+        // (b) Fallback path: ownLocals == 1 (< 3 required for preamble) -> IS_INTERNATIONAL_BUILD replaced with const 1
+        Method mockAutoStartFallback = new ImmutableMethod(
+            "Lcom/android/server/am/BroadcastQueueModernStubImpl;", "checkApplicationAutoStart",
+            Arrays.asList(
+                new ImmutableMethodParameter("Lcom/android/server/am/BroadcastQueue;", Collections.emptySet(), "q"),
+                new ImmutableMethodParameter("Lcom/android/server/am/BroadcastRecord;", Collections.emptySet(), "r"),
+                new ImmutableMethodParameter("Landroid/content/pm/ResolveInfo;", Collections.emptySet(), "info")),
+            "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(5 /* 4 params + 1 ownLocal */, Arrays.asList(
+                new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                    new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        String[] v4FallbackNote = new String[1];
+        Method patchedV4Fallback = DexUtils.patchCheckApplicationAutoStart(mockAutoStartFallback, "BroadcastQueueModernStubImpl", v4FallbackNote);
+        Integer v4FallbackLit = null;
+        if (patchedV4Fallback != null && patchedV4Fallback.getImplementation() != null) {
+            Iterator<? extends Instruction> it = patchedV4Fallback.getImplementation().getInstructions().iterator();
+            if (it.hasNext()) {
+                Instruction first = it.next();
+                if ((first.getOpcode() == Opcode.CONST_4 || first.getOpcode() == Opcode.CONST_16)
+                        && first instanceof OneRegisterInstruction
+                        && ((OneRegisterInstruction) first).getRegisterA() == 0
+                        && first instanceof NarrowLiteralInstruction) {
+                    v4FallbackLit = ((NarrowLiteralInstruction) first).getNarrowLiteral();
+                }
+            }
+        }
+        expectTrue("patchCheckApplicationAutoStart fallback replaces IS_INTERNATIONAL_BUILD with const 1 (no filter preamble)",
+            patchedV4Fallback != null
+                && !methodCalls(patchedV4Fallback, "Lcom/android/server/am/FcmWakeFilter;", "shouldAllowC2dmAutoStart")
+                && Integer.valueOf(1).equals(v4FallbackLit));
+
+        // (c) hasC2dmAutoStartBypass: ROM already special-cases C2DM without IS_INTERNATIONAL_BUILD
+        Method mockAlreadyBypassed = new ImmutableMethod(
+            "Lcom/android/server/am/BroadcastQueueModernStubImpl;", "checkApplicationAutoStart",
+            Arrays.asList(
+                new ImmutableMethodParameter("Lcom/android/server/am/BroadcastQueue;", Collections.emptySet(), "q"),
+                new ImmutableMethodParameter("Lcom/android/server/am/BroadcastRecord;", Collections.emptySet(), "r"),
+                new ImmutableMethodParameter("Landroid/content/pm/ResolveInfo;", Collections.emptySet(), "info")),
+            "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+            new ImmutableMethodImplementation(5, Arrays.asList(
+                new ImmutableInstruction21c(Opcode.CONST_STRING, 0,
+                    new com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference(C2DM)),
+                new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+        String[] v4BypassNote = new String[1];
+        Method patchedV4Bypass = DexUtils.patchCheckApplicationAutoStart(mockAlreadyBypassed, "BroadcastQueueModernStubImpl", v4BypassNote);
+        expectTrue("patchCheckApplicationAutoStart detects already-bypassed ROM (returns original method)",
+            patchedV4Bypass == mockAlreadyBypassed && v4BypassNote[0] != null && v4BypassNote[0].contains("already bypassed"));
+
+        // 11. MEDIUM #7 & #8: Synthetic JAR tests for MIUI 14 hooks, V17/V18 guards + positive paths,
+        // writeDexWithSpill protection + 64K conservation, and writeOverflowDexes multi-DEX splitting
         File synDir = Files.createTempDirectory("xnf_syn_patch_").toFile();
         try {
             // Minimal synthetic FcmWakeFilter DEX JAR containing the methods referenced by hooks
@@ -1132,7 +1403,8 @@ public class PatcherUnitTest {
                 staticMethod("Lcom/android/server/am/FcmWakeFilter;", "checkGreezeBroadcastAllow", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "I", 2));
             File fakePatcherJar = buildDexJar(new File(synDir, "fake_patcher.jar"), entry("classes.dex", stubFilter));
 
-            // 11a. MIUI 14 isRestrictBackgroundAction with ownLocals==1 + try-block RETURN + THROW -> all exits must call clearGreezeCallee()
+            // 11a. MIUI 14 isRestrictBackgroundAction with ownLocals==1 + try-block RETURN + THROW ->
+            // noteGreezeCallee at entry, clearGreezeCallee before every exit, and isNeedAllowRequest -> checkGreezeAllowRequest
             ImmutableExceptionHandler eh = new ImmutableExceptionHandler("Ljava/lang/Throwable;", 2);
             ImmutableTryBlock tb = new ImmutableTryBlock(0, 2, Collections.singletonList(eh));
             Method miui14Bg = new ImmutableMethod(
@@ -1171,6 +1443,18 @@ public class PatcherUnitTest {
             int clearCalls = countMethodCallsInJar(miui14Dst, "Lcom/miui/server/greeze/GreezeManagerService;",
                 "isRestrictBackgroundAction", "Lcom/android/server/am/FcmWakeFilter;", "clearGreezeCallee");
             expectInt("MIUI 14 clearGreezeCallee injected before BOTH try-RETURN (ownLocals==1) and THROW", 2, clearCalls);
+            int noteCalls = countMethodCallsInJar(miui14Dst, "Lcom/miui/server/greeze/GreezeManagerService;",
+                "isRestrictBackgroundAction", "Lcom/android/server/am/FcmWakeFilter;", "noteGreezeCallee");
+            expectInt("MIUI 14 noteGreezeCallee injected at entry of isRestrictBackgroundAction", 1, noteCalls);
+            int needAllowCalls = countMethodCallsInJar(miui14Dst, "Lcom/miui/server/greeze/GreezeManagerService;",
+                "isNeedAllowRequest", "Lcom/android/server/am/FcmWakeFilter;", "checkGreezeAllowRequest");
+            expectInt("MIUI 14 checkGreezeAllowRequest injected into isNeedAllowRequest", 1, needAllowCalls);
+            int firstNotePos = firstMethodCallIndexInJar(miui14Dst, "Lcom/miui/server/greeze/GreezeManagerService;",
+                "isRestrictBackgroundAction", "Lcom/android/server/am/FcmWakeFilter;", "noteGreezeCallee");
+            int firstClearPos = firstMethodCallIndexInJar(miui14Dst, "Lcom/miui/server/greeze/GreezeManagerService;",
+                "isRestrictBackgroundAction", "Lcom/android/server/am/FcmWakeFilter;", "clearGreezeCallee");
+            expectTrue("MIUI 14 noteGreezeCallee precedes clearGreezeCallee in isRestrictBackgroundAction",
+                firstNotePos >= 0 && firstClearPos > firstNotePos);
 
             // 11b. MIUI 14 duplicate GreezeManagerService shadowing: classes.dex unpatchable, classes2.dex patchable -> MUST FAIL!
             ClassDef unpatchableGreeze = simpleClass("Lcom/miui/server/greeze/GreezeManagerService;");
@@ -1181,7 +1465,7 @@ public class PatcherUnitTest {
             PatchResult shadowRes = Miui14A13GlobalMiuiServicesPatcher.patchMiuiServicesJar(shadowedSrc, shadowedDst, synDir, fakePatcherJar);
             expectTrue("MIUI 14 rejects shadowed unpatched GreezeManagerService in classes.dex", !shadowRes.success);
 
-            // 11c. MEDIUM #7: V17/V18 must skip when targetReg == paramReg or SGET_BOOLEAN is inside a try block
+            // 11c. MEDIUM #7: V17/V18 guard (negative) tests + positive patching tests
             Method v17Collide = new ImmutableMethod(
                 "Lcom/android/server/am/ActivityManagerServiceImpl;", "checkRunningCompatibility",
                 Arrays.asList(
@@ -1195,6 +1479,7 @@ public class PatcherUnitTest {
                     new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 2,
                         new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
                     new ImmutableInstruction11x(Opcode.RETURN, 2)), null, null));
+            // Code-unit offsets: SGET_BOOLEAN (21c) occupies [0, 2); RETURN_VOID (10x) sits at code address 2.
             Method v18InTry = new ImmutableMethod(
                 "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
                 Arrays.asList(
@@ -1206,7 +1491,7 @@ public class PatcherUnitTest {
                         new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
                     new ImmutableInstruction10x(Opcode.RETURN_VOID)),
                     Collections.singletonList(new ImmutableTryBlock(0, 2, Collections.singletonList(
-                        new ImmutableExceptionHandler("Ljava/lang/Throwable;", 1)))), null));
+                        new ImmutableExceptionHandler("Ljava/lang/Throwable;", 2)))), null));
             Method h3IsAllow = new ImmutableMethod(
                 "Lcom/miui/server/greeze/GreezeManagerService;", "isAllowBroadcast",
                 Arrays.asList(
@@ -1233,14 +1518,119 @@ public class PatcherUnitTest {
             PatchResult v17v18Res = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v17v18Src, v17v18Dst, synDir, fakePatcherJar);
             expectTrue("V17 safely skips when targetReg == compReg", v17v18Res.success && !v17v18Res.v17_running_compat);
             expectTrue("V18 safely skips when SGET_BOOLEAN is inside try block", v17v18Res.success && !v17v18Res.v18_fullscreen_intent);
+            expectTrue("V17/V18 guard output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(v17v18Dst, FILTER_PREFIX, v17v18Src));
 
-            // 11d. MEDIUM #11: DexUtils.writeDexWithSpill handles >65535 methods by spilling unprotected classes
+            // 11c-pos. Positive V17 & V18 tests: safe targetReg != paramReg outside try -> hooks MUST succeed!
+            Method v17Safe = new ImmutableMethod(
+                "Lcom/android/server/am/ActivityManagerServiceImpl;", "checkRunningCompatibility",
+                Arrays.asList(
+                    new ImmutableMethodParameter("Landroid/content/ComponentName;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(6, Arrays.asList(
+                    // p0=v1(this), p1=v2(ComponentName); targetReg=v0 != compReg=v2
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method v18Safe = new ImmutableMethod(
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(5, Arrays.asList(
+                    // p0=v2(this), p1=v3(I), p2=v4(String); targetReg=v0 != pkgReg=v4
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            File v17v18PosSrc = buildDexJar(new File(synDir, "v17v18_pos.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/am/ActivityManagerServiceImpl;", v17Safe),
+                    simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18Safe)));
+            File v17v18PosDst = new File(synDir, "v17v18_pos_dst.jar");
+            PatchResult v17v18PosRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v17v18PosSrc, v17v18PosDst, synDir, fakePatcherJar);
+            expectTrue("V17 positive patch succeeds", v17v18PosRes.success && v17v18PosRes.v17_running_compat);
+            expectTrue("V18 positive patch succeeds", v17v18PosRes.success && v17v18PosRes.v18_fullscreen_intent);
+            expectTrue("V17/V18 positive output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(v17v18PosDst, FILTER_PREFIX, v17v18PosSrc));
+            expectInt("V17 positive injects shouldAllowRunningCompatibility", 1,
+                countMethodCallsInJar(v17v18PosDst, "Lcom/android/server/am/ActivityManagerServiceImpl;",
+                    "checkRunningCompatibility", "Lcom/android/server/am/FcmWakeFilter;", "shouldAllowRunningCompatibility"));
+            expectInt("V18 positive injects shouldBypassFullScreenIntent", 1,
+                countMethodCallsInJar(v17v18PosDst, "Lcom/android/server/notification/NotificationManagerServiceImpl;",
+                    "checkFullScreenIntent", "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassFullScreenIntent"));
+
+            // 11c-2. Regression for real HyperOS 4.0/4.1 checkFullScreenIntent where D8 reuses pkgReg
+            // strictly AFTER the IS_INTERNATIONAL_BUILD site (must PASS), vs a loop back-edge or prefix
+            // write reaching the site (must SKIP).
+            Method v18PostReuse = new ImmutableMethod(
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(5, Arrays.asList(
+                    // p0=v2(this), p1=v3(I), p2=v4(String); sget at idx 0, then D8 reuses v4 at idx 1
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction21c(Opcode.CONST_STRING, 4,
+                        new ImmutableStringReference("MIUILOG- Permission Denied")),
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            File v18ReuseSrc = buildDexJar(new File(synDir, "v18_reuse.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18PostReuse)));
+            File v18ReuseDst = new File(synDir, "v18_reuse_dst.jar");
+            PatchResult v18ReuseRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18ReuseSrc, v18ReuseDst, synDir, fakePatcherJar);
+            expectTrue("V18 patches cleanly when D8 reuses pkgReg strictly after IS_INTERNATIONAL_BUILD site",
+                v18ReuseRes.success && v18ReuseRes.v18_fullscreen_intent);
+            expectTrue("V18 post-site reuse output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(v18ReuseDst, FILTER_PREFIX, v18ReuseSrc));
+
+            // Back-edge loop clobbering pkgReg and jumping back to idx 0 MUST be rejected
+            Method v18LoopClobber = new ImmutableMethod(
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(5, Arrays.asList(
+                    // code unit 0 (len 2): sget-boolean v0, Build.IS_INTERNATIONAL_BUILD
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    // code unit 2 (len 2): if-nez v0, +4 (offset to code unit 6 = return-void)
+                    new ImmutableInstruction21t(Opcode.IF_NEZ, 0, 4),
+                    // code unit 4 (len 1): const/4 v4, 0 (clobbers pkgReg!)
+                    new ImmutableInstruction11n(Opcode.CONST_4, 4, 0),
+                    // code unit 5 (len 1): goto -5 (back-edge to code unit 0!)
+                    new ImmutableInstruction10t(Opcode.GOTO, -5),
+                    // code unit 6 (len 1): return-void
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            File v18LoopSrc = buildDexJar(new File(synDir, "v18_loop.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18LoopClobber)));
+            File v18LoopDst = new File(synDir, "v18_loop_dst.jar");
+            PatchResult v18LoopRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18LoopSrc, v18LoopDst, synDir, fakePatcherJar);
+            expectTrue("V18 skips site when backward loop clobbers pkgReg and jumps back to site",
+                v18LoopRes.success && !v18LoopRes.v18_fullscreen_intent);
+
+            // 11d. MEDIUM #11: DexUtils.writeDexWithSpill + DexUtils.writeOverflowDexes
+            // Place KeepMe AT THE TAIL (index 70) right in the spill path so writeDexWithSpill MUST invoke
+            // isProtected on it (a `t -> false` mutation spills KeepMe immediately and FAILS this test).
             List<ClassDef> overflowClasses = new ArrayList<>();
-            overflowClasses.add(simpleClass("Lcom/protected/KeepMe;", staticVoidMethod("Lcom/protected/KeepMe;", "keep", 1,
-                Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID)))));
+            Set<String> allExpectedTypes = new HashSet<>();
             // Create 70 classes x 1000 methods = 70,000 methods (> 65,535 Dalvik 16-bit limit)
             for (int ci = 0; ci < 70; ci++) {
                 String cType = "Lcom/spill/Bulk" + ci + ";";
+                allExpectedTypes.add(cType);
                 List<Method> ms = new ArrayList<>(1000);
                 for (int mi = 0; mi < 1000; mi++) {
                     ms.add(staticVoidMethod(cType, "m" + mi, 1,
@@ -1249,18 +1639,100 @@ public class PatcherUnitTest {
                 overflowClasses.add(new ImmutableClassDef(cType, AccessFlags.PUBLIC.getValue(), "Ljava/lang/Object;",
                     Collections.emptyList(), null, Collections.emptySet(), Collections.emptyList(), ms));
             }
+            allExpectedTypes.add("Lcom/protected/KeepMe;");
+            overflowClasses.add(simpleClass("Lcom/protected/KeepMe;", staticVoidMethod("Lcom/protected/KeepMe;", "keep", 1,
+                Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID)))));
+
             List<ClassDef> spilled = new ArrayList<>();
+            AtomicBoolean keepMeChecked = new AtomicBoolean(false);
             byte[] primaryBytes = DexUtils.writeDexWithSpill(
                 synDir, "spill_test_", "classes.dex", "classes2.dex",
                 overflowClasses, spilled, Opcodes.getDefault(),
-                t -> "Lcom/protected/KeepMe;".equals(t));
-            expectTrue("writeDexWithSpill succeeds on 70K-method overflow DEX", primaryBytes != null && primaryBytes.length > 0);
+                t -> {
+                    if ("Lcom/protected/KeepMe;".equals(t)) {
+                        keepMeChecked.set(true);
+                        return true;
+                    }
+                    return false;
+                });
+            expectTrue("writeDexWithSpill succeeds on 70K-method overflow DEX", primaryBytes != null && primaryBytes.length >= 96);
+            expectTrue("writeDexWithSpill invoked isProtected on tail KeepMe class", keepMeChecked.get());
             expectTrue("writeDexWithSpill spilled unprotected tail classes", !spilled.isEmpty());
-            boolean keptProtected = false;
-            for (ClassDef c : overflowClasses) {
-                if ("Lcom/protected/KeepMe;".equals(c.getType())) keptProtected = true;
+            expectTrue("writeDexWithSpill primary DEX tables stay within 64K limit",
+                dexTablesWithin64K(primaryBytes));
+
+            File tmpPrimaryDex = new File(synDir, "verify_primary.dex");
+            Files.write(tmpPrimaryDex.toPath(), primaryBytes);
+            DexBackedDexFile parsedPrimary = DexFileFactory.loadDexFile(tmpPrimaryDex, Opcodes.getDefault());
+            Set<String> primaryTypes = new HashSet<>();
+            for (ClassDef cd : parsedPrimary.getClasses()) {
+                primaryTypes.add(cd.getType());
             }
-            expectTrue("writeDexWithSpill preserved protected class in primary DEX", keptProtected);
+            Set<String> spilledTypes = new HashSet<>();
+            for (ClassDef cd : spilled) {
+                spilledTypes.add(cd.getType());
+            }
+            expectTrue("writeDexWithSpill preserved protected tail class in primary DEX",
+                primaryTypes.contains("Lcom/protected/KeepMe;") && !spilledTypes.contains("Lcom/protected/KeepMe;"));
+            Set<String> unionTypes = new HashSet<>(primaryTypes);
+            unionTypes.addAll(spilledTypes);
+            expectInt("writeDexWithSpill conserves exact total class count (71)", 71,
+                primaryTypes.size() + spilledTypes.size());
+            expectTrue("writeDexWithSpill primary and spilled sets are disjoint and cover all 71 classes",
+                unionTypes.equals(allExpectedTypes));
+
+            // Verify DexUtils.writeOverflowDexes handles >64K pending classes by synthesizing multiple valid overflow DEXs
+            List<ClassDef> largeOverflowPending = new ArrayList<>();
+            Set<String> expectedOvfTypes = new HashSet<>();
+            for (int ci = 0; ci < 70; ci++) {
+                String cType = "Lcom/ovf/Chunk" + ci + ";";
+                expectedOvfTypes.add(cType);
+                List<Method> ms = new ArrayList<>(1000);
+                for (int mi = 0; mi < 1000; mi++) {
+                    ms.add(staticVoidMethod(cType, "o" + mi, 1,
+                        Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID))));
+                }
+                largeOverflowPending.add(new ImmutableClassDef(cType, AccessFlags.PUBLIC.getValue(), "Ljava/lang/Object;",
+                    Collections.emptyList(), null, Collections.emptySet(), Collections.emptyList(), ms));
+            }
+            expectedOvfTypes.add("Lcom/ovf/ProtectedTail;");
+            largeOverflowPending.add(simpleClass("Lcom/ovf/ProtectedTail;", staticVoidMethod("Lcom/ovf/ProtectedTail;", "pin", 1,
+                Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID)))));
+
+            Map<String, byte[]> ovfMap = new LinkedHashMap<>();
+            DexUtils.writeOverflowDexes(
+                synDir, "ovf_test_", Collections.singletonList("classes.dex"),
+                ovfMap, largeOverflowPending, "classes2.dex", Opcodes.getDefault(),
+                t -> "Lcom/ovf/ProtectedTail;".equals(t));
+            expectTrue("writeOverflowDexes drained pendingClasses", largeOverflowPending.isEmpty());
+            expectTrue("writeOverflowDexes split 70K+ pending classes across >=2 overflow DEXs",
+                ovfMap.size() >= 2 && ovfMap.containsKey("classes2.dex") && ovfMap.containsKey("classes3.dex"));
+            Set<String> ovfCollected = new HashSet<>();
+            boolean allOvfUnder64K = true;
+            boolean ovfHadDuplicate = false;
+            boolean tailKeptInFirstOvf = false;
+            for (Map.Entry<String, byte[]> oe : ovfMap.entrySet()) {
+                byte[] ob = oe.getValue();
+                if (!dexTablesWithin64K(ob)) {
+                    allOvfUnder64K = false;
+                }
+                File f = new File(synDir, "verify_" + oe.getKey());
+                Files.write(f.toPath(), ob);
+                DexBackedDexFile odf = DexFileFactory.loadDexFile(f, Opcodes.getDefault());
+                for (ClassDef cd : odf.getClasses()) {
+                    if (!ovfCollected.add(cd.getType())) {
+                        ovfHadDuplicate = true;
+                    }
+                    if ("classes2.dex".equals(oe.getKey()) && "Lcom/ovf/ProtectedTail;".equals(cd.getType())) {
+                        tailKeptInFirstOvf = true;
+                    }
+                }
+            }
+            expectTrue("writeOverflowDexes keeps every synthesized DEX within 64K limits", allOvfUnder64K);
+            expectTrue("writeOverflowDexes preserves all 71 classes without loss or duplication",
+                !ovfHadDuplicate && ovfCollected.equals(expectedOvfTypes));
+            expectTrue("writeOverflowDexes kept protected tail class in first overflow DEX (classes2.dex)",
+                tailKeptInFirstOvf);
         } finally {
             deleteRecursively(synDir);
         }
@@ -1310,6 +1782,43 @@ public class PatcherUnitTest {
         return count;
     }
 
+    private static int firstMethodCallIndexInJar(File jar, String clsType, String methodName, String callCls, String callName) throws Exception {
+        com.android.tools.smali.dexlib2.iface.MultiDexContainer<? extends com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile> c =
+            com.android.tools.smali.dexlib2.DexFileFactory.loadDexContainer(jar, null);
+        for (String en : c.getDexEntryNames()) {
+            for (ClassDef cd : c.getEntry(en).getDexFile().getClasses()) {
+                if (!clsType.equals(cd.getType())) continue;
+                for (Method m : cd.getMethods()) {
+                    if (!methodName.equals(m.getName()) || m.getImplementation() == null) continue;
+                    int idx = 0;
+                    for (Instruction ins : m.getImplementation().getInstructions()) {
+                        if (ins instanceof ReferenceInstruction) {
+                            Object ref = ((ReferenceInstruction) ins).getReference();
+                            if (ref instanceof com.android.tools.smali.dexlib2.iface.reference.MethodReference) {
+                                com.android.tools.smali.dexlib2.iface.reference.MethodReference mr =
+                                    (com.android.tools.smali.dexlib2.iface.reference.MethodReference) ref;
+                                if (callCls.equals(mr.getDefiningClass()) && callName.equals(mr.getName())) {
+                                    return idx;
+                                }
+                            }
+                        }
+                        idx++;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static boolean dexTablesWithin64K(byte[] dex) {
+        if (dex == null || dex.length < 96) return false;
+        long typeIds = readU32(dex, 64);
+        long protoIds = readU32(dex, 72);
+        long fieldIds = readU32(dex, 80);
+        long methodIds = readU32(dex, 88);
+        return typeIds <= 65535L && protoIds <= 65535L && fieldIds <= 65535L && methodIds <= 65535L;
+    }
+
     private static Method staticMethod(String defClass, String name, List<String> paramTypes, String retType, int regs) {
         List<MethodParameter> params = new ArrayList<>();
         for (String pt : paramTypes) {
@@ -1354,7 +1863,7 @@ public class PatcherUnitTest {
                     case 5: dis.readLong(); i++; break;
                     case 6: dis.readDouble(); i++; break;
                     case 7: case 8: case 16: case 19: case 20: cp[i] = dis.readUnsignedShort(); break;
-                    case 9: case 10: case 11: case 12: case 18:
+                    case 9: case 10: case 11: case 12: case 17: case 18:
                         cp[i] = new int[] { dis.readUnsignedShort(), dis.readUnsignedShort() }; break;
                     case 15: dis.readUnsignedByte(); dis.readUnsignedShort(); break;
                     default: return -1;
@@ -1389,28 +1898,90 @@ public class PatcherUnitTest {
                         int codeLen = cd.readInt();
                         byte[] code = new byte[codeLen];
                         cd.readFully(code);
-                        for (int pc = 0; pc + 2 < code.length; pc++) {
+                        int pc = 0;
+                        while (pc < code.length) {
                             int op = code[pc] & 0xFF;
-                            if (op == 0x11) { // sipush
-                                int val = ((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF);
+                            int step = jvmInsnLength(code, pc);
+                            if (step <= 0 || pc + step > code.length) {
+                                break;
+                            }
+                            Integer pushed = null;
+                            if (op == 0x10) { // bipush
+                                pushed = Integer.valueOf((byte) code[pc + 1]);
+                            } else if (op == 0x11) { // sipush
+                                pushed = Integer.valueOf((short) (((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF)));
+                            } else if (op == 0x12) { // ldc
+                                Object c = cp[code[pc + 1] & 0xFF];
+                                if (c instanceof Integer) pushed = (Integer) c;
+                            } else if (op == 0x13) { // ldc_w
+                                int idx = ((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF);
+                                Object c = idx < cp.length ? cp[idx] : null;
+                                if (c instanceof Integer) pushed = (Integer) c;
+                            }
+                            if (pushed != null) {
+                                int val = pushed.intValue();
                                 if ((val & FileObserver.CLOSE_WRITE) != 0 && (val & FileObserver.DELETE_SELF) != 0) {
                                     return val;
                                 }
-                            } else if (op == 0x12 && pc + 1 < code.length) { // ldc
-                                Object c = cp[code[pc + 1] & 0xFF];
-                                if (c instanceof Integer) {
-                                    int val = ((Integer) c).intValue();
-                                    if ((val & FileObserver.CLOSE_WRITE) != 0 && (val & FileObserver.DELETE_SELF) != 0) {
-                                        return val;
-                                    }
-                                }
                             }
+                            pc += step;
                         }
                     }
                 }
             }
         }
         return -1;
+    }
+
+    private static int readBe32(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+            | ((b[off + 1] & 0xFF) << 16)
+            | ((b[off + 2] & 0xFF) << 8)
+            | (b[off + 3] & 0xFF);
+    }
+
+    /** Returns JVM bytecode instruction length in bytes at {@code pc}, respecting variable-length opcodes. */
+    private static int jvmInsnLength(byte[] code, int pc) {
+        int op = code[pc] & 0xFF;
+        if (op == 0xC4) { // wide
+            if (pc + 1 >= code.length) return -1;
+            return (code[pc + 1] & 0xFF) == 0x84 ? 6 : 4;
+        }
+        if (op == 0xAA) { // tableswitch
+            int p = pc + 1 + ((4 - ((pc + 1) % 4)) % 4);
+            if (p + 12 > code.length) return -1;
+            int low = readBe32(code, p + 4);
+            int high = readBe32(code, p + 8);
+            if (high < low) return -1;
+            return (p + 12 + (high - low + 1) * 4) - pc;
+        }
+        if (op == 0xAB) { // lookupswitch
+            int p = pc + 1 + ((4 - ((pc + 1) % 4)) % 4);
+            if (p + 8 > code.length) return -1;
+            int npairs = readBe32(code, p + 4);
+            if (npairs < 0) return -1;
+            return (p + 8 + npairs * 8) - pc;
+        }
+        switch (op) {
+            case 0x10: case 0x12:
+            case 0x15: case 0x16: case 0x17: case 0x18: case 0x19:
+            case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A:
+            case 0xA9: case 0xBC:
+                return 2;
+            case 0x11: case 0x13: case 0x14: case 0x84:
+            case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E:
+            case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4:
+            case 0xA5: case 0xA6: case 0xA7: case 0xA8:
+            case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7: case 0xB8:
+            case 0xBB: case 0xBD: case 0xC0: case 0xC1: case 0xC6: case 0xC7:
+                return 3;
+            case 0xC5:
+                return 4;
+            case 0xB9: case 0xBA: case 0xC8: case 0xC9:
+                return 5;
+            default:
+                return 1;
+        }
     }
 
     private static void testLinkageVerifier() throws Exception {
@@ -1523,23 +2094,35 @@ public class PatcherUnitTest {
         System.out.println("-- AlignedJarRepacker --");
         File tmpDir = Files.createTempDirectory("xnf_repack_test").toFile();
         try {
+            byte[] manifestOrig = "Manifest-Version: 1.0\nCreated-By: XNotifyFixTest\n".getBytes(StandardCharsets.UTF_8);
+            byte[] oddResOrig   = "12345".getBytes(StandardCharsets.UTF_8);
+            byte[] storedResOrig = "stored-non-dex-resource-payload-789".getBytes(StandardCharsets.UTF_8);
             byte[] dex1Orig = "orig-dex-1-payload-bytes".getBytes(StandardCharsets.UTF_8);
-            byte[] dex2Orig = "orig-dex-2-unmodified-bytes-123".getBytes(StandardCharsets.UTF_8);
+            byte[] dex2Orig = "orig-dex-2-unmodified-deflated-123".getBytes(StandardCharsets.UTF_8);
+            byte[] dex4Orig = "orig-dex-4-unmodified-stored-stream-payload-456".getBytes(StandardCharsets.UTF_8);
             byte[] dex1New  = "patched-dex-1-replacement-payload-abcdef".getBytes(StandardCharsets.UTF_8);
             byte[] dex3New  = "synthesized-classes3-dex-payload-xyz".getBytes(StandardCharsets.UTF_8);
 
-            // Create a deliberately DEFLATED / unaligned source JAR with odd-length non-DEX entries
+            // Mix DEFLATED and STORED entries (both DEX and non-DEX) so every repackJar branch runs:
+            //   1. replaced DEX (classes.dex)
+            //   2. DEFLATED -> STORED unmodified secondary DEX (classes2.dex)
+            //   3. STORED -> STORED unmodified secondary DEX stream path (classes4.dex)
+            //   4. DEFLATED non-DEX (META-INF/MANIFEST.MF, res/a.txt)
+            //   5. STORED non-DEX (res/stored.bin)
+            //   6. newly synthesized DEX (classes3.dex)
             File srcJar = new File(tmpDir, "src.jar");
             try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(srcJar))) {
                 ZipEntry manifest = new ZipEntry("META-INF/MANIFEST.MF");
                 zos.putNextEntry(manifest);
-                zos.write("Manifest-Version: 1.0\nCreated-By: XNotifyFixTest\n".getBytes(StandardCharsets.UTF_8));
+                zos.write(manifestOrig);
                 zos.closeEntry();
 
                 ZipEntry odd = new ZipEntry("res/a.txt");
                 zos.putNextEntry(odd);
-                zos.write("12345".getBytes(StandardCharsets.UTF_8));
+                zos.write(oddResOrig);
                 zos.closeEntry();
+
+                writeStoredZipEntry(zos, "res/stored.bin", storedResOrig);
 
                 ZipEntry d1 = new ZipEntry("classes.dex");
                 zos.putNextEntry(d1);
@@ -1550,6 +2133,8 @@ public class PatcherUnitTest {
                 zos.putNextEntry(d2);
                 zos.write(dex2Orig);
                 zos.closeEntry();
+
+                writeStoredZipEntry(zos, "classes4.dex", dex4Orig);
             }
 
             Map<String, byte[]> replacements = new LinkedHashMap<>();
@@ -1562,6 +2147,8 @@ public class PatcherUnitTest {
             // Inspect ZIP via Central Directory -> Local File Header for STORED + 4-byte alignment
             // (DEFLATED entries written by ZipOutputStream use Data Descriptors where LFH compSize=0)
             Set<String> checkedDexes = new HashSet<>();
+            int storedResMethod = -1;
+            int manifestMethod = -1;
             try (RandomAccessFile raf = new RandomAccessFile(dstJar, "r")) {
                 long len = raf.length();
                 long scanStart = Math.max(0, len - 65558);
@@ -1600,23 +2187,46 @@ public class PatcherUnitTest {
                             long dataOffset = lfhOffset + 30 + lfhNameLen + lfhExtraLen;
                             expectInt(name + " is STORED", 0, method);
                             expectInt(name + " is 4-byte aligned (offset " + dataOffset + ")", 0, (int) (dataOffset % 4));
+                        } else if ("res/stored.bin".equals(name)) {
+                            storedResMethod = method;
+                        } else if ("META-INF/MANIFEST.MF".equals(name)) {
+                            manifestMethod = method;
                         }
                         p += 46 + nameLen + extraLen + commentLen;
                     }
                 }
             }
 
-            expectTrue("repacked JAR contains all 3 DEX entries",
-                checkedDexes.equals(new HashSet<>(Arrays.asList("classes.dex", "classes2.dex", "classes3.dex"))));
+            expectTrue("repacked JAR contains all 4 DEX entries",
+                checkedDexes.equals(new HashSet<>(Arrays.asList("classes.dex", "classes2.dex", "classes3.dex", "classes4.dex"))));
+            expectInt("STORED non-DEX entry res/stored.bin remains STORED", ZipEntry.STORED, storedResMethod);
+            expectInt("DEFLATED non-DEX entry META-INF/MANIFEST.MF remains DEFLATED", ZipEntry.DEFLATED, manifestMethod);
 
             try (ZipFile zf = new ZipFile(dstJar)) {
                 expectTrue("classes.dex content replaced", Arrays.equals(dex1New, readAll(zf, "classes.dex")));
-                expectTrue("classes2.dex content preserved", Arrays.equals(dex2Orig, readAll(zf, "classes2.dex")));
+                expectTrue("classes2.dex (DEFLATED->STORED) content preserved", Arrays.equals(dex2Orig, readAll(zf, "classes2.dex")));
                 expectTrue("classes3.dex content synthesized", Arrays.equals(dex3New, readAll(zf, "classes3.dex")));
+                expectTrue("classes4.dex (STORED->STORED stream) content preserved", Arrays.equals(dex4Orig, readAll(zf, "classes4.dex")));
+                expectTrue("META-INF/MANIFEST.MF content preserved", Arrays.equals(manifestOrig, readAll(zf, "META-INF/MANIFEST.MF")));
+                expectTrue("res/a.txt content preserved", Arrays.equals(oddResOrig, readAll(zf, "res/a.txt")));
+                expectTrue("res/stored.bin (STORED non-DEX) content preserved", Arrays.equals(storedResOrig, readAll(zf, "res/stored.bin")));
             }
         } finally {
             deleteRecursively(tmpDir);
         }
+    }
+
+    private static void writeStoredZipEntry(ZipOutputStream zos, String name, byte[] data) throws IOException {
+        CRC32 crc = new CRC32();
+        crc.update(data);
+        ZipEntry e = new ZipEntry(name);
+        e.setMethod(ZipEntry.STORED);
+        e.setSize(data.length);
+        e.setCompressedSize(data.length);
+        e.setCrc(crc.getValue());
+        zos.putNextEntry(e);
+        zos.write(data);
+        zos.closeEntry();
     }
 
     private static int readU16(byte[] b, int off) {

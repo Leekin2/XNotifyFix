@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>XNotifyFix</title>
     <script>
         (function() {
@@ -34,21 +34,21 @@
 </head>
 <body>
 
-<div class="toast" id="toast">Saved Successfully</div>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <!-- Import / Export Modal -->
-<div class="modal-overlay" id="ioModal" onclick="closeModal(event)">
+<div class="modal-overlay" id="ioModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalHelpText" onclick="closeModal(event)">
     <div class="modal-box" onclick="event.stopPropagation()">
         <div class="modal-header">
             <div class="modal-title" id="modalTitle" data-i18n="modal.title.io">Preset Import / Export</div>
             <button class="modal-close" type="button" onclick="closeModal()" aria-label="Close" data-i18n-aria="a11y.close">
-                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
+                <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
             </button>
         </div>
         <p class="modal-hint" id="modalHelp">
-            <span id="modalHelpText" data-i18n="modal.help.import">Tap inside to paste or type package names (separated by newlines or commas):</span>
+            <span id="modalHelpText" data-i18n="modal.help.import">Tap below, long-press to Paste, or type packages (separated by newlines or commas):</span>
         </p>
-        <textarea class="modal-textarea" id="modalTextarea" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp"></textarea>
+        <textarea class="modal-textarea" id="modalTextarea" aria-labelledby="modalTitle modalHelpText" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp"></textarea>
         <div class="modal-actions">
             <button class="btn" id="modalClearBtn" type="button" onclick="onModalSecondaryAction()" data-i18n="modal.clear">Clear Box</button>
             <button class="btn btn-primary" id="modalApplyBtn" type="button" onclick="applyModalAction()" data-i18n="modal.apply">Apply to List</button>
@@ -57,17 +57,17 @@
 </div>
 
 <!-- Diagnostics, Live Telemetry & Log Viewer Modal -->
-<div class="modal-overlay" id="diagModal" onclick="closeDiagModal(event)">
+<div class="modal-overlay" id="diagModal" role="dialog" aria-modal="true" aria-labelledby="diagModalTitle" onclick="closeDiagModal(event)">
     <div class="modal-box diag-modal-box" onclick="event.stopPropagation()">
         <div class="modal-header">
             <div class="modal-title-row">
                 <span class="modal-title-icon">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-1 10h-3.2l-1.5 4.5c-.15.45-.78.48-.97.04L9.7 10.7 8.4 13H6c-.55 0-1-.45-1-1s.45-1 1-1h1.78l1.62-2.85c.2-.36.74-.32.89.07l2.22 5.91 1.07-3.2c.13-.39.5-.65.91-.65H18c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-1 10h-3.2l-1.5 4.5c-.15.45-.78.48-.97.04L9.7 10.7 8.4 13H6c-.55 0-1-.45-1-1s.45-1 1-1h1.78l1.62-2.85c.2-.36.74-.32.89.07l2.22 5.91 1.07-3.2c.13-.39.5-.65.91-.65H18c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>
                 </span>
-                <span class="modal-title" data-i18n="diag.title" data-strip-emoji="1">Diagnostics &amp; Logs</span>
+                <span class="modal-title" id="diagModalTitle" data-i18n="diag.title" data-strip-emoji="1">Diagnostics &amp; Logs</span>
             </div>
             <button class="modal-close" type="button" onclick="closeDiagModal()" aria-label="Close" data-i18n-aria="a11y.close">
-                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
+                <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M18.3 5.71a1 1 0 0 0-1.41 0L12 10.59 7.11 5.7A1 1 0 0 0 5.7 7.11L10.59 12 5.7 16.89a1 1 0 1 0 1.41 1.41L12 13.41l4.89 4.89a1 1 0 0 0 1.41-1.41L13.41 12l4.89-4.89a1 1 0 0 0 0-1.4z"/></svg>
             </button>
         </div>
         <div class="diag-body">
@@ -88,7 +88,7 @@
                 <div class="diag-push-row">
                     <select class="diag-select" id="pushTestSelect" aria-label="Target app" data-i18n-aria="a11y.targetApp"></select>
                     <button class="btn btn-primary btn-compact" id="btnRunPushTest" type="button" onclick="runPushTest()">
-                        <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66l.1-.16C8.55 10.8 10.58 7.26 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C14.37 15.1 12.22 18.87 11 21z"/></svg>
+                        <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66l.1-.16C8.55 10.8 10.58 7.26 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C14.37 15.1 12.22 18.87 11 21z"/></svg>
                         <span data-i18n="diag.push.run" data-strip-emoji="1">Test Push</span>
                     </button>
                 </div>
@@ -102,7 +102,7 @@
         <div class="modal-actions" style="margin-top: 12px;">
             <button class="btn" type="button" onclick="loadDiagnostics()" data-i18n="rom.refresh">Refresh</button>
             <button class="btn btn-primary" type="button" onclick="copyDiagnosticReport()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
                 <span data-i18n="diag.copy" data-strip-emoji="1">Copy Report</span>
             </button>
         </div>
@@ -119,8 +119,8 @@
             </div>
             <div class="header-controls">
                 <button class="theme-btn" id="themeToggleBtn" type="button" onclick="toggleTheme()" aria-label="Toggle theme" title="Theme" data-i18n-aria="a11y.toggleTheme" data-i18n-title="a11y.theme">
-                    <svg class="icon-sun" viewBox="0 0 24 24" fill="currentColor"><path d="M6.76 4.84l-1.8-1.79-1.41 1.41 1.79 1.79 1.42-1.41zM4 10.5H1v2h3v-2zm9-9.95h-2V3.5h2V.55zm7.45 3.91l-1.41-1.41-1.79 1.79 1.41 1.41 1.79-1.79zm-3.21 13.7l1.79 1.8 1.41-1.41-1.8-1.79-1.4 1.4zM20 10.5v2h3v-2h-3zm-8-5c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm-1 16.95h2V19.5h-2v2.95zm-7.45-3.91l1.41 1.41 1.79-1.8-1.41-1.41-1.79 1.8z"/></svg>
-                    <svg class="icon-moon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
+                    <svg aria-hidden="true" focusable="false" class="icon-sun" viewBox="0 0 24 24" fill="currentColor"><path d="M6.76 4.84l-1.8-1.79-1.41 1.41 1.79 1.79 1.42-1.41zM4 10.5H1v2h3v-2zm9-9.95h-2V3.5h2V.55zm7.45 3.91l-1.41-1.41-1.79 1.79 1.41 1.41 1.79-1.79zm-3.21 13.7l1.79 1.8 1.41-1.41-1.8-1.79-1.4 1.4zM20 10.5v2h3v-2h-3zm-8-5c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm-1 16.95h2V19.5h-2v2.95zm-7.45-3.91l1.41 1.41 1.79-1.8-1.41-1.41-1.79 1.8z"/></svg>
+                    <svg aria-hidden="true" focusable="false" class="icon-moon" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
                 </button>
                 <div class="lang-switch">
                     <select class="lang-select" id="langSelect" aria-label="Language" data-i18n-aria="a11y.language" onchange="setLang(this.value)">
@@ -133,7 +133,7 @@
                         <option value="pt">Português</option>
                         <option value="ja">日本語</option>
                     </select>
-                    <svg class="lang-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
+                    <svg aria-hidden="true" focusable="false" class="lang-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
                 </div>
             </div>
         </div>
@@ -144,7 +144,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-blue">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.06 13.54L7.4 12l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41-5.64 5.66z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.06 13.54L7.4 12l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41-5.64 5.66z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="rom.title">Framework Patch</span>
             </div>
@@ -161,27 +161,27 @@
 
         <div class="btn-grid-2" id="romActions" style="margin-top: 12px;">
             <button class="btn btn-primary" id="btnRepatch" type="button" onclick="runRepatch()" disabled>
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
                 <span data-i18n="rom.repatch">Re-patch now</span>
             </button>
             <button class="btn" type="button" onclick="refreshRomStatus(true)">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
                 <span data-i18n="rom.refresh">Refresh</span>
             </button>
         </div>
 
         <button class="btn btn-accent btn-full" id="btnDiagnostics" type="button" onclick="openDiagnosticsModal()" style="margin-top: 8px;">
-            <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-1 10h-3.2l-1.5 4.5c-.15.45-.78.48-.97.04L9.7 10.7 8.4 13H6c-.55 0-1-.45-1-1s.45-1 1-1h1.78l1.62-2.85c.2-.36.74-.32.89.07l2.22 5.91 1.07-3.2c.13-.39.5-.65.91-.65H18c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>
+            <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-1 10h-3.2l-1.5 4.5c-.15.45-.78.48-.97.04L9.7 10.7 8.4 13H6c-.55 0-1-.45-1-1s.45-1 1-1h1.78l1.62-2.85c.2-.36.74-.32.89.07l2.22 5.91 1.07-3.2c.13-.39.5-.65.91-.65H18c.55 0 1 .45 1 1s-.45 1-1 1z"/></svg>
             <span data-i18n="rom.diagnostics" data-strip-emoji="1">Diagnostics &amp; Logs</span>
         </button>
 
         <div class="btn-grid-2" style="margin-top: 8px;">
             <button class="btn" id="btnBackupProfile" type="button" onclick="exportFullProfile()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
                 <span data-i18n="profile.backup" data-strip-emoji="1">Backup All</span>
             </button>
             <button class="btn" type="button" onclick="openProfileImportModal()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg>
                 <span data-i18n="profile.restore" data-strip-emoji="1">Restore All</span>
             </button>
         </div>
@@ -192,7 +192,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-indigo">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="mode.title">Wake Mode</span>
             </div>
@@ -215,7 +215,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-orange">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="keep.title">Keep Notifications on Clear</span>
             </div>
@@ -234,11 +234,11 @@
 
         <div class="btn-grid-2" id="keepActions" style="margin-top: 10px; display: none;">
             <button class="btn btn-recommend" type="button" onclick="selectKeepRecommended()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
                 <span data-i18n="keep.act.recommended" data-strip-emoji="1">Add Recommended</span>
             </button>
             <button class="btn" type="button" onclick="clearKeep()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
                 <span data-i18n="keep.act.clear">Clear Selection</span>
             </button>
         </div>
@@ -249,7 +249,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-purple">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="unfold.title">Unimportant Notifications</span>
             </div>
@@ -268,11 +268,11 @@
 
         <div class="btn-grid-2" id="unfoldActions" style="margin-top: 10px; display: none;">
             <button class="btn btn-recommend" type="button" onclick="selectUnfoldRecommended()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
                 <span data-i18n="keep.act.recommended" data-strip-emoji="1">Add Recommended</span>
             </button>
             <button class="btn" type="button" onclick="clearUnfold()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
                 <span data-i18n="keep.act.clear">Clear Selection</span>
             </button>
         </div>
@@ -283,7 +283,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-green">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7.58 4.08L6.15 2.65C3.75 4.48 2.17 7.3 2.03 10.5h2a8.445 8.445 0 0 1 3.55-6.42zm12.39 6.42h2c-.15-3.2-1.73-6.02-4.12-7.85l-1.42 1.43a8.495 8.495 0 0 1 3.54 6.42zM18 11c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2v-5zm-6 11c.14 0 .27-.01.4-.04a2.008 2.008 0 0 0 1.44-1.18c.1-.24.15-.5.15-.78h-4c.01 1.1.9 2 2.01 2z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M7.58 4.08L6.15 2.65C3.75 4.48 2.17 7.3 2.03 10.5h2a8.445 8.445 0 0 1 3.55-6.42zm12.39 6.42h2c-.15-3.2-1.73-6.02-4.12-7.85l-1.42 1.43a8.495 8.495 0 0 1 3.54 6.42zM18 11c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2v-5zm-6 11c.14 0 .27-.01.4-.04a2.008 2.008 0 0 0 1.44-1.18c.1-.24.15-.5.15-.78h-4c.01 1.1.9 2 2.01 2z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="notif.title">App Notifications</span>
             </div>
@@ -294,10 +294,10 @@
 
         <div class="notif-actions">
             <button class="btn btn-accent" id="btnNotifAllOn" type="button" onclick="notifAllOn()" disabled>
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
                 <span data-i18n="notif.act.allOn" data-strip-emoji="1">Turn All On</span>
             </button>
-            <button class="notif-pick" id="btnNotifPick" type="button" onclick="toggleNotifList()" data-i18n="notif.pick.show">Choose apps ▾</button>
+            <button class="notif-pick" id="btnNotifPick" type="button" aria-expanded="false" aria-controls="notifPanel" onclick="toggleNotifList()" data-i18n="notif.pick.show">Choose apps ▾</button>
         </div>
 
         <div class="notif-panel" id="notifPanel" style="display: none;">
@@ -307,8 +307,8 @@
                 <button class="filter-tab" id="tabNotifOn" type="button" onclick="setNotifFilter('ON')"><span data-i18n="notif.tab.on">On</span> (<span id="countNotifOn">0</span>)</button>
             </div>
             <div class="search-box notif-search-box">
-                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-                <input type="text" id="notifSearchInput" placeholder="Search package name..." data-i18n-ph="search.placeholder" oninput="onNotifSearchInput()">
+                <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+                <input type="text" id="notifSearchInput" placeholder="Search package name..." aria-label="Search package name..." data-i18n-ph="search.placeholder" data-i18n-aria="search.placeholder" autocomplete="off" spellcheck="false" oninput="onNotifSearchInput()">
             </div>
             <div class="app-list notif-list" id="notifList" onscroll="handleNotifListScroll()"></div>
         </div>
@@ -319,29 +319,29 @@
         <div class="card-header card-header-toggle" id="appPanelToggle" role="button" tabindex="0" aria-expanded="false" aria-controls="appPanelBody" onclick="toggleAppPanel()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleAppPanel();}">
             <div class="card-title">
                 <span class="card-icon-tile tile-teal">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>
                 </span>
                 <span class="card-title-text" id="listTitle" data-i18n="list.title.all">Installed Apps</span>
             </div>
             <div class="card-header-right">
                 <span id="selectedCount" class="status-pill status-neutral"><span class="skeleton skeleton-text" style="width: 52px; height: 10px;"></span></span>
-                <svg class="panel-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="panel-chevron" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
             </div>
         </div>
 
         <div class="collapsible-panel" id="appPanelBody" style="display: none;">
         <!-- Clean Balanced Action Grid -->
         <button class="btn btn-recommend btn-full" type="button" onclick="selectRecommended()" style="margin-bottom: 8px;">
-            <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+            <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
             <span data-i18n="act.recommended" data-strip-emoji="1">Recommended</span>
         </button>
         <div class="btn-grid-2" style="margin-bottom: 8px;">
             <button class="btn btn-accent" type="button" onclick="openImportModal()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
                 <span data-i18n="act.import" data-strip-emoji="1">Import</span>
             </button>
             <button class="btn btn-accent" type="button" onclick="exportToClipboard()">
-                <svg class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z"/></svg>
+                <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z"/></svg>
                 <span data-i18n="act.export" data-strip-emoji="1">Export</span>
             </button>
         </div>
@@ -364,8 +364,8 @@
 
         <!-- Search Bar -->
         <div class="search-box">
-            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-            <input type="text" id="searchInput" placeholder="Search package name..." data-i18n-ph="search.placeholder" oninput="onSearchInput()">
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+            <input type="text" id="searchInput" placeholder="Search package name..." aria-label="Search package name..." data-i18n-ph="search.placeholder" data-i18n-aria="search.placeholder" autocomplete="off" spellcheck="false" oninput="onSearchInput()">
         </div>
 
         <!-- Dynamic App List -->
@@ -407,7 +407,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-red">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="sound.title">Sound Anti-Mute</span>
             </div>
@@ -421,33 +421,33 @@
         <div class="sound-list" id="soundList">
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sound.feat.miui_cooldown">MIUI 10s Burst Mute</div>
+                    <div class="sound-name" id="labelMiuiCooldown" data-i18n="sound.feat.miui_cooldown">MIUI 10s Burst Mute</div>
                     <div class="sound-hint" data-i18n="sound.feat.miui_cooldown.hint">Disables 10s muting for successive notification bursts</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchMiuiCooldown" disabled onchange="toggleSoundFeature('miui_cooldown', this.checked)">
+                    <input type="checkbox" id="switchMiuiCooldown" aria-labelledby="labelMiuiCooldown" disabled onchange="toggleSoundFeature('miui_cooldown', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sound.feat.android15_cooldown">Android 15 Cooldown</div>
+                    <div class="sound-name" id="labelA15Cooldown" data-i18n="sound.feat.android15_cooldown">Android 15 Cooldown</div>
                     <div class="sound-hint" data-i18n="sound.feat.android15_cooldown.hint">Disables politeness and avalanche volume reduction</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchA15Cooldown" disabled onchange="toggleSoundFeature('android15_cooldown', this.checked)">
+                    <input type="checkbox" id="switchA15Cooldown" aria-labelledby="labelA15Cooldown" disabled onchange="toggleSoundFeature('android15_cooldown', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sound.feat.offbody">Off-Body Sensor Mute</div>
+                    <div class="sound-name" id="labelOffbody" data-i18n="sound.feat.offbody">Off-Body Sensor Mute</div>
                     <div class="sound-hint" data-i18n="sound.feat.offbody.hint">Prevents muting when phone is on table or in pocket</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchOffbody" disabled onchange="toggleSoundFeature('offbody_mute', this.checked)">
+                    <input type="checkbox" id="switchOffbody" aria-labelledby="labelOffbody" disabled onchange="toggleSoundFeature('offbody_mute', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -503,7 +503,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-cyan">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="sync.title">Channel Permission Sync</span>
             </div>
@@ -517,55 +517,55 @@
         <div class="sound-list" id="channelSyncList">
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sync.feat.boot">Auto-Sync on Boot</div>
+                    <div class="sound-name" id="labelSyncBoot" data-i18n="sync.feat.boot">Auto-Sync on Boot</div>
                     <div class="sound-hint" data-i18n="sync.feat.boot.hint">Automatically grant permissions on startup</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncBoot" disabled onchange="updateChannelSyncConfig('auto_sync_boot', this.checked)">
+                    <input type="checkbox" id="switchSyncBoot" aria-labelledby="labelSyncBoot" disabled onchange="updateChannelSyncConfig('auto_sync_boot', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sync.feat.sound">Sound Alerts</div>
+                    <div class="sound-name" id="labelSyncSound" data-i18n="sync.feat.sound">Sound Alerts</div>
                     <div class="sound-hint" data-i18n="sync.feat.sound.hint">Allow audible ringtone for target channels</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncSound" disabled onchange="updateChannelSyncConfig('sync_sound', this.checked)">
+                    <input type="checkbox" id="switchSyncSound" aria-labelledby="labelSyncSound" disabled onchange="updateChannelSyncConfig('sync_sound', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sync.feat.vibration">Vibration</div>
+                    <div class="sound-name" id="labelSyncVib" data-i18n="sync.feat.vibration">Vibration</div>
                     <div class="sound-hint" data-i18n="sync.feat.vibration.hint">Allow haptic vibration for target channels</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncVib" disabled onchange="updateChannelSyncConfig('sync_vibration', this.checked)">
+                    <input type="checkbox" id="switchSyncVib" aria-labelledby="labelSyncVib" disabled onchange="updateChannelSyncConfig('sync_vibration', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sync.feat.lockscreen">Lockscreen Display</div>
+                    <div class="sound-name" id="labelSyncLock" data-i18n="sync.feat.lockscreen">Lockscreen Display</div>
                     <div class="sound-hint" data-i18n="sync.feat.lockscreen.hint">Show notifications &amp; wake screen on keyguard</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncLock" disabled onchange="updateChannelSyncConfig('sync_lockscreen', this.checked)">
+                    <input type="checkbox" id="switchSyncLock" aria-labelledby="labelSyncLock" disabled onchange="updateChannelSyncConfig('sync_lockscreen', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="sync.feat.float">Floating Banners (Heads-Up)</div>
+                    <div class="sound-name" id="labelSyncFloat" data-i18n="sync.feat.float">Floating Banners (Heads-Up)</div>
                     <div class="sound-hint" data-i18n="sync.feat.float.hint">Display pop-up banners over running apps</div>
                 </div>
                 <label class="switch" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchSyncFloat" disabled onchange="updateChannelSyncConfig('sync_float', this.checked)">
+                    <input type="checkbox" id="switchSyncFloat" aria-labelledby="labelSyncFloat" disabled onchange="updateChannelSyncConfig('sync_float', this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -588,7 +588,7 @@
         <div class="card-header">
             <div class="card-title">
                 <span class="card-icon-tile tile-shield">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>
+                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>
                 </span>
                 <span class="card-title-text" data-i18n="parity.title">GMS Global Parity</span>
             </div>
@@ -602,14 +602,14 @@
         <div class="sound-list">
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="parity.feat.pk">PowerKeeper GMS Firewall</div>
+                    <div class="sound-name" id="labelPkGms" data-i18n="parity.feat.pk">PowerKeeper GMS Firewall</div>
                     <div class="sound-hint" data-i18n="parity.feat.pk.hint">Disarms Netd iptables CHAIN_GMS_WALL &amp; DNS blocker</div>
                 </div>
                 <div class="row-trailing">
                     <span class="status-pill status-stopped" id="badgePkGms"><span class="skeleton skeleton-text" style="width: 44px; height: 11px;"></span></span>
                     <div class="spinner-small" id="spinPkGms" style="display: none;"></div>
                     <label class="switch" id="lblSwitchPkGms" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                        <input type="checkbox" id="switchPkGms" disabled onchange="onTogglePkGmsSwitch(this.checked)">
+                        <input type="checkbox" id="switchPkGms" aria-labelledby="labelPkGms" disabled onchange="onTogglePkGmsSwitch(this.checked)">
                         <span class="slider green"></span>
                     </label>
                 </div>
@@ -617,13 +617,13 @@
 
             <div class="sound-row" id="rowPkGmsBoot">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="parity.feat.boot">Apply on Boot</div>
+                    <div class="sound-name" id="labelPkGmsBoot" data-i18n="parity.feat.boot">Apply on Boot</div>
                     <div class="sound-hint" data-i18n="parity.feat.boot.hint">Automatically disarm PowerKeeper firewall on device startup</div>
                 </div>
                 <div class="row-trailing">
                     <div class="spinner-small" id="spinPkGmsBoot" style="display: none;"></div>
                     <label class="switch" id="lblSwitchPkGmsBoot" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                        <input type="checkbox" id="switchPkGmsBoot" disabled onchange="onTogglePkGmsBoot(this.checked)">
+                        <input type="checkbox" id="switchPkGmsBoot" aria-labelledby="labelPkGmsBoot" disabled onchange="onTogglePkGmsBoot(this.checked)">
                         <span class="slider green"></span>
                     </label>
                 </div>
@@ -631,11 +631,11 @@
 
             <div class="sound-row">
                 <div class="sound-info">
-                    <div class="sound-name" data-i18n="parity.feat.grace">15s Post-Wake Freeze Grace</div>
+                    <div class="sound-name" id="labelWakeGrace" data-i18n="parity.feat.grace">15s Post-Wake Freeze Grace</div>
                     <div class="sound-hint" data-i18n="parity.feat.grace.hint">Holds an app unfrozen for 15s after an allowed push so it finishes posting notifications (0 idle battery drain)</div>
                 </div>
                 <label class="switch" id="lblSwitchWakeGrace" style="opacity: 0.35; pointer-events: none;" onclick="event.stopPropagation()">
-                    <input type="checkbox" id="switchWakeGrace" disabled onchange="onToggleWakeGrace(this.checked)">
+                    <input type="checkbox" id="switchWakeGrace" aria-labelledby="labelWakeGrace" disabled onchange="onToggleWakeGrace(this.checked)">
                     <span class="slider green"></span>
                 </label>
             </div>
@@ -652,7 +652,7 @@
 </div>
 
 <!-- Floating Save Bar -->
-<div class="save-bar" id="saveBar">
+<div class="save-bar" id="saveBar" aria-hidden="true">
     <div class="save-bar-copy">
         <div class="save-bar-title" id="saveBarStatus" data-i18n="save.ready">Changes Ready</div>
         <div class="save-bar-hint" data-i18n="save.hint">Syncs live without reboot</div>

@@ -86,7 +86,28 @@
             }
         });
         renderLangOptions();
-        applyI18n();
+        // With no dictionary in memory yet (first launch, cleared storage) the
+        // English text carried by the markup is the best thing to show; running
+        // applyI18n() now would replace it with raw keys until the fetch lands.
+        if (hasAnyDict()) {
+            applyI18n();
+        } else {
+            document.documentElement.classList.remove('i18n-pending');
+        }
+    }
+
+    function hasAnyDict() {
+        return !!(DICT[LANG] || DICT[DEFAULT_LANG]);
+    }
+
+    // Translation or null when neither the active nor the base dictionary has
+    // the key, so static markup can keep its built-in English fallback.
+    function tOrNull(key) {
+        const table = DICT[LANG] || {};
+        const base = DICT[DEFAULT_LANG] || {};
+        if (key in table) return table[key];
+        if (key in base) return base[key];
+        return null;
     }
 
     function t(key, vars) {
@@ -130,20 +151,25 @@
 
     function applyI18n() {
         document.querySelectorAll('[data-i18n]').forEach(el => {
-            const val = t(el.getAttribute('data-i18n'));
+            const val = tOrNull(el.getAttribute('data-i18n'));
+            if (val === null) return;
             el.textContent = el.hasAttribute('data-strip-emoji') ? stripLeadingEmoji(val) : val;
         });
         document.querySelectorAll('[data-i18n-html]').forEach(el => {
-            el.innerHTML = t(el.getAttribute('data-i18n-html'));
+            const val = tOrNull(el.getAttribute('data-i18n-html'));
+            if (val !== null) el.innerHTML = val;
         });
         document.querySelectorAll('[data-i18n-ph]').forEach(el => {
-            el.placeholder = t(el.getAttribute('data-i18n-ph'));
+            const val = tOrNull(el.getAttribute('data-i18n-ph'));
+            if (val !== null) el.placeholder = val;
         });
         document.querySelectorAll('[data-i18n-aria]').forEach(el => {
-            el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
+            const val = tOrNull(el.getAttribute('data-i18n-aria'));
+            if (val !== null) el.setAttribute('aria-label', val);
         });
         document.querySelectorAll('[data-i18n-title]').forEach(el => {
-            el.setAttribute('title', t(el.getAttribute('data-i18n-title')));
+            const val = tOrNull(el.getAttribute('data-i18n-title'));
+            if (val !== null) el.setAttribute('title', val);
         });
         document.documentElement.lang = LANG;
         const sel = document.getElementById('langSelect');
@@ -152,13 +178,22 @@
     }
 
     function refreshLocalizedDynamicUI() {
-        applyI18n();
+        if (hasAnyDict()) {
+            applyI18n();
+        } else {
+            document.documentElement.classList.remove('i18n-pending');
+        }
         updateModeUI();
         updateKeepUI();
         updateUnfoldUI();
-        updateWakeGraceUI();
-        updateSoundFixUI();
-        updateChannelSyncUI();
+        if (!wakeGraceSaveInProgress) updateWakeGraceUI();
+        if (!isSoundCardWriting()) {
+            updateAlertFixUI(null, true);
+            updateSoundFixUI();
+        }
+        if (!channelSyncSaveInProgress && !channelSyncRunInProgress) {
+            updateChannelSyncUI();
+        }
         renderGmsParityState();
         if (romState !== null || romLoadAttempted) renderRomStatus();
         if (installedApps.length) {
@@ -216,7 +251,11 @@
         if (LANG !== DEFAULT_LANG) dictPromises.push(loadDict(LANG));
 
         await Promise.all([fetchIndex, ...dictPromises]);
-        applyI18n();
+        if (hasAnyDict()) {
+            applyI18n();
+        } else {
+            document.documentElement.classList.remove('i18n-pending');
+        }
     }
 
     /* =========================================================================
@@ -279,6 +318,11 @@
             romLoadAttempted = true;
             saveStateCache({ rom_state: null });
         }
+        if (repatchInProgress && romState && romState.state !== 'running') {
+            // A status poll that lands while our own repatch_run is still
+            // waiting must not advertise the old pending/failed state.
+            romState = Object.assign({}, romState, { state: 'running' });
+        }
         renderRomStatus();
     }
 
@@ -335,42 +379,61 @@
 
         if (state === 'reboot') {
             setRepatchVisible(true);
-            btn.disabled = false;
+            btn.disabled = rebootInProgress;
             setRepatchLabel(t('rom.reboot'));
             btn.onclick = async () => {
-                if (btn.disabled) return;
+                if (btn.disabled || rebootInProgress) return;
+                rebootInProgress = true;
                 btn.disabled = true;
                 showToast(t('rom.reboot') + '…');
                 const res = await execAction('reboot');
                 if (!res || !res.success) {
+                    rebootInProgress = false;
                     btn.disabled = false;
-                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.rebootFail')));
+                    showToast(joinErr(t('err.actionFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.rebootFail')));
                 }
             };
         } else {
-            btn.disabled = false;
+            btn.disabled = repatchInProgress;
             setRepatchLabel(t('rom.repatch'));
             btn.onclick = runRepatch;
-            setRepatchVisible(state === 'pending' || state === 'failed');
+            setRepatchVisible(repatchInProgress || state === 'pending' || state === 'failed');
         }
     }
 
-    async function runRepatch() {
-        const btn = document.getElementById('btnRepatch');
-        btn.disabled = true;
-        showToast(t('rom.toast.started'));
-        if (romState) { romState.state = 'running'; renderRomStatus(); }
+    let repatchInProgress = false;
+    let rebootInProgress = false;
 
-        const res = await execAction('repatch_run');
-        const out = (res.data && res.data.output) || res.stdout || '';
+    async function runRepatch() {
+        if (repatchInProgress) return;
+        repatchInProgress = true;
+        // Invalidate any status poll already in flight: its answer predates
+        // this run and would re-enable the button with a stale state.
+        romStatusReqId++;
+        const btn = document.getElementById('btnRepatch');
+        if (btn) btn.disabled = true;
+        showToast(t('rom.toast.started'));
+        if (romState) { romState = Object.assign({}, romState, { state: 'running' }); }
+        renderRomStatus();
+
+        let res = null;
+        try {
+            res = await execAction('repatch_run');
+        } catch (e) {
+            res = { success: false, stderr: (e && e.message) || '', data: null };
+        }
+        const out = (res && res.data && res.data.output) || (res && res.stdout) || '';
         if (out.indexOf('RESULT=OK') !== -1) {
             showToast(t('rom.toast.ok'));
         } else if (out.indexOf('RESULT=BUSY') !== -1) {
             showToast(t('rom.toast.busy'));
+        } else if (res && res.timedOut) {
+            // repatch.sh keeps compiling after the bridge gives up waiting.
+            showToast(t('rom.toast.timeout'));
         } else {
             showToast(t('rom.toast.fail'));
         }
-        btn.disabled = false;
+        repatchInProgress = false;
         refreshRomStatus();
     }
 
@@ -390,6 +453,13 @@
     let lastStatusLoadError = '';
     let hasSoundFixData = false;
     let hasChannelSyncData = false;
+
+    // Bumped whenever the user writes one of the live (non-draft) settings, so
+    // a load_status reply that was requested earlier can tell it is stale for
+    // that card and leave the newer state alone.
+    let soundStateEpoch = 0;
+    let channelSyncEpoch = 0;
+    let wakeGraceEpoch = 0;
 
     function setButtonBusy(btn, busy, busyKey, idleKey) {
         if (!btn) return;
@@ -508,15 +578,25 @@
         }
     }
 
-    async function loadSoundFixStatus() {
+    async function loadSoundFixStatus(opts) {
+        const forAlert = !!(opts && opts.forAlert);
+        const forSound = !!(opts && opts.forSound);
         try {
             const res = await execAction('get_sound_fix_status');
             if (res && res.success && res.data) {
                 hasSoundFixData = true;
-                if (res.data.alert_fix) {
+                // Never overwrite a card whose own write queue is still running
+                // unless that queue is the caller asking for the refresh.
+                const keepAlert = alertFixSaveInProgress && !forAlert;
+                const keepSound = soundFeatureSaveInProgress && !forSound;
+                if (res.data.alert_fix && !keepAlert) {
                     updateAlertFixUI(res.data.alert_fix, true);
                 }
-                updateSoundFixUI(res.data.active, res.data.has_backup, res.data.features);
+                if (keepSound) {
+                    updateSoundFixUI(undefined, res.data.has_backup);
+                } else {
+                    updateSoundFixUI(res.data.active, res.data.has_backup, res.data.features);
+                }
                 saveStateCache();
             }
         } catch (e) {
@@ -532,50 +612,81 @@
     let soundFeatureQueue = new Map();
     let soundFeatureSaveInProgress = false;
     let soundCardBusy = false;
+    // Last state the device confirmed, used to roll a failed switch back.
+    let soundFeaturesConfirmed = null;
+
+    function isSoundCardWriting() {
+        return soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress;
+    }
 
     async function toggleSoundFeature(featureName, isEnabled) {
         if ((!hasStatusData && !hasSoundFixData) || soundCardBusy) {
             updateSoundFixUI();
             return;
         }
+        soundStateEpoch++;
+        if (!soundFeatureSaveInProgress) {
+            soundFeaturesConfirmed = pickSoundFeatures(soundFeatures);
+        }
         soundFeatures[featureName] = !!isEnabled;
         soundFeatureQueue.set(featureName, !!isEnabled);
         if (soundFeatureSaveInProgress) return;
 
         soundFeatureSaveInProgress = true;
-        let hadError = false;
+        const soundTitles = {
+            'miui_cooldown': t('sound.feat.miui_cooldown'),
+            'android15_cooldown': t('sound.feat.android15_cooldown'),
+            'offbody_mute': t('sound.feat.offbody')
+        };
         try {
+            // The outer loop picks up switches flipped while the error-path
+            // refresh below was awaiting, so nothing is left behind in the queue.
             while (soundFeatureQueue.size > 0) {
-                const nextEntry = soundFeatureQueue.entries().next().value;
-                const feat = nextEntry[0];
-                const enabled = nextEntry[1];
-                soundFeatureQueue.delete(feat);
+                let hadError = false;
+                while (soundFeatureQueue.size > 0) {
+                    const nextEntry = soundFeatureQueue.entries().next().value;
+                    const feat = nextEntry[0];
+                    const enabled = nextEntry[1];
+                    soundFeatureQueue.delete(feat);
 
-                try {
-                    const res = await execAction('set_sound_feature', { feature: feat, enabled: enabled });
+                    let res = null;
+                    let errMsg = '';
+                    try {
+                        res = await execAction('set_sound_feature', { feature: feat, enabled: enabled });
+                    } catch (e) {
+                        errMsg = (e && e.message) || t('err.unknown');
+                    }
                     if (res && res.success && res.data) {
                         hasSoundFixData = true;
+                        const confirmed = pickSoundFeatures(res.data.features);
+                        if (confirmed[feat] === undefined) confirmed[feat] = enabled;
+                        soundFeaturesConfirmed = Object.assign({}, soundFeaturesConfirmed || {}, confirmed);
                         if (soundFeatureQueue.size === 0) {
                             updateSoundFixUI(res.data.active, res.data.has_backup ?? true, res.data.features);
                             saveStateCache();
-                            const soundTitles = {
-                                'miui_cooldown': t('sound.feat.miui_cooldown'),
-                                'android15_cooldown': t('sound.feat.android15_cooldown'),
-                                'offbody_mute': t('sound.feat.offbody')
-                            };
                             showSwitchToast(soundTitles[feat] || feat, enabled);
                         }
                     } else {
                         hadError = true;
-                        showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
+                        // Roll the failed switch back unless a newer choice for it is queued.
+                        if (!soundFeatureQueue.has(feat) && soundFeaturesConfirmed && soundFeaturesConfirmed[feat] !== undefined) {
+                            soundFeatures[feat] = !!soundFeaturesConfirmed[feat];
+                        }
+                        updateSoundFixUI();
+                        if (errMsg) {
+                            showToast(joinErr(t('alert.saveError'), errMsg));
+                        } else {
+                            showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
+                        }
                     }
-                } catch (e) {
-                    hadError = true;
-                    showToast(joinErr(t('alert.saveError'), e.message));
                 }
-            }
-            if (hadError) {
-                await loadSoundFixStatus();
+                if (hadError) {
+                    await loadSoundFixStatus({ forSound: true });
+                    soundFeaturesConfirmed = pickSoundFeatures(soundFeatures);
+                    // Re-apply choices made while the refresh was in flight.
+                    soundFeatureQueue.forEach((v, f) => { soundFeatures[f] = v; });
+                    updateSoundFixUI();
+                }
             }
         } finally {
             soundFeatureSaveInProgress = false;
@@ -585,6 +696,7 @@
     async function applySoundFix() {
         if ((!hasStatusData && !hasSoundFixData) || soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
         soundCardBusy = true;
+        soundStateEpoch++;
         const btn = document.getElementById('btnApplySound');
         if (btn) {
             btn.disabled = true;
@@ -633,6 +745,7 @@
     async function restoreSoundFix() {
         if ((!hasStatusData && !hasSoundFixData) || soundCardBusy || soundFeatureSaveInProgress || alertFixSaveInProgress) return;
         soundCardBusy = true;
+        soundStateEpoch++;
         const btn = document.getElementById('btnRestoreSound');
         if (btn) {
             btn.disabled = true;
@@ -886,8 +999,8 @@
 
         if (currentPkCtrl === 'global_na' || currentPkCtrl === 'unknown') {
             showToast(currentPkCtrl === 'global_na'
-                ? (t('parity.not_applicable') || 'Not applicable on Global ROM')
-                : (t('parity.toast.error') || 'PowerKeeper state is unavailable'));
+                ? t('parity.not_applicable')
+                : t('parity.toast.pkUnavailable'));
             if (switchPk) switchPk.checked = false;
             return;
         }
@@ -922,22 +1035,22 @@
                         updatePkGmsOwnUI();
                         saveStateCache();
                         if (currentPkCtrl === 'false') {
-                            showToast(t('parity.toast.disarmed') || 'GMS Firewall disarmed');
+                            showToast(t('parity.toast.disarmed'));
                         } else {
-                            showToast(t('parity.toast.enabled') || 'GMS Firewall enabled');
+                            showToast(t('parity.toast.enabled'));
                         }
                     }
                 } else {
                     if (!pkGmsSavePending) {
                         if (switchPk) switchPk.checked = (currentPkCtrl === 'false');
-                        showToast(t('parity.toast.error') || 'Failed to update firewall state');
+                        showToast(t('parity.toast.error'));
                     }
                 }
             }
         } catch (e) {
             pkGmsSavePending = false;
             if (switchPk) switchPk.checked = (currentPkCtrl === 'false');
-            showToast(t('parity.toast.error') || 'Failed to update firewall state');
+            showToast(t('parity.toast.error'));
         } finally {
             pkGmsBusy = false;
             if (spinPk) spinPk.style.display = 'none';
@@ -953,8 +1066,8 @@
 
         if (currentPkCtrl === 'global_na' || currentPkCtrl === 'unknown') {
             showToast(currentPkCtrl === 'global_na'
-                ? (t('parity.not_applicable') || 'Not applicable on Global ROM')
-                : (t('parity.toast.error') || 'PowerKeeper state is unavailable'));
+                ? t('parity.not_applicable')
+                : t('parity.toast.pkUnavailable'));
             if (switchPkBoot) switchPkBoot.checked = false;
             return;
         }
@@ -991,22 +1104,22 @@
                     if (!pkBootSavePending) {
                         saveStateCache();
                         if (currentPkBoot) {
-                            showToast(t('parity.toast.boot_enabled') || 'Apply on boot enabled');
+                            showToast(t('parity.toast.boot_enabled'));
                         } else {
-                            showToast(t('parity.toast.boot_disabled') || 'Apply on boot disabled');
+                            showToast(t('parity.toast.boot_disabled'));
                         }
                     }
                 } else {
                     if (!pkBootSavePending) {
                         if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
-                        showToast(t('parity.toast.error') || 'Failed to update boot apply state');
+                        showToast(t('parity.toast.bootError'));
                     }
                 }
             }
         } catch (e) {
             pkBootSavePending = false;
             if (switchPkBoot) switchPkBoot.checked = currentPkBoot;
-            showToast(t('parity.toast.error') || 'Failed to update boot apply state');
+            showToast(t('parity.toast.bootError'));
         } finally {
             pkBootBusy = false;
             if (spinPkBoot) spinPkBoot.style.display = 'none';
@@ -1016,51 +1129,78 @@
 
     let lastAlertFixFeature = null;
     let lastAlertFixEnabled = false;
+    let alertFixConfirmed = null;
+    // Choices made while a request is in flight, re-applied after an error refresh.
+    const alertFixClicks = new Map();
 
     async function toggleAlertFix(feature, isEnabled) {
         if ((!hasStatusData && !hasSoundFixData) || soundCardBusy) {
             updateAlertFixUI();
             return;
         }
-        alertFixConfig[feature] = isEnabled;
+        soundStateEpoch++;
+        if (!alertFixSaveInProgress) {
+            alertFixConfirmed = pickAlertFixConfig(alertFixConfig);
+        }
+        alertFixConfig[feature] = !!isEnabled;
+        alertFixClicks.set(feature, !!isEnabled);
         lastAlertFixFeature = feature;
-        lastAlertFixEnabled = isEnabled;
+        lastAlertFixEnabled = !!isEnabled;
         alertFixSavePending = true;
         if (alertFixSaveInProgress) return;
 
         alertFixSaveInProgress = true;
+        const alertTitles = {
+            'anti_mute_update': t('sound.feat.anti_mute_update'),
+            'group_alert_fix': t('sound.feat.group_alert'),
+            'unthrottle_alert': t('sound.feat.unthrottle_alert')
+        };
         try {
             while (alertFixSavePending) {
                 alertFixSavePending = false;
+                alertFixClicks.clear();
                 const requestedConfig = pickAlertFixConfig(alertFixConfig);
-                const res = await execAction('set_alert_fix', requestedConfig);
+                let res = null;
+                let errMsg = '';
+                try {
+                    res = await execAction('set_alert_fix', requestedConfig);
+                } catch (e) {
+                    errMsg = (e && e.message) || t('err.unknown');
+                }
 
-                if (!res || !res.success) {
+                if (res && res.success) {
+                    hasSoundFixData = true;
+                    alertFixConfirmed = Object.assign({}, requestedConfig, pickAlertFixConfig(res.data));
                     if (!alertFixSavePending) {
-                        showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
-                        await loadSoundFixStatus();
+                        updateAlertFixUI(alertFixConfirmed);
+                        saveStateCache();
+                        showSwitchToast(alertTitles[lastAlertFixFeature] || lastAlertFixFeature, lastAlertFixEnabled);
                     }
                     continue;
                 }
 
-                if (!alertFixSavePending) {
-                    hasSoundFixData = true;
-                    updateAlertFixUI(res.data || requestedConfig);
-                    saveStateCache();
-                    const alertTitles = {
-                        'anti_mute_update': t('sound.feat.anti_mute_update'),
-                        'group_alert_fix': t('sound.feat.group_alert'),
-                        'unthrottle_alert': t('sound.feat.unthrottle_alert')
-                    };
-                    showSwitchToast(alertTitles[lastAlertFixFeature] || lastAlertFixFeature, lastAlertFixEnabled);
+                // A newer choice is queued: send that instead of reporting this one.
+                if (alertFixSavePending) continue;
+
+                if (alertFixConfirmed) {
+                    alertFixConfig = Object.assign(alertFixConfig, alertFixConfirmed);
+                }
+                updateAlertFixUI();
+                if (errMsg) {
+                    showToast(joinErr(t('alert.saveError'), errMsg));
+                } else {
+                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
+                }
+                await loadSoundFixStatus({ forAlert: true });
+                alertFixConfirmed = pickAlertFixConfig(alertFixConfig);
+                if (alertFixClicks.size) {
+                    alertFixClicks.forEach((v, f) => { alertFixConfig[f] = v; });
+                    updateAlertFixUI();
                 }
             }
-        } catch (e) {
-            alertFixSavePending = false;
-            showToast(joinErr(t('alert.saveError'), e.message));
-            await loadSoundFixStatus();
         } finally {
             alertFixSaveInProgress = false;
+            alertFixClicks.clear();
         }
     }
 
@@ -1136,16 +1276,26 @@
 
     let lastChannelSyncFeature = null;
     let lastChannelSyncEnabled = false;
+    let channelSyncConfirmed = null;
 
     async function updateChannelSyncConfig(changedFeature, isEnabled) {
         if (!hasStatusData && !hasChannelSyncData) {
             updateChannelSyncUI();
             return;
         }
-        if (changedFeature) {
+        channelSyncEpoch++;
+        if (!channelSyncSaveInProgress) {
+            channelSyncConfirmed = pickChannelSyncConfig(channelSyncConfig);
+        }
+        // The requested state lives in memory, not in the DOM: a re-render
+        // (language switch, late load_status) can repaint the switches at any
+        // time and must never be read back as the user's choice.
+        if (changedFeature && Object.prototype.hasOwnProperty.call(channelSyncConfig, changedFeature)) {
+            channelSyncConfig[changedFeature] = !!isEnabled;
             lastChannelSyncFeature = changedFeature;
             lastChannelSyncEnabled = !!isEnabled;
         }
+        updateChannelSyncUI();
         channelSyncSavePending = true;
         if (channelSyncSaveInProgress) return;
 
@@ -1153,32 +1303,35 @@
         try {
             while (channelSyncSavePending) {
                 channelSyncSavePending = false;
+                const newConfig = pickChannelSyncConfig(channelSyncConfig);
 
-                const swBoot = document.getElementById('switchSyncBoot');
-                const swSound = document.getElementById('switchSyncSound');
-                const swVib = document.getElementById('switchSyncVib');
-                const swLock = document.getElementById('switchSyncLock');
-                const swFloat = document.getElementById('switchSyncFloat');
-                const newConfig = {
-                    auto_sync_boot: swBoot ? swBoot.checked : channelSyncConfig.auto_sync_boot,
-                    sync_sound: swSound ? swSound.checked : channelSyncConfig.sync_sound,
-                    sync_vibration: swVib ? swVib.checked : channelSyncConfig.sync_vibration,
-                    sync_lockscreen: swLock ? swLock.checked : channelSyncConfig.sync_lockscreen,
-                    sync_float: swFloat ? swFloat.checked : channelSyncConfig.sync_float
-                };
-
-                const res = await execAction('save_channel_sync_config', newConfig);
+                let res = null;
+                let errMsg = '';
+                try {
+                    res = await execAction('save_channel_sync_config', newConfig);
+                } catch (e) {
+                    errMsg = (e && e.message) || t('err.unknown');
+                }
                 if (!res || !res.success) {
-                    channelSyncSavePending = false;
-                    updateChannelSyncUI(channelSyncConfig);
-                    showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
-                    return;
+                    // A newer choice is queued: send that one instead.
+                    if (channelSyncSavePending) continue;
+                    if (channelSyncConfirmed) {
+                        channelSyncConfig = Object.assign(channelSyncConfig, channelSyncConfirmed);
+                    }
+                    updateChannelSyncUI();
+                    if (errMsg) {
+                        showToast(joinErr(t('alert.saveError'), errMsg));
+                    } else {
+                        showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
+                    }
+                    continue;
                 }
 
-                channelSyncConfig = Object.assign(channelSyncConfig, pickChannelSyncConfig(res.data || newConfig));
+                channelSyncConfirmed = Object.assign({}, newConfig, pickChannelSyncConfig(res.data));
                 hasChannelSyncData = true;
                 if (!channelSyncSavePending) {
-                    updateChannelSyncUI(channelSyncConfig);
+                    channelSyncConfig = Object.assign(channelSyncConfig, channelSyncConfirmed);
+                    updateChannelSyncUI();
                     saveStateCache();
                     if (lastChannelSyncFeature) {
                         const syncTitles = {
@@ -1194,10 +1347,6 @@
                     }
                 }
             }
-        } catch (e) {
-            channelSyncSavePending = false;
-            updateChannelSyncUI(channelSyncConfig);
-            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             channelSyncSaveInProgress = false;
         }
@@ -1220,6 +1369,12 @@
         }
         await new Promise(r => setTimeout(r, 40));
         try {
+            // Let a pending save_channel_sync_config land first, otherwise the
+            // sync would run against the previous permission selection.
+            const waitStart = Date.now();
+            while (channelSyncSaveInProgress && (Date.now() - waitStart) < 120000) {
+                await new Promise(r => setTimeout(r, 150));
+            }
             const res = await execAction('run_channel_sync', { force: isForce });
             if (res && ((res.data && res.data.status === 'busy') || res.status === 'busy')) {
                 showToast(t('sync.toast.busy'));
@@ -1234,10 +1389,10 @@
                     showToast(t('sync.toast.all_up_to_date', { total: total }));
                 }
             } else {
-                showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
+                showToast(joinErr(t('err.actionFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
         } catch (e) {
-            showToast(joinErr(t('alert.saveError'), e.message));
+            showToast(joinErr(t('err.actionFail'), (e && e.message) || t('err.unknown')));
         } finally {
             channelSyncRunInProgress = false;
             const canSync = hasStatusData || hasChannelSyncData;
@@ -1256,6 +1411,32 @@
 
     // KernelSU / APatch / Magisk Execution Bridge
     let cbCounter = 0;
+
+    // The CGI prints exactly one JSON object as its reply, but helpers it runs
+    // may leave log lines (some containing braces) before or after it. Take the
+    // last line that parses as a JSON object; fall back to the widest {...} span
+    // for replies that were pretty-printed over several lines.
+    function extractJsonReply(outStr) {
+        if (!outStr) return null;
+        const lines = outStr.split(/\r?\n/);
+        for (let i = lines.length - 1; i >= 0; i--) {
+            const line = lines[i].trim();
+            if (line.charAt(0) !== '{' || line.charAt(line.length - 1) !== '}') continue;
+            try {
+                const parsed = JSON.parse(line);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+            } catch (e) {}
+        }
+        const start = outStr.indexOf('{');
+        const end = outStr.lastIndexOf('}');
+        if (start !== -1 && end > start) {
+            try {
+                const parsed = JSON.parse(outStr.substring(start, end + 1));
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+            } catch (e) {}
+        }
+        return null;
+    }
     const EXEC_ACTION_TIMEOUTS = {
         'repatch_run': 180000,
         'save_config': 60000,
@@ -1299,10 +1480,18 @@
             }
 
             let settled = false;
+            // A late reply after the timeout must still find a callable function
+            // (the WebView calls it by name), so the slot becomes a no-op that
+            // removes itself instead of disappearing.
+            const retireCallback = () => {
+                window[cbName] = function() {
+                    try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+                };
+            };
             const timer = setTimeout(() => {
                 if (settled) return;
                 settled = true;
-                delete window[cbName];
+                retireCallback();
                 resolve({
                     errno: 124,
                     stdout: '',
@@ -1319,14 +1508,7 @@
                 clearTimeout(timer);
                 delete window[cbName];
                 const outStr = (stdout || '').trim();
-                let data = null;
-                try {
-                    const start = outStr.indexOf('{');
-                    const end = outStr.lastIndexOf('}');
-                    if (start !== -1 && end > start) {
-                        data = JSON.parse(outStr.substring(start, end + 1));
-                    }
-                } catch (e) {}
+                const data = extractJsonReply(outStr);
 
                 resolve({
                     errno: errno ?? 0,
@@ -1343,7 +1525,7 @@
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
-                delete window[cbName];
+                retireCallback();
                 resolve({ success: false, stderr: e.message, data: null });
             }
         });
@@ -1492,7 +1674,9 @@
             return;
         }
         if (sw) {
-            sw.checked = !!wakeGraceEnabled;
+            // While a write is queued, show the requested state so a re-render
+            // (language switch, late load_status) cannot flip the switch back.
+            sw.checked = wakeGraceSaveInProgress ? !!wakeGraceDesired : !!wakeGraceEnabled;
             sw.disabled = false;
         }
         if (lbl) {
@@ -1506,6 +1690,7 @@
             updateWakeGraceUI();
             return;
         }
+        wakeGraceEpoch++;
         wakeGraceDesired = !!isChecked;
         wakeGraceSavePending = true;
         if (wakeGraceSaveInProgress) return;
@@ -1514,27 +1699,33 @@
             while (wakeGraceSavePending) {
                 wakeGraceSavePending = false;
                 const target = wakeGraceDesired;
-                const res = await execAction('set_wake_grace', { wake_grace: target });
+                let res = null;
+                let errMsg = '';
+                try {
+                    res = await execAction('set_wake_grace', { wake_grace: target });
+                } catch (e) {
+                    errMsg = (e && e.message) || t('err.unknown');
+                }
                 if (res && res.success && res.data && res.data.wake_grace !== undefined) {
                     wakeGraceEnabled = !!res.data.wake_grace;
                     if (!wakeGraceSavePending) {
-                        updateWakeGraceUI();
+                        wakeGraceDesired = wakeGraceEnabled;
                         saveStateCache();
                         showSwitchToast(t('parity.feat.grace'), wakeGraceEnabled);
                     }
-                } else {
-                    if (!wakeGraceSavePending) {
-                        updateWakeGraceUI();
+                } else if (!wakeGraceSavePending) {
+                    wakeGraceDesired = wakeGraceEnabled;
+                    if (errMsg) {
+                        showToast(joinErr(t('alert.saveError'), errMsg));
+                    } else {
                         showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
                     }
                 }
             }
-        } catch (e) {
-            wakeGraceSavePending = false;
-            updateWakeGraceUI();
-            showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
             wakeGraceSaveInProgress = false;
+            wakeGraceDesired = wakeGraceEnabled;
+            updateWakeGraceUI();
         }
     }
 
@@ -1583,19 +1774,38 @@
             isDirty = true;
         }
 
-        const saveBar = document.getElementById('saveBar');
-        if (saveBar) {
-            if (isDirty) {
-                saveBar.classList.add('visible');
-            } else {
-                saveBar.classList.remove('visible');
-            }
-        }
+        // Nothing can be saved or discarded until the live status is known.
+        if (!hasStatusData) isDirty = false;
+
+        setSaveBarVisible(isDirty);
         return isDirty;
     }
 
+    // The hidden bar is only faded out by CSS, so take it out of the focus
+    // order and the accessibility tree too.
+    function setSaveBarVisible(visible) {
+        const saveBar = document.getElementById('saveBar');
+        if (!saveBar) return;
+        saveBar.classList.toggle('visible', !!visible);
+        if (visible) {
+            saveBar.setAttribute('aria-hidden', 'false');
+            saveBar.removeAttribute('inert');
+            saveBar.inert = false;
+        } else {
+            const active = document.activeElement;
+            if (active && saveBar.contains(active) && typeof active.blur === 'function') active.blur();
+            saveBar.setAttribute('aria-hidden', 'true');
+            saveBar.setAttribute('inert', '');
+            saveBar.inert = true;
+        }
+    }
+
     function discardDraftChanges() {
-        if (saveConfigInProgress) return;
+        if (saveConfigInProgress || importProfileInProgress) return;
+        if (!hasStatusData) {
+            setSaveBarVisible(false);
+            return;
+        }
         currentMode = savedMode;
         selectedApps = new Set(savedApps);
         fsiApps = new Set(savedFsiApps);
@@ -1612,17 +1822,44 @@
             slider.className = 'slider ' + (currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : ''));
         });
         checkDraftChanges();
-        const saveBar = document.getElementById('saveBar');
-        if (saveBar) saveBar.classList.remove('visible');
+        setSaveBarVisible(false);
         showToast(t('save.discarded'));
     }
 
     // Persistent State Cache (Instant 0ms UI Hydration)
     const CACHE_KEY = 'fcm_ui_cache_v2';
     const CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+    const VALID_MODES = ['ALL', 'WHITELIST', 'BLACKLIST'];
+    const VALID_SUB_MODES = ['OFF', 'SELECTED', 'ALL'];
+
+    function readValidCache() {
+        const raw = restore(CACHE_KEY);
+        if (!raw) return null;
+        let cache;
+        try { cache = JSON.parse(raw); } catch (e) { return null; }
+        if (!cache || typeof cache !== 'object' || Array.isArray(cache)) return null;
+        if (cache.ts && (Date.now() - Number(cache.ts)) > CACHE_MAX_AGE_MS) return null;
+        // A snapshot without a real mode or package inventory was written from
+        // a reset/unknown state and must never unlock the controls.
+        if (typeof cache.mode !== 'string' || VALID_MODES.indexOf(cache.mode.toUpperCase()) === -1) return null;
+        if (!Array.isArray(cache.installed)) return null;
+        return cache;
+    }
 
     function saveStateCache(extra) {
         try {
+            if (!hasStatusData || VALID_MODES.indexOf(String(savedMode || '').toUpperCase()) === -1) {
+                // No verified status in memory: only patch side data (ROM state)
+                // into an existing good snapshot, never overwrite it with defaults.
+                if (extra) {
+                    const existing = readValidCache();
+                    if (existing) {
+                        Object.assign(existing, extra);
+                        store(CACHE_KEY, JSON.stringify(existing));
+                    }
+                }
+                return;
+            }
             const state = {
                 mode: savedMode,
                 packages: Array.from(savedApps),
@@ -1640,9 +1877,9 @@
                 stopped: Array.from(stoppedApps),
                 sound_active: soundFixActive,
                 sound_backup: soundFixHasBackup,
-                features: pickSoundFeatures(soundFeatures),
-                channel_sync: pickChannelSyncConfig(channelSyncConfig),
-                alert_fix: pickAlertFixConfig(alertFixConfig),
+                features: pickSoundFeatures(soundFeaturesConfirmedForCache()),
+                channel_sync: pickChannelSyncConfig(channelSyncSaveInProgress && channelSyncConfirmed ? channelSyncConfirmed : channelSyncConfig),
+                alert_fix: pickAlertFixConfig(alertFixSaveInProgress && alertFixConfirmed ? alertFixConfirmed : alertFixConfig),
                 rom_state: romState,
                 gms_parity: currentGmsParity,
                 ts: Date.now()
@@ -1652,18 +1889,19 @@
         } catch (e) {}
     }
 
+    function soundFeaturesConfirmedForCache() {
+        if (soundFeatureSaveInProgress && soundFeaturesConfirmed) {
+            return Object.assign({}, soundFeatures, soundFeaturesConfirmed);
+        }
+        return soundFeatures;
+    }
+
     function hydrateFromCache() {
         try {
-            const raw = restore(CACHE_KEY);
-            if (!raw) return;
-            const cache = JSON.parse(raw);
-            if (cache.ts && (Date.now() - Number(cache.ts)) > CACHE_MAX_AGE_MS) {
-                return;
-            }
-            if (cache.mode) {
-                savedMode = cache.mode;
-                currentMode = cache.mode;
-            }
+            const cache = readValidCache();
+            if (!cache) return;
+            savedMode = cache.mode.toUpperCase();
+            currentMode = savedMode;
             if (Array.isArray(cache.packages)) {
                 savedApps = new Set(cache.packages);
                 selectedApps = new Set(cache.packages);
@@ -1672,9 +1910,9 @@
                 savedFsiApps = new Set(cache.fsi_packages);
                 fsiApps = new Set(cache.fsi_packages);
             }
-            if (cache.keep_mode) {
-                savedKeepMode = cache.keep_mode;
-                keepMode = cache.keep_mode;
+            if (typeof cache.keep_mode === 'string' && VALID_SUB_MODES.indexOf(cache.keep_mode.toUpperCase()) !== -1) {
+                savedKeepMode = cache.keep_mode.toUpperCase();
+                keepMode = savedKeepMode;
             }
             if (Array.isArray(cache.keep_packages)) {
                 savedKeepApps = new Set(cache.keep_packages);
@@ -1683,9 +1921,9 @@
             if (cache.keep_hook_active !== undefined) {
                 keepHookActive = cache.keep_hook_active;
             }
-            if (cache.unfold_mode) {
-                savedUnfoldMode = cache.unfold_mode;
-                unfoldMode = cache.unfold_mode;
+            if (typeof cache.unfold_mode === 'string' && VALID_SUB_MODES.indexOf(cache.unfold_mode.toUpperCase()) !== -1) {
+                savedUnfoldMode = cache.unfold_mode.toUpperCase();
+                unfoldMode = savedUnfoldMode;
             }
             if (Array.isArray(cache.unfold_packages)) {
                 savedUnfoldApps = new Set(cache.unfold_packages);
@@ -1781,6 +2019,10 @@
     async function loadStatus(opts) {
         const forceReplaceDraft = !!(opts && opts.forceReplaceDraft);
         const reqId = ++statusReqId;
+        // Live (non-draft) cards the user may write while this request is out.
+        const soundEpochAtStart = soundStateEpoch;
+        const channelEpochAtStart = channelSyncEpoch;
+        const graceEpochAtStart = wakeGraceEpoch;
         try {
             const res = await execAction('load_status');
             if (reqId !== statusReqId) return;
@@ -1820,16 +2062,23 @@
             isLoadingApps = false;
 
             updateModeUI();
-            if (data.alert_fix) {
+            // A reply requested before (or during) a write to one of these
+            // cards describes the old state; keep what the user set instead.
+            const soundStale = soundStateEpoch !== soundEpochAtStart || isSoundCardWriting();
+            const channelStale = channelSyncEpoch !== channelEpochAtStart || channelSyncSaveInProgress;
+            const graceStale = wakeGraceEpoch !== graceEpochAtStart || wakeGraceSaveInProgress;
+            if (data.alert_fix && !soundStale) {
                 updateAlertFixUI(data.alert_fix, true);
+            } else {
+                updateAlertFixUI(null, true);
             }
-            if (data.sound_active !== undefined) {
+            if (data.sound_active !== undefined && !soundStale) {
                 soundFixActive = !!data.sound_active;
                 updateSoundFixUI(data.sound_active, data.sound_backup, data.features);
             } else {
                 updateSoundFixUI();
             }
-            if (data.channel_sync) {
+            if (data.channel_sync && !channelStale) {
                 updateChannelSyncUI(data.channel_sync);
             } else {
                 updateChannelSyncUI();
@@ -1846,6 +2095,9 @@
                     dirtyFields.fsi = setsDiffer(fsiApps, savedFsiApps);
                 }
                 for (const pkg of fsiApps) {
+                    fsiCapableApps.add(pkg);
+                }
+                for (const pkg of savedFsiApps) {
                     fsiCapableApps.add(pkg);
                 }
             }
@@ -1898,7 +2150,7 @@
                     unfoldHookActive = false;
                 }
             }
-            if (data.wake_grace !== undefined) {
+            if (data.wake_grace !== undefined && !graceStale) {
                 wakeGraceEnabled = !!data.wake_grace;
             }
             if (Array.isArray(data.dual_users)) {
@@ -1931,6 +2183,7 @@
             lastStatusLoadError = (e && e.message) ? String(e.message) : t('err.statusFetch');
 
             // Reset cached state so setLang() / discardDraftChanges() can never resurrect stale green badges
+            stoppedReqId++;
             currentMode = null;
             savedMode = null;
             installedApps = [];
@@ -1946,6 +2199,10 @@
             savedKeepApps = new Set();
             unfoldApps = new Set();
             savedUnfoldApps = new Set();
+            keepMode = 'SELECTED';
+            savedKeepMode = 'SELECTED';
+            unfoldMode = 'OFF';
+            savedUnfoldMode = 'OFF';
             stoppedApps = new Set();
             hasLoadedStoppedStatus = false;
             stoppedLoadFailed = true;
@@ -1988,16 +2245,28 @@
         }
     }
 
+    let stoppedReqId = 0;
+
     async function loadStoppedStatusAsync() {
+        const reqId = ++stoppedReqId;
+        // Only the newest request may write, and never after load_status has
+        // failed and wiped the state (it would cache an empty inventory).
+        const isCurrent = () => reqId === stoppedReqId && hasStatusData;
         try {
             const res = await execAction('stopped');
+            if (!isCurrent()) return;
             if (res && res.success && res.data && Array.isArray(res.data.stopped)) {
                 stoppedApps = new Set(res.data.stopped);
                 hasLoadedStoppedStatus = true;
                 stoppedLoadFailed = false;
                 if (Array.isArray(res.data.fsi_capable)) {
                     fsiCapableApps = new Set(res.data.fsi_capable);
+                    // Keep the button for apps that have FSI saved or drafted,
+                    // so switching it off in the draft can still be undone.
                     for (const pkg of fsiApps) {
+                        fsiCapableApps.add(pkg);
+                    }
+                    for (const pkg of savedFsiApps) {
                         fsiCapableApps.add(pkg);
                     }
                     hasLoadedFsiCapable = true;
@@ -2026,6 +2295,7 @@
             }
         } catch (e) {
             console.warn('Background stopped state fetch skipped:', e);
+            if (!isCurrent()) return;
             if (!hasLoadedStoppedStatus) {
                 stoppedLoadFailed = true;
                 const elActive = document.getElementById('countActive');
@@ -2062,23 +2332,20 @@
             const actions = item.querySelector('.app-actions');
             if (!actions) return;
             let btn = actions.querySelector(`.fsi-btn[data-fsi-pkg="${CSS.escape(pkg)}"]`);
-            const canFsi = fsiCapableApps.has(pkg) || fsiApps.has(pkg);
+            const canFsi = fsiCapableApps.has(pkg) || fsiApps.has(pkg) || savedFsiApps.has(pkg);
             if (canFsi) {
                 const isFsi = fsiApps.has(pkg);
                 if (!btn) {
                     const switchEl = actions.querySelector('.switch');
-                    const fsiTitle = escapeHtml(fsiTitleFor(isFsi));
-                    const safePkg = escapeHtml(pkg);
                     const tmp = document.createElement('div');
-                    tmp.innerHTML = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" type="button" data-fsi-pkg="${safePkg}" title="${fsiTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/></svg></button>`;
+                    tmp.innerHTML = fsiButtonHtml(pkg, isFsi);
                     if (switchEl) {
                         actions.insertBefore(tmp.firstElementChild, switchEl);
                     } else {
                         actions.appendChild(tmp.firstElementChild);
                     }
                 } else {
-                    btn.classList.toggle('fsi-active', isFsi);
-                    btn.title = fsiTitleFor(isFsi);
+                    setIconButtonState(btn, 'fsi-active', isFsi, fsiTitleFor(isFsi), pkg);
                 }
             } else if (btn) {
                 btn.remove();
@@ -2102,7 +2369,10 @@
 
     function setViewFilter(filter) {
         viewFilter = filter;
-        document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app'));
+        document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => {
+            el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app');
+            el.setAttribute('aria-pressed', 'false');
+        });
 
         const tabEl = document.getElementById(
             filter === 'ALL' ? 'tabFilterAll' :
@@ -2116,6 +2386,7 @@
         );
         if (tabEl) {
             tabEl.classList.add('active');
+            tabEl.setAttribute('aria-pressed', 'true');
             if (filter === 'ENABLED') tabEl.classList.add('enabled');
             if (filter === 'DISABLED') tabEl.classList.add('disabled');
             if (filter === 'ACTIVE') tabEl.classList.add('active-app');
@@ -2136,9 +2407,9 @@
         const listTitle = document.getElementById('listTitle');
 
         if (!currentMode || !hasStatusData) {
-            if (btnAll) btnAll.className = 'mode-btn';
-            if (btnWhite) btnWhite.className = 'mode-btn';
-            if (btnBlack) btnBlack.className = 'mode-btn';
+            if (btnAll) { btnAll.className = 'mode-btn'; btnAll.setAttribute('aria-pressed', 'false'); }
+            if (btnWhite) { btnWhite.className = 'mode-btn'; btnWhite.setAttribute('aria-pressed', 'false'); }
+            if (btnBlack) { btnBlack.className = 'mode-btn'; btnBlack.setAttribute('aria-pressed', 'false'); }
             if (listTitle) listTitle.textContent = t('list.title.all');
             if (statusLoadFailed) {
                 if (badge) {
@@ -2164,6 +2435,9 @@
         btnAll.className = 'mode-btn' + (currentMode === 'ALL' ? ' active' : '');
         btnWhite.className = 'mode-btn' + (currentMode === 'WHITELIST' ? ' active whitelist' : '');
         btnBlack.className = 'mode-btn' + (currentMode === 'BLACKLIST' ? ' active blacklist' : '');
+        btnAll.setAttribute('aria-pressed', currentMode === 'ALL' ? 'true' : 'false');
+        btnWhite.setAttribute('aria-pressed', currentMode === 'WHITELIST' ? 'true' : 'false');
+        btnBlack.setAttribute('aria-pressed', currentMode === 'BLACKLIST' ? 'true' : 'false');
 
         if (currentMode === 'ALL') {
             badge.textContent = t('badge.all');
@@ -2280,11 +2554,17 @@
         }
 
         if (installedApps.length === 0) {
-            if (statusLoadFailed && !hasStatusData) {
-                renderStatusLoadErrorInList();
-            } else {
-                document.getElementById('appList').innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('list.empty'))}</div>`;
+            removeSentinel();
+            const listEl = document.getElementById('appList');
+            if (listEl) {
+                listEl.scrollTop = 0;
+                if (statusLoadFailed && !hasStatusData) {
+                    renderStatusLoadErrorInList();
+                } else {
+                    listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('list.empty'))}</div>`;
+                }
             }
+            updateCounts();
             return;
         }
 
@@ -2310,6 +2590,7 @@
         removeSentinel();
         const listEl = document.getElementById('appList');
         listEl.innerHTML = '';
+        listEl.scrollTop = 0;
 
         if (filteredApps.length === 0) {
             listEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 20px; font-size: 0.75rem;">${escapeHtml(t('list.noMatch'))}</div>`;
@@ -2321,6 +2602,27 @@
         updateCounts();
     }
 
+    function iconButtonAriaLabel(titleText, pkg) {
+        const firstLine = String(titleText || '').split('\n')[0];
+        return firstLine ? `${firstLine} — ${pkg}` : String(pkg || '');
+    }
+
+    function setIconButtonState(btn, activeClass, isActive, titleText, pkg) {
+        if (!btn) return;
+        btn.classList.toggle(activeClass, !!isActive);
+        btn.title = titleText;
+        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        btn.setAttribute('aria-label', iconButtonAriaLabel(titleText, pkg));
+    }
+
+    function fsiButtonHtml(pkg, isFsi) {
+        const title = fsiTitleFor(isFsi);
+        const safePkg = escapeHtml(pkg);
+        const safeTitle = escapeHtml(title);
+        const safeAria = escapeHtml(iconButtonAriaLabel(title, pkg));
+        return `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" type="button" data-fsi-pkg="${safePkg}" title="${safeTitle}" aria-label="${safeAria}" aria-pressed="${isFsi ? 'true' : 'false'}"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/></svg></button>`;
+    }
+
     function generateAppItemHtml(pkg, isChecked, isStopped) {
         const safePkg = escapeHtml(pkg);
         const sliderClass = currentMode === 'BLACKLIST' ? 'rose' : (currentMode === 'WHITELIST' ? 'cyan' : '');
@@ -2330,26 +2632,28 @@
                 ? `<span class="status-pill status-neutral" data-badge-pkg="${safePkg}">—</span>`
                 : `<span class="status-pill status-neutral" data-badge-pkg="${safePkg}"><span class="skeleton skeleton-text" style="width: 36px; height: 10px;"></span></span>`);
 
-        const canFsi = fsiCapableApps.has(pkg) || fsiApps.has(pkg);
+        const canFsi = fsiCapableApps.has(pkg) || fsiApps.has(pkg) || savedFsiApps.has(pkg);
         let fsiBtnHtml = '';
         if (canFsi) {
-            const isFsi = fsiApps.has(pkg);
-            const fsiTitle = escapeHtml(fsiTitleFor(isFsi));
-            fsiBtnHtml = `<button class="fsi-btn ${isFsi ? 'fsi-active' : ''}" type="button" data-fsi-pkg="${safePkg}" title="${fsiTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/></svg></button>`;
+            fsiBtnHtml = fsiButtonHtml(pkg, fsiApps.has(pkg));
         }
 
         let keepBtnHtml = '';
         if (keepMode === 'SELECTED') {
             const isKeep = keepApps.has(pkg);
-            const keepTitle = escapeHtml(isKeep ? t('keep.btn.active') : t('keep.btn.hint'));
-            keepBtnHtml = `<button class="keep-btn ${isKeep ? 'keep-active' : ''}" type="button" data-keep-pkg="${safePkg}" title="${keepTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></button>`;
+            const keepTitleRaw = isKeep ? t('keep.btn.active') : t('keep.btn.hint');
+            const keepTitle = escapeHtml(keepTitleRaw);
+            const keepAria = escapeHtml(iconButtonAriaLabel(keepTitleRaw, pkg));
+            keepBtnHtml = `<button class="keep-btn ${isKeep ? 'keep-active' : ''}" type="button" data-keep-pkg="${safePkg}" title="${keepTitle}" aria-label="${keepAria}" aria-pressed="${isKeep ? 'true' : 'false'}"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></button>`;
         }
 
         let unfoldBtnHtml = '';
         if (unfoldMode === 'SELECTED' && !isUnfoldUnavailable()) {
             const isUnfold = unfoldApps.has(pkg);
-            const unfoldTitle = escapeHtml(isUnfold ? t('unfold.btn.active') : t('unfold.btn.hint'));
-            unfoldBtnHtml = `<button class="unfold-btn ${isUnfold ? 'unfold-active' : ''}" type="button" data-unfold-pkg="${safePkg}" title="${unfoldTitle}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg></button>`;
+            const unfoldTitleRaw = isUnfold ? t('unfold.btn.active') : t('unfold.btn.hint');
+            const unfoldTitle = escapeHtml(unfoldTitleRaw);
+            const unfoldAria = escapeHtml(iconButtonAriaLabel(unfoldTitleRaw, pkg));
+            unfoldBtnHtml = `<button class="unfold-btn ${isUnfold ? 'unfold-active' : ''}" type="button" data-unfold-pkg="${safePkg}" title="${unfoldTitle}" aria-label="${unfoldAria}" aria-pressed="${isUnfold ? 'true' : 'false'}"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-8 3l4 4h-2.5v3h-3v-3H8l4-4z"/></svg></button>`;
         }
 
         const actionCount = 1 + (keepBtnHtml ? 1 : 0) + (unfoldBtnHtml ? 1 : 0) + (fsiBtnHtml ? 1 : 0);
@@ -2357,10 +2661,10 @@
         return `
             <div class="app-item ${isChecked ? 'selected' : ''}${actionCount >= 4 ? ' has-4-actions' : ''}" data-pkg="${safePkg}">
                 <div class="app-main">
-                    <div class="app-pkg-container" data-copy-pkg="${safePkg}">
+                    <div class="app-pkg-container" data-copy-pkg="${safePkg}" role="button" tabindex="0" aria-label="${safePkg}">
                         <span class="app-pkg">${renderFormattedPkg(pkg)}</span>
-                        <span class="copy-icon">
-                            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
+                        <span class="copy-icon" aria-hidden="true">
+                            <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>
                         </span>
                     </div>
                     <div class="app-meta-row">${badgeHtml}</div>
@@ -2370,7 +2674,7 @@
                     ${unfoldBtnHtml}
                     ${fsiBtnHtml}
                     <label class="switch">
-                        <input type="checkbox" data-toggle-pkg="${safePkg}" ${isChecked ? 'checked' : ''}>
+                        <input type="checkbox" data-toggle-pkg="${safePkg}" aria-label="${safePkg}" ${isChecked ? 'checked' : ''}>
                         <span class="slider ${sliderClass}"></span>
                     </label>
                 </div>
@@ -2420,7 +2724,7 @@
         if ('IntersectionObserver' in window) {
             if (!sentinelObserver) {
                 sentinelObserver = new IntersectionObserver((entries) => {
-                    if (entries[0] && entries[0].isIntersecting) {
+                    if (entries.some(e => e.isIntersecting)) {
                         renderNextChunk();
                     }
                 }, { root: listEl, rootMargin: '100px' });
@@ -2533,8 +2837,7 @@
         const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
         const btn = el ? el.querySelector(`.fsi-btn[data-fsi-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
-            btn.classList.toggle('fsi-active', isActive);
-            btn.title = fsiTitleFor(isActive);
+            setIconButtonState(btn, 'fsi-active', isActive, fsiTitleFor(isActive), pkg);
         }
         if (viewFilter === 'FSI' && !isActive && el) {
             removeFilteredItemFromDOM(pkg, el);
@@ -2572,7 +2875,10 @@
         if (!hasStatusData) {
             Object.keys(ids).forEach(m => {
                 const el = document.getElementById(ids[m]);
-                if (el) el.className = 'mode-btn';
+                if (el) {
+                    el.className = 'mode-btn';
+                    el.setAttribute('aria-pressed', 'false');
+                }
             });
             if (actions) actions.style.display = 'none';
             if (statusLoadFailed) {
@@ -2593,13 +2899,22 @@
 
         Object.keys(ids).forEach(m => {
             const el = document.getElementById(ids[m]);
-            if (el) el.className = 'mode-btn' + (keepMode === m ? (m === 'OFF' ? ' active' : ' active keep') : '');
+            if (el) {
+                const active = keepMode === m;
+                el.className = 'mode-btn' + (active ? (m === 'OFF' ? ' active' : ' active keep') : '');
+                el.setAttribute('aria-pressed', active ? 'true' : 'false');
+            }
         });
         const keepCount = countInstalledInSet(keepApps);
         if (desc) {
-            let text = t(keepMode === 'OFF' ? 'keep.desc.off' : (keepMode === 'ALL' ? 'keep.desc.all' : 'keep.desc.selected'), { n: keepCount });
-            if (keepHookActive === false) text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('keep.inactive')) + '</span>';
-            desc.innerHTML = text;
+            desc.textContent = t(keepMode === 'OFF' ? 'keep.desc.off' : (keepMode === 'ALL' ? 'keep.desc.all' : 'keep.desc.selected'), { n: keepCount });
+            if (keepHookActive === false) {
+                desc.appendChild(document.createElement('br'));
+                const warnSpan = document.createElement('span');
+                warnSpan.style.color = 'var(--accent-rose-text)';
+                warnSpan.textContent = t('keep.inactive');
+                desc.appendChild(warnSpan);
+            }
         }
         if (actions) actions.style.display = keepMode === 'SELECTED' ? '' : 'none';
         if (badge) {
@@ -2619,9 +2934,15 @@
         }
         if (keepMode !== 'SELECTED' && viewFilter === 'KEPT') {
             viewFilter = 'ALL';
-            document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app'));
+            document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => {
+                el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app');
+                el.setAttribute('aria-pressed', 'false');
+            });
             const tabAll = document.getElementById('tabFilterAll');
-            if (tabAll) tabAll.classList.add('active');
+            if (tabAll) {
+                tabAll.classList.add('active');
+                tabAll.setAttribute('aria-pressed', 'true');
+            }
         }
     }
 
@@ -2634,8 +2955,7 @@
         const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
         const btn = el ? el.querySelector(`.keep-btn[data-keep-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
-            btn.classList.toggle('keep-active', isActive);
-            btn.title = isActive ? t('keep.btn.active') : t('keep.btn.hint');
+            setIconButtonState(btn, 'keep-active', isActive, isActive ? t('keep.btn.active') : t('keep.btn.hint'), pkg);
         }
         if (viewFilter === 'KEPT' && !isActive && el) {
             removeFilteredItemFromDOM(pkg, el);
@@ -2700,6 +3020,7 @@
                 if (el) {
                     el.className = 'mode-btn';
                     el.disabled = false;
+                    el.setAttribute('aria-pressed', 'false');
                 }
             });
             if (actions) actions.style.display = 'none';
@@ -2723,17 +3044,22 @@
         Object.keys(ids).forEach(m => {
             const el = document.getElementById(ids[m]);
             if (el) {
+                const active = !unfoldUnavailable && unfoldMode === m;
                 el.disabled = unfoldUnavailable;
-                el.className = 'mode-btn' + (!unfoldUnavailable && unfoldMode === m ? (m === 'OFF' ? ' active' : ' active unfold') : '');
+                el.className = 'mode-btn' + (active ? (m === 'OFF' ? ' active' : ' active unfold') : '');
+                el.setAttribute('aria-pressed', active ? 'true' : 'false');
             }
         });
         const unfoldCount = countInstalledInSet(unfoldApps);
         if (desc) {
-            let text = t(unfoldMode === 'OFF' ? 'unfold.desc.off' : (unfoldMode === 'ALL' ? 'unfold.desc.all' : 'unfold.desc.selected'), { n: unfoldCount });
+            desc.textContent = t(unfoldMode === 'OFF' ? 'unfold.desc.off' : (unfoldMode === 'ALL' ? 'unfold.desc.all' : 'unfold.desc.selected'), { n: unfoldCount });
             if (unfoldUnavailable) {
-                text += '<br><span style="color: var(--accent-rose-text);">' + escapeHtml(t('unfold.unavailable')) + '</span>';
+                desc.appendChild(document.createElement('br'));
+                const warnSpan = document.createElement('span');
+                warnSpan.style.color = 'var(--accent-rose-text)';
+                warnSpan.textContent = t('unfold.unavailable');
+                desc.appendChild(warnSpan);
             }
-            desc.innerHTML = text;
         }
         if (actions) actions.style.display = (!unfoldUnavailable && unfoldMode === 'SELECTED') ? '' : 'none';
         if (badge) {
@@ -2753,9 +3079,15 @@
         }
         if ((unfoldUnavailable || unfoldMode !== 'SELECTED') && viewFilter === 'UNFOLD') {
             viewFilter = 'ALL';
-            document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app'));
+            document.querySelectorAll('#appPanelBody .filter-tab').forEach(el => {
+                el.classList.remove('active', 'enabled', 'disabled', 'active-app', 'stopped-app', 'kept-app', 'unfold-app', 'fsi-app');
+                el.setAttribute('aria-pressed', 'false');
+            });
             const tabAll = document.getElementById('tabFilterAll');
-            if (tabAll) tabAll.classList.add('active');
+            if (tabAll) {
+                tabAll.classList.add('active');
+                tabAll.setAttribute('aria-pressed', 'true');
+            }
         }
     }
 
@@ -2768,8 +3100,7 @@
         const el = document.querySelector(`#appList .app-item[data-pkg="${CSS.escape(pkg)}"]`);
         const btn = el ? el.querySelector(`.unfold-btn[data-unfold-pkg="${CSS.escape(pkg)}"]`) : null;
         if (btn) {
-            btn.classList.toggle('unfold-active', isActive);
-            btn.title = isActive ? t('unfold.btn.active') : t('unfold.btn.hint');
+            setIconButtonState(btn, 'unfold-active', isActive, isActive ? t('unfold.btn.active') : t('unfold.btn.hint'), pkg);
         }
         if (viewFilter === 'UNFOLD' && !isActive && el) {
             removeFilteredItemFromDOM(pkg, el);
@@ -2811,11 +3142,12 @@
     let notifOn = null;
     let notifOff = null;
     let notifBusy = false;
+    let notifLoading = false;
     let notifReqId = 0;
     let notifLoadAttempted = false;
     let notifPanelOpen = false;
     let notifFilter = 'ALL'; // 'OFF' | 'ALL' | 'ON'
-    // Apps pinned in the OFF view while open so toggled rows stay in place
+    // Apps pinned in the OFF or ON view while open so toggled rows stay in place
     let notifPinned = new Set();
     let notifFilteredEntries = [];
     let notifRenderedCount = 0;
@@ -2830,26 +3162,48 @@
             : `${m[2]} (${t('notif.dual')} ${m[1]})`;
     }
 
-    async function loadNotifStatus() {
+    async function loadNotifStatus(opts) {
+        if (notifLoading) return;
+        notifLoading = true;
+        const preserveWindow = !!(opts && opts.preserveWindow);
         const reqId = ++notifReqId;
         const badge = document.getElementById('notifBadge');
+        const pick = document.getElementById('btnNotifPick');
+        if (pick) pick.disabled = true;
         if (badge && (!notifOn || (notifOn.size === 0 && (!notifOff || notifOff.size === 0)))) {
             badge.className = 'status-pill status-stopped';
             badge.innerHTML = '<span class="skeleton skeleton-text" style="width: 55px; height: 11px;"></span>';
         }
-        const res = await execAction('notif_status');
-        if (reqId !== notifReqId) return;
-        notifLoadAttempted = true;
-        if (res && res.success && res.data) {
-            notifOn = new Set(res.data.on || []);
-            notifOff = new Set(res.data.off || []);
+        try {
+            const res = await execAction('notif_status');
+            if (reqId !== notifReqId) return;
+            notifLoadAttempted = true;
+            if (res && res.success && res.data) {
+                notifOn = new Set(res.data.on || []);
+                notifOff = new Set(res.data.off || []);
+            }
+        } catch (e) {
+            if (reqId !== notifReqId) return;
+            notifLoadAttempted = true;
+        } finally {
+            notifLoading = false;
+            if (reqId === notifReqId) {
+                renderNotif({ preserveWindow: preserveWindow });
+            } else if (pick) {
+                pick.disabled = false;
+            }
         }
-        renderNotif();
     }
 
     function setNotifFilter(filter) {
         notifFilter = filter;
-        notifPinned = filter === 'OFF' && notifOff ? new Set(notifOff) : new Set();
+        if (filter === 'OFF' && notifOff) {
+            notifPinned = new Set(notifOff);
+        } else if (filter === 'ON' && notifOn) {
+            notifPinned = new Set(notifOn);
+        } else {
+            notifPinned = new Set();
+        }
         renderNotif();
     }
 
@@ -2869,16 +3223,17 @@
             : '';
         const safeEntry = escapeHtml(entry);
         const safePkg = escapeHtml(displayPkg);
+        const safeLabel = escapeHtml(formatNotifEntryName(entry));
         return `
             <div class="app-item ${isOn ? 'selected' : ''}" data-notif-pkg="${safeEntry}">
                 <div class="app-main">
-                    <div class="app-pkg-container" data-copy-pkg="${safePkg}">
+                    <div class="app-pkg-container" data-copy-pkg="${safePkg}" role="button" tabindex="0" aria-label="${safePkg}">
                         <span class="app-pkg">${dualBadge}${renderFormattedPkg(displayPkg)}</span>
                     </div>
                 </div>
                 <div class="app-actions">
                     <label class="switch">
-                        <input type="checkbox" data-notif-toggle="${safeEntry}" ${isOn ? 'checked' : ''} ${notifBusy ? 'disabled' : ''}>
+                        <input type="checkbox" data-notif-toggle="${safeEntry}" aria-label="${safeLabel}" ${isOn ? 'checked' : ''} ${notifBusy ? 'disabled' : ''}>
                         <span class="slider cyan"></span>
                     </label>
                 </div>
@@ -2924,6 +3279,9 @@
             });
         } else if (notifFilter === 'ON') {
             source = new Set(notifOn || []);
+            notifPinned.forEach(p => {
+                if ((notifOn && notifOn.has(p)) || (notifOff && notifOff.has(p))) source.add(p);
+            });
         } else {
             source = new Set([...(notifOff || []), ...(notifOn || [])]);
         }
@@ -2958,29 +3316,33 @@
         }
     }
 
-    function renderNotif(opts) {
+    function updateNotifChrome() {
         const badge = document.getElementById('notifBadge');
         const panel = document.getElementById('notifPanel');
         const allOn = document.getElementById('btnNotifAllOn');
         const pick = document.getElementById('btnNotifPick');
-        if (!badge || !panel) return;
+        if (!badge || !panel) return false;
         if (!notifOn || (notifOn.size === 0 && (!notifOff || notifOff.size === 0))) {
             badge.className = 'status-pill status-stopped';
             badge.textContent = t('notif.badge.unknown');
             if (allOn) allOn.disabled = true;
             if (pick) {
                 pick.style.display = '';
+                pick.disabled = notifLoading;
                 pick.textContent = t('rom.refresh');
+                pick.setAttribute('aria-expanded', 'false');
             }
             panel.style.display = 'none';
-            return;
+            return false;
         }
         badge.className = 'status-pill ' + (notifOff.size ? 'status-stopped' : 'status-running');
         badge.textContent = notifOff.size ? t('notif.badge', { on: notifOn.size, off: notifOff.size }) : t('notif.badge.allOn');
-        if (allOn) allOn.disabled = notifBusy || !notifOff.size;
+        if (allOn) allOn.disabled = notifBusy || notifLoading || !notifOff.size;
         if (pick) {
             pick.style.display = (notifOff.size || notifOn.size || notifPanelOpen) ? '' : 'none';
+            pick.disabled = notifLoading;
             pick.textContent = t(notifPanelOpen ? 'notif.pick.hide' : 'notif.pick.show');
+            pick.setAttribute('aria-expanded', notifPanelOpen ? 'true' : 'false');
         }
 
         const cOff = document.getElementById('countNotifOff');
@@ -2993,9 +3355,45 @@
         const tabOff = document.getElementById('tabNotifOff');
         const tabAll = document.getElementById('tabNotifAll');
         const tabOn = document.getElementById('tabNotifOn');
-        if (tabOff) tabOff.className = 'filter-tab' + (notifFilter === 'OFF' ? ' active notif-off' : '');
-        if (tabAll) tabAll.className = 'filter-tab' + (notifFilter === 'ALL' ? ' active' : '');
-        if (tabOn) tabOn.className = 'filter-tab' + (notifFilter === 'ON' ? ' active notif-on' : '');
+        if (tabOff) {
+            tabOff.className = 'filter-tab' + (notifFilter === 'OFF' ? ' active notif-off' : '');
+            tabOff.setAttribute('aria-pressed', notifFilter === 'OFF' ? 'true' : 'false');
+        }
+        if (tabAll) {
+            tabAll.className = 'filter-tab' + (notifFilter === 'ALL' ? ' active' : '');
+            tabAll.setAttribute('aria-pressed', notifFilter === 'ALL' ? 'true' : 'false');
+        }
+        if (tabOn) {
+            tabOn.className = 'filter-tab' + (notifFilter === 'ON' ? ' active notif-on' : '');
+            tabOn.setAttribute('aria-pressed', notifFilter === 'ON' ? 'true' : 'false');
+        }
+        return true;
+    }
+
+    function setNotifSwitchesDisabled(disabled) {
+        document.querySelectorAll('#notifList input[data-notif-toggle]').forEach(el => {
+            el.disabled = !!disabled;
+        });
+    }
+
+    function updateNotifRowsInDOM(entries) {
+        if (!Array.isArray(entries) || !entries.length) return;
+        const list = document.getElementById('notifList');
+        if (!list) return;
+        entries.forEach(entry => {
+            const safeSel = CSS.escape(entry);
+            const row = list.querySelector(`.app-item[data-notif-pkg="${safeSel}"]`);
+            if (!row) return;
+            const isOn = !!(notifOn && notifOn.has(entry));
+            row.classList.toggle('selected', isOn);
+            const chk = row.querySelector(`input[data-notif-toggle="${safeSel}"]`);
+            if (chk) chk.checked = isOn;
+        });
+    }
+
+    function renderNotif(opts) {
+        const panel = document.getElementById('notifPanel');
+        if (!updateNotifChrome() || !panel) return;
 
         if (!notifPanelOpen) {
             panel.style.display = 'none';
@@ -3006,6 +3404,7 @@
     }
 
     function toggleNotifList() {
+        if (notifLoading) return;
         if (!notifOn || (notifOn.size === 0 && (!notifOff || notifOff.size === 0))) {
             loadNotifStatus();
             return;
@@ -3013,7 +3412,7 @@
         notifPanelOpen = !notifPanelOpen;
         if (notifPanelOpen) {
             notifFilter = notifOff.size ? 'OFF' : 'ALL';
-            notifPinned = notifFilter === 'OFF' ? new Set(notifOff) : new Set();
+            notifPinned = notifFilter === 'OFF' ? new Set(notifOff) : (notifFilter === 'ON' ? new Set(notifOn) : new Set());
             const searchEl = document.getElementById('notifSearchInput');
             if (searchEl) searchEl.value = '';
         } else {
@@ -3023,12 +3422,18 @@
     }
 
     async function notifApply(payload) {
-        if (notifBusy) return null;
+        if (notifBusy || notifLoading) return null;
         notifBusy = true;
         const reqId = ++notifReqId;
-        renderNotif({ preserveWindow: true });
+        const isSinglePkg = Array.isArray(payload && payload.packages) && payload.packages.length === 1;
+        const targetEntries = Array.isArray(payload && payload.packages) ? payload.packages.slice() : null;
+        // Disable switches in place without destroying the DOM so the focused
+        // checkbox stays mounted and does not flicker back to its old state.
+        updateNotifChrome();
+        setNotifSwitchesDisabled(true);
         let res = null;
         let failedApply = false;
+        let updatedEntries = [];
         try {
             res = await execAction('notif_set', payload);
             const data = res && res.data;
@@ -3040,8 +3445,17 @@
                     if (!notifOn) notifOn = new Set();
                     if (!notifOff) notifOff = new Set();
                     // The reply only lists the apps it checked.
-                    onArr.forEach(pkg => { notifOff.delete(pkg); notifOn.add(pkg); });
-                    offArr.forEach(pkg => { notifOn.delete(pkg); notifOff.add(pkg); });
+                    onArr.forEach(pkg => {
+                        notifOff.delete(pkg);
+                        notifOn.add(pkg);
+                        if (notifFilter === 'OFF' || notifFilter === 'ON') notifPinned.add(pkg);
+                    });
+                    offArr.forEach(pkg => {
+                        notifOn.delete(pkg);
+                        notifOff.add(pkg);
+                        if (notifFilter === 'OFF' || notifFilter === 'ON') notifPinned.add(pkg);
+                    });
+                    updatedEntries = onArr.concat(offArr);
                 }
             } else {
                 failedApply = true;
@@ -3052,10 +3466,17 @@
             showToast(t('notif.toast.failed'));
         } finally {
             notifBusy = false;
-            renderNotif({ preserveWindow: true });
+            if (isSinglePkg && notifPanelOpen) {
+                // Keep the row DOM intact to preserve scroll position and focus.
+                updateNotifRowsInDOM(updatedEntries.length ? updatedEntries : targetEntries);
+                updateNotifChrome();
+                setNotifSwitchesDisabled(false);
+            } else {
+                renderNotif({ preserveWindow: true });
+            }
         }
         if (failedApply) {
-            loadNotifStatus();
+            loadNotifStatus({ preserveWindow: true });
             return null;
         }
         return (res && res.success && res.data) ? res.data : null;
@@ -3076,14 +3497,14 @@
     }
 
     async function notifAllOn() {
-        if (notifBusy) return;
+        if (notifBusy || notifLoading) return;
         showToast(t('notif.toast.working'));
         const data = await notifApply({ state: 'on', scope: 'all' });
         if (data) {
             if (data.failed > 0 && !data.changed) {
                 showToast(t('notif.toast.failed'));
             } else if (data.failed > 0) {
-                showToast(t('notif.toast.allOn', { n: data.changed }) + ' (' + t('notif.toast.failed') + ': ' + data.failed + ')');
+                showToast(t('notif.toast.allOn', { n: data.changed }) + ' (' + t('notif.toast.failedCount', { n: data.failed }) + ')');
             } else {
                 showToast(t('notif.toast.allOn', { n: data.changed }));
             }
@@ -3129,8 +3550,23 @@
     /* === Import & Export Preset / Full Profile System === */
     let modalMode = 'import_pkgs';
     let exportProfileInProgress = false;
+    let importProfileInProgress = false;
+    let ioModalSessionId = 0;
+    let ioModalOpener = null;
+    let diagModalOpener = null;
     const PKG_IMPORT_PLACEHOLDER = 'com.whatsapp\norg.telegram.messenger\ncom.bKash.customerapp';
     const PROFILE_IMPORT_PLACEHOLDER = '{\n  "version": 1,\n  "mode": "WHITELIST",\n  "packages": ["com.whatsapp"]\n}';
+
+    function captureModalOpener() {
+        const el = document.activeElement;
+        return (el && el !== document.body && typeof el.focus === 'function') ? el : null;
+    }
+
+    function restoreModalFocus(opener) {
+        if (opener && document.contains(opener) && typeof opener.focus === 'function') {
+            try { opener.focus(); } catch (e) {}
+        }
+    }
 
     function updateBodyModalLock() {
         const ioModal = document.getElementById('ioModal');
@@ -3158,6 +3594,8 @@
 
     function openImportModal() {
         modalMode = 'import_pkgs';
+        ioModalSessionId++;
+        ioModalOpener = captureModalOpener();
         const modal = document.getElementById('ioModal');
         const textarea = document.getElementById('modalTextarea');
         const clearBtn = document.getElementById('modalClearBtn');
@@ -3169,6 +3607,7 @@
         textarea.value = '';
         if (clearBtn) clearBtn.style.display = '';
         applyBtn.style.display = 'inline-flex';
+        applyBtn.disabled = false;
         modal.classList.add('show');
         updateBodyModalLock();
         setTimeout(() => textarea.focus(), 100);
@@ -3185,10 +3624,13 @@
             return;
         }
 
+        const opener = captureModalOpener();
         copyText(pkgList).then(() => {
             showToast(t('toast.exported', { n: exportPkgs.length }));
         }).catch(() => {
             modalMode = 'export_pkgs';
+            ioModalSessionId++;
+            ioModalOpener = opener;
             const modal = document.getElementById('ioModal');
             const textarea = document.getElementById('modalTextarea');
             const clearBtn = document.getElementById('modalClearBtn');
@@ -3200,15 +3642,17 @@
             textarea.value = pkgList;
             if (clearBtn) clearBtn.style.display = '';
             applyBtn.style.display = 'inline-flex';
+            applyBtn.disabled = false;
             modal.classList.add('show');
             updateBodyModalLock();
-            textarea.select();
+            setTimeout(() => { textarea.focus(); textarea.select(); }, 50);
         });
     }
 
     async function exportFullProfile() {
         if (exportProfileInProgress) return;
         exportProfileInProgress = true;
+        const opener = captureModalOpener();
         const btn = document.getElementById('btnBackupProfile');
         if (btn) btn.disabled = true;
         try {
@@ -3223,6 +3667,8 @@
                 showToast(t('profile.toast.exported'));
             } catch (e) {
                 modalMode = 'export_profile';
+                ioModalSessionId++;
+                ioModalOpener = opener;
                 const modal = document.getElementById('ioModal');
                 const textarea = document.getElementById('modalTextarea');
                 const clearBtn = document.getElementById('modalClearBtn');
@@ -3234,9 +3680,10 @@
                 textarea.value = jsonStr;
                 if (clearBtn) clearBtn.style.display = '';
                 applyBtn.style.display = 'inline-flex';
+                applyBtn.disabled = false;
                 modal.classList.add('show');
                 updateBodyModalLock();
-                textarea.select();
+                setTimeout(() => { textarea.focus(); textarea.select(); }, 50);
             }
         } finally {
             exportProfileInProgress = false;
@@ -3246,6 +3693,8 @@
 
     function openProfileImportModal() {
         modalMode = 'import_profile';
+        ioModalSessionId++;
+        ioModalOpener = captureModalOpener();
         const modal = document.getElementById('ioModal');
         const textarea = document.getElementById('modalTextarea');
         const clearBtn = document.getElementById('modalClearBtn');
@@ -3257,6 +3706,7 @@
         textarea.value = '';
         if (clearBtn) clearBtn.style.display = '';
         applyBtn.style.display = 'inline-flex';
+        applyBtn.disabled = importProfileInProgress;
         modal.classList.add('show');
         updateBodyModalLock();
         setTimeout(() => textarea.focus(), 100);
@@ -3298,9 +3748,10 @@
     }
 
     async function applyProfileImport() {
+        if (importProfileInProgress || saveConfigInProgress) return;
         const rawText = (document.getElementById('modalTextarea').value || '').trim();
         if (!rawText) {
-            showToast(t('toast.noInput'));
+            showToast(t('toast.noProfile'));
             return;
         }
         let parsed;
@@ -3311,22 +3762,43 @@
             showToast(t('profile.toast.invalid'));
             return;
         }
+        importProfileInProgress = true;
+        const sessionAtStart = ioModalSessionId;
         const applyBtn = document.getElementById('modalApplyBtn');
+        const isSameSession = () => {
+            const modal = document.getElementById('ioModal');
+            return modal && modal.classList.contains('show') && ioModalSessionId === sessionAtStart && modalMode === 'import_profile';
+        };
         if (applyBtn) applyBtn.disabled = true;
+        let importSucceeded = false;
         try {
             const res = await execAction('import_profile', parsed, { useStdin: true });
             if (res && res.success) {
-                closeModal();
-                showToast(t('profile.toast.imported'));
-                // Reload all live settings cleanly without corrupting savedMode if reload fails
-                await loadStatus({ forceReplaceDraft: true });
+                importSucceeded = true;
+                // Only close the modal if it is still the same import session.
+                if (isSameSession()) {
+                    closeModal();
+                }
+                const warnMsg = (res.data && res.data.warning) ? String(res.data.warning).trim() : '';
+                if ((res.data && res.data.unfold_applied === false) || warnMsg) {
+                    showToast(t('toast.savedWithWarning', { msg: warnMsg || t('unfold.unavailable') }));
+                } else {
+                    showToast(t('profile.toast.imported'));
+                }
             } else {
                 showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
         } catch (e) {
             showToast(joinErr(t('alert.saveError'), e.message));
         } finally {
-            if (applyBtn) applyBtn.disabled = false;
+            importProfileInProgress = false;
+            if (applyBtn && (!document.getElementById('ioModal').classList.contains('show') || isSameSession())) {
+                applyBtn.disabled = false;
+            }
+        }
+        if (importSucceeded) {
+            // Reload all live settings cleanly without holding the modal button locked.
+            await loadStatus({ forceReplaceDraft: true });
         }
     }
 
@@ -3340,6 +3812,7 @@
     function openDiagnosticsModal() {
         const modal = document.getElementById('diagModal');
         if (!modal) return;
+        diagModalOpener = captureModalOpener();
         if (!pushTestInProgress) {
             lastPushTestState = null;
             renderPushTestResult();
@@ -3348,6 +3821,10 @@
         updateBodyModalLock();
         populatePushTestSelect();
         loadDiagnostics();
+        setTimeout(() => {
+            const closeBtn = modal.querySelector('.modal-close');
+            if (closeBtn) closeBtn.focus();
+        }, 50);
     }
 
     function closeDiagModal(e) {
@@ -3359,6 +3836,9 @@
                 renderPushTestResult();
             }
             updateBodyModalLock();
+            const opener = diagModalOpener;
+            diagModalOpener = null;
+            restoreModalFocus(opener);
         }
     }
 
@@ -3538,7 +4018,7 @@
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.mcs'))}</span>${diagPill(mcsLabel, mcsCls)}</div>`
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.pk'))}</span>${diagPill(pkLabel + (diag.gms_wall_rules && diag.gms_wall_rules !== 'unknown' ? ` (${t('diag.val.wall_rules', { n: diag.gms_wall_rules })})` : ''), pkCls)}</div>`
                 + `<div class="diag-row"><span>${escapeHtml(t('diag.row.gms'))}</span>${diagPill(gmsLabel, gmsCls)}</div>`
-                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.dual'))}</span>${diagPill(dualLabel, diag.dual_users ? 'status-running' : 'status-stopped')}</div>`;
+                + `<div class="diag-row"><span>${escapeHtml(t('diag.row.dual'))}</span>${diagPill(dualLabel, diag.dual_users ? 'status-running' : 'status-neutral')}</div>`;
             if (diag.conflicts) {
                 rows += `<div class="diag-row"><span>${escapeHtml(t('diag.row.conflicts'))}</span>${diagPill(diag.conflicts, 'status-fail')}</div>`;
             }
@@ -3561,7 +4041,7 @@
                             : ((rawSt === 'disabled' || isNaSkip) ? 'disabled' : 'skip'));
                     const note = entry.note ? `${k.toUpperCase()}: ${entry.note}` : `${k.toUpperCase()}: ${rawSt || 'unknown'}`;
                     const icon = st === 'pass' ? '' : (st === 'disabled' ? '–' : (st === 'fail' ? '×' : '!'));
-                    return `<span class="diag-vec-pill ${st}" title="${escapeHtml(note)}" data-vec-note="${escapeHtml(note)}">${escapeHtml(k.toUpperCase())}${icon ? ' ' + icon : ''}</span>`;
+                    return `<button type="button" class="diag-vec-pill ${st}" title="${escapeHtml(note)}" aria-label="${escapeHtml(note)}" data-vec-note="${escapeHtml(note)}">${escapeHtml(k.toUpperCase())}${icon ? ' ' + icon : ''}</button>`;
                 }).join('');
             } else {
                 vecSection.style.display = '';
@@ -3632,10 +4112,11 @@
         const btn = document.getElementById('btnRunPushTest');
         const pkg = sel ? sel.value : '';
         if (!pkg) {
-            showToast(t('toast.noInput'));
+            showToast(t('diag.push.noTarget'));
             return;
         }
         pushTestInProgress = true;
+        if (sel) sel.disabled = true;
         if (btn) {
             btn.disabled = true;
             btn.style.opacity = '0.7';
@@ -3668,6 +4149,7 @@
             renderPushTestResult();
         } finally {
             pushTestInProgress = false;
+            if (sel) sel.disabled = false;
             if (btn) {
                 btn.disabled = false;
                 btn.style.opacity = '';
@@ -3682,15 +4164,22 @@
         }
         const d = lastDiagData;
         const diag = d.diag || {};
+        const modeSummary = hasStatusData
+            ? ('Mode: ' + (savedMode || 'unknown')
+                + ' | Keep: ' + savedKeepMode + ' (' + countInstalledInSet(savedKeepApps) + ')'
+                + ' | Unfold: ' + savedUnfoldMode + ' (' + countInstalledInSet(savedUnfoldApps) + ')'
+                + ' | WakeGrace: ' + wakeGraceEnabled)
+            : 'Mode: unknown | Keep: unknown | Unfold: unknown | WakeGrace: unknown';
+        const pkBootSummary = hasStatusData ? String(currentPkBoot) : 'unknown';
         const lines = [
             '=== XNotifyFix Diagnostic Report ===',
             'Firmware: ' + ((romState && romState.current) || 'unknown') + ' (Patched: ' + ((romState && romState.stored) || 'unknown') + ')',
-            'Mode: ' + (savedMode || 'ALL') + ' | Keep: ' + savedKeepMode + ' (' + countInstalledInSet(savedKeepApps) + ') | Unfold: ' + savedUnfoldMode + ' (' + countInstalledInSet(savedUnfoldApps) + ') | WakeGrace: ' + wakeGraceEnabled,
+            modeSummary,
             'Framework: services=' + (diag.live_services || '?') + ', miui=' + (diag.live_miui || '?'),
             'Mount: ' + (diag.mount_mode || '?') + ' (metamodule=' + (diag.metamodule || 'none') + ', conflicts=' + (diag.conflicts || 'none') + ')',
             'AOT: ' + (diag.aot_status || '?') + ' (odex=' + (diag.aot_odex_count || '0') + ')',
             'GMS: mcs=' + (diag.gms_mcs || '?') + ', doze=' + (diag.gms_doze || '?') + ', greezer=' + (diag.gms_greezer || '?'),
-            'PowerKeeper: gms_control=' + (diag.pk_gms_control || '?') + ', gms_wall_rules=' + (diag.gms_wall_rules || '?') + ', boot_apply=' + currentPkBoot,
+            'PowerKeeper: gms_control=' + (diag.pk_gms_control || '?') + ', gms_wall_rules=' + (diag.gms_wall_rules || '?') + ', boot_apply=' + pkBootSummary,
             'Dual Users: ' + (diag.dual_users || 'none') + ' | Boot Attempts: ' + (diag.boot_attempts || '0')
         ];
         const report = (d && d.patch_report) || lastPatchReport || null;
@@ -3711,7 +4200,7 @@
         copyText(lines.join('\n')).then(() => {
             showToast(t('diag.toast.copied'));
         }).catch(() => {
-            showToast(joinErr(t('alert.saveFail'), t('err.clipboardFail')));
+            showToast(t('err.clipboardFail'));
         });
     }
 
@@ -3720,6 +4209,9 @@
             const modal = document.getElementById('ioModal');
             if (modal) modal.classList.remove('show');
             updateBodyModalLock();
+            const opener = ioModalOpener;
+            ioModalOpener = null;
+            restoreModalFocus(opener);
         }
     }
 
@@ -3754,33 +4246,46 @@
         showToast(t('toast.imported', { n: matchCount }));
     }
 
-    function copyText(str) {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            return navigator.clipboard.writeText(str);
-        }
+    function copyTextExecCommand(str) {
         return new Promise((resolve, reject) => {
             const el = document.createElement('textarea');
             el.value = str;
+            el.readOnly = true;
+            el.setAttribute('aria-hidden', 'true');
             el.style.position = 'fixed';
+            el.style.top = '0';
+            el.style.left = '-9999px';
             el.style.opacity = '0';
             document.body.appendChild(el);
+            el.focus();
             el.select();
+            try {
+                el.setSelectionRange(0, str.length);
+            } catch (e) {}
             try {
                 const ok = document.execCommand('copy');
                 document.body.removeChild(el);
                 if (ok) resolve();
                 else reject(new Error(t('err.clipboardFail')));
             } catch (err) {
-                document.body.removeChild(el);
+                if (el.parentNode) document.body.removeChild(el);
                 reject(err);
             }
         });
     }
 
+    function copyText(str) {
+        const text = String(str == null ? '' : str);
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            return navigator.clipboard.writeText(text).catch(() => copyTextExecCommand(text));
+        }
+        return copyTextExecCommand(text);
+    }
+
     let saveConfigInProgress = false;
 
     async function saveConfiguration() {
-        if (saveConfigInProgress || !hasStatusData || !currentMode) return;
+        if (saveConfigInProgress || importProfileInProgress || !hasStatusData || !currentMode) return;
         saveConfigInProgress = true;
         const saveBtn = document.querySelector('#saveBar .save-btn');
         const discardBtn = document.getElementById('btnDiscardDraft');
@@ -3791,6 +4296,7 @@
         if (discardBtn) {
             discardBtn.disabled = true;
         }
+        let needReloadForUnfold = false;
         try {
             const payload = {
                 mode: currentMode,
@@ -3802,21 +4308,43 @@
                 unfold_packages: Array.from(unfoldApps)
             };
             const res = await execAction('save_config', payload, { useStdin: true });
-            if (res.success) {
+            if (res && res.success) {
                 statusReqId++;
+                const data = res.data || {};
+                const warnMsg = data.warning ? String(data.warning).trim() : '';
+                const unfoldWarn = (data.unfold_applied === false) || !!warnMsg;
+                const serverUnfoldPkgs = Array.isArray(data.unfold_packages) ? data.unfold_packages : null;
+
                 savedMode = payload.mode;
                 savedApps = new Set(payload.packages);
                 savedFsiApps = new Set(payload.fsi_packages);
                 savedKeepMode = payload.keep_mode;
                 savedKeepApps = new Set(payload.keep_packages);
                 savedUnfoldMode = payload.unfold_mode;
-                savedUnfoldApps = new Set(payload.unfold_packages);
+                if (serverUnfoldPkgs) {
+                    savedUnfoldApps = new Set(serverUnfoldPkgs);
+                    // Only replace the draft unfold set if the user did not edit it while saving.
+                    if (!setsDiffer(unfoldApps, new Set(payload.unfold_packages))) {
+                        unfoldApps = new Set(serverUnfoldPkgs);
+                    }
+                    updateUnfoldUI();
+                    updateCounts();
+                } else {
+                    savedUnfoldApps = new Set(payload.unfold_packages);
+                    if (unfoldWarn) {
+                        needReloadForUnfold = true;
+                    }
+                }
                 syncDirtyFields();
                 checkDraftChanges();
                 saveStateCache();
-                showToast(t('toast.saved'));
+                if (unfoldWarn) {
+                    showToast(t('toast.savedWithWarning', { msg: warnMsg || t('unfold.unavailable') }));
+                } else {
+                    showToast(t('toast.saved'));
+                }
             } else {
-                showToast(joinErr(t('alert.saveFail'), (res.data && res.data.message) || res.stderr || t('err.unknown')));
+                showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
         } catch (e) {
             showToast(joinErr(t('alert.saveError'), e.message));
@@ -3829,6 +4357,9 @@
             if (discardBtn) {
                 discardBtn.disabled = false;
             }
+        }
+        if (needReloadForUnfold) {
+            await loadStatus();
         }
     }
 
@@ -3890,6 +4421,14 @@
                     toggleApp(input.getAttribute('data-toggle-pkg'), input.checked);
                 }
             });
+            appListEl.addEventListener('keydown', (e) => {
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                const copyBox = e.target.closest('.app-pkg-container[data-copy-pkg]');
+                if (copyBox) {
+                    e.preventDefault();
+                    copyPkg(e, copyBox.getAttribute('data-copy-pkg'));
+                }
+            });
         }
 
         const notifListEl = document.getElementById('notifList');
@@ -3905,6 +4444,14 @@
                 const input = e.target.closest('input[data-notif-toggle]');
                 if (input) {
                     toggleNotif(input.getAttribute('data-notif-toggle'), input.checked);
+                }
+            });
+            notifListEl.addEventListener('keydown', (e) => {
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                const copyBox = e.target.closest('.app-pkg-container[data-copy-pkg]');
+                if (copyBox) {
+                    e.preventDefault();
+                    copyPkg(e, copyBox.getAttribute('data-copy-pkg'));
                 }
             });
         }
@@ -3969,19 +4516,28 @@
 
     // 1. Bind delegated listeners & instant hydration from localStorage (0ms)
     initListDelegation();
+    setSaveBarVisible(false);
     initCachedI18n();
     hydrateFromCache();
 
     // 2. Initialize dictionaries and refresh live status asynchronously
     initI18n().finally(() => {
-        applyI18n();
+        if (hasAnyDict()) {
+            applyI18n();
+        } else {
+            document.documentElement.classList.remove('i18n-pending');
+        }
         updateModeUI();
         updateKeepUI();
         updateUnfoldUI();
-        updateWakeGraceUI();
-        updateAlertFixUI(null, true);
-        updateSoundFixUI();
-        updateChannelSyncUI();
+        if (!wakeGraceSaveInProgress) updateWakeGraceUI();
+        if (!isSoundCardWriting()) {
+            updateAlertFixUI(null, true);
+            updateSoundFixUI();
+        }
+        if (!channelSyncSaveInProgress && !channelSyncRunInProgress) {
+            updateChannelSyncUI();
+        }
         renderGmsParityState();
         if (romState) renderRomStatus();
         loadStatus();

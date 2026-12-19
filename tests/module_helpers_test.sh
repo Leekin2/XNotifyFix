@@ -28,6 +28,7 @@ export TEST_INC="OS3.0.307.0.WOKCNXM"
 export TEST_REGION="cn"
 export TEST_BUILD_REGION=""
 export TEST_PK_GMS_VAL="true"
+export TEST_PK_GMS_STATE="$WORK/pk_gms.state"
 export TEST_GREEZER_DUMP=""
 export TEST_DEX2OAT_RC="0"
 export TEST_PM_LOG="$WORK/pm.log"
@@ -89,8 +90,18 @@ cat > "$WORK/bin/pm" <<'STUB'
 printf '%s\n' "$*" >> "$TEST_PM_LOG"
 case "${1:-}" in
   path)
-    if [ -n "${TEST_PM_MISSING_PKG:-}" ] && [ "${2:-}" = "$TEST_PM_MISSING_PKG" ]; then
-      exit 1
+    _pm_pkg="${2:-}"
+    if [ -n "${TEST_PM_MISSING_PKG:-}" ]; then
+      for _mp in $TEST_PM_MISSING_PKG; do
+        [ "$_pm_pkg" = "$_mp" ] && exit 1
+      done
+    fi
+    if [ -n "${TEST_PM_INSTALLED_ONLY:-}" ] && [ "$_pm_pkg" != "android" ]; then
+      _pm_found=0
+      for _ip in $TEST_PM_INSTALLED_ONLY; do
+        [ "$_pm_pkg" = "$_ip" ] && { _pm_found=1; break; }
+      done
+      [ "$_pm_found" -eq 1 ] || exit 1
     fi
     echo "package:/system/framework/framework-res.apk"
     exit 0
@@ -122,7 +133,7 @@ case "${1:-}" in
     if [ -n "${TEST_PERM_DB:-}" ] && [ -n "$pkg" ] && [ "$perm" = "android.permission.POST_NOTIFICATIONS" ]; then
       val="true"
       [ "$act" = "revoke" ] && val="false"
-      grep -Fv "${u}:${pkg}=" "$TEST_PERM_DB" > "${TEST_PERM_DB}.tmp" 2>/dev/null || :
+      awk -F= -v k="${u}:${pkg}" '$1 != k { print }' "$TEST_PERM_DB" > "${TEST_PERM_DB}.tmp" 2>/dev/null || :
       mv -f "${TEST_PERM_DB}.tmp" "$TEST_PERM_DB"
       echo "${u}:${pkg}=${val}" >> "$TEST_PERM_DB"
     fi
@@ -206,19 +217,19 @@ if { [ "$act" = "put" ] || [ "$act" = "delete" ]; } && [ "${TEST_SETTINGS_FAIL_P
 fi
 case "$act" in
   list)
-    grep "^${ns}:" "$TEST_SETTINGS_DB" 2>/dev/null | sed "s/^${ns}://"
+    awk -v pfx="${ns}:" 'index($0, pfx) == 1 { print substr($0, length(pfx) + 1) }' "$TEST_SETTINGS_DB" 2>/dev/null
     ;;
   get)
-    v=$(grep "^${ns}:${key}=" "$TEST_SETTINGS_DB" 2>/dev/null | tail -n1 | cut -d= -f2-)
+    v=$(awk -v pfx="${ns}:${key}=" 'index($0, pfx) == 1 { val = substr($0, length(pfx) + 1) } END { print val }' "$TEST_SETTINGS_DB" 2>/dev/null)
     [ -n "$v" ] && echo "$v" || echo "null"
     ;;
   put)
-    grep -v "^${ns}:${key}=" "$TEST_SETTINGS_DB" > "$TEST_SETTINGS_DB.tmp" 2>/dev/null || :
+    awk -v pfx="${ns}:${key}=" 'index($0, pfx) != 1 { print }' "$TEST_SETTINGS_DB" > "$TEST_SETTINGS_DB.tmp" 2>/dev/null || :
     mv -f "$TEST_SETTINGS_DB.tmp" "$TEST_SETTINGS_DB"
-    echo "${ns}:${key}=${val}" >> "$TEST_SETTINGS_DB"
+    printf '%s:%s=%s\n' "$ns" "$key" "$val" >> "$TEST_SETTINGS_DB"
     ;;
   delete)
-    grep -v "^${ns}:${key}=" "$TEST_SETTINGS_DB" > "$TEST_SETTINGS_DB.tmp" 2>/dev/null || :
+    awk -v pfx="${ns}:${key}=" 'index($0, pfx) != 1 { print }' "$TEST_SETTINGS_DB" > "$TEST_SETTINGS_DB.tmp" 2>/dev/null || :
     mv -f "$TEST_SETTINGS_DB.tmp" "$TEST_SETTINGS_DB"
     ;;
 esac
@@ -253,6 +264,10 @@ if [ "${1:-}" = "query" ]; then
     *gms_control*)
       if [ -n "${TEST_PK_GMS_RAW:-}" ]; then
         printf '%s\n' "$TEST_PK_GMS_RAW"
+      elif [ -n "${TEST_PK_GMS_STATE:-}" ] && [ -s "$TEST_PK_GMS_STATE" ]; then
+        echo "Row: 0 name=gms_control, value=$(cat "$TEST_PK_GMS_STATE")"
+      elif [ -n "${TEST_PK_GMS_EMPTY_RAW:-}" ]; then
+        printf '%s\n' "$TEST_PK_GMS_EMPTY_RAW"
       else
         echo "Row: 0 name=gms_control, value=${TEST_PK_GMS_VAL:-true}"
       fi
@@ -281,7 +296,28 @@ elif [ "${1:-}" = "call" ]; then
           ;;
       esac
       ;;
-    *setFoldImportance*|*PUT_misc*)
+    *PUT_misc*)
+      _pk_arg=""
+      _pk_val=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --arg) _pk_arg="${2:-}"; shift 2 ;;
+          --extra)
+            case "${2:-}" in
+              value:s:*) _pk_val="${2#value:s:}" ;;
+            esac
+            shift 2
+            ;;
+          *) shift ;;
+        esac
+      done
+      if [ "$_pk_arg" = "gms_control" ] && [ -n "$_pk_val" ] && [ -n "${TEST_PK_GMS_STATE:-}" ]; then
+        printf '%s\n' "$_pk_val" > "$TEST_PK_GMS_STATE"
+      fi
+      echo "Result: Bundle[{}]"
+      exit 0
+      ;;
+    *setFoldImportance*|*setSound*|*setVibrate*|*setShowOnKeyguard*|*setFloat*)
       echo "Result: Bundle[{}]"
       exit 0
       ;;
@@ -324,6 +360,16 @@ case "${TEST_PS_MODE:-}" in
     exit 0
     ;;
 esac
+if [ -n "${TEST_PS_USER_OUTPUT:-}" ]; then
+  for a in "$@"; do
+    case "$a" in
+      USER,*|*,USER)
+        printf '%s\n' "$TEST_PS_USER_OUTPUT"
+        exit 0
+        ;;
+    esac
+  done
+fi
 if [ -n "${TEST_PS_OUTPUT:-}" ]; then
   printf '%s\n' "$TEST_PS_OUTPUT"
   exit 0
@@ -392,6 +438,23 @@ check() {
     fi
 }
 
+mount_log_has_bind_ro() {
+    local log="$1" pat="$2"
+    grep -F -- '-o bind' "$log" | grep -Fq -- "$pat" && \
+    grep -F -- 'remount,ro,bind' "$log" | grep -Fq -- "$pat"
+}
+
+reset_cgi_state() {
+    rm -rf "$WORK"/data/fcm_* "${EXEC_MOD:-$WORK/nonexistent}/stock_settings.conf" "$TEST_PK_GMS_STATE"
+    : > "$TEST_SETTINGS_DB"
+    : > "$TEST_SETTINGS_LOG"
+    : > "$TEST_CONTENT_LOG"
+    : > "$TEST_PM_LOG"
+    : > "$TEST_AM_LOG"
+    : > "$TEST_PERM_DB"
+    : > "$TEST_CMD_LOG"
+}
+
 echo "== Module Helpers, Metamodule, Notifications, CGI & Static Checks =="
 
 # ── 1. archive_aot_cache shift-2 regression ──────────────────────────────────
@@ -434,15 +497,38 @@ detect_rom_profile
 check "explicit Global *MIXM* with ro.miui.region=CN stays global" "global" "$ROM_REGION"
 TEST_REGION="cn"
 
-# acquire_file_lock atomic stale dead-PID lock reclamation
+# acquire_file_lock atomic stale dead-PID lock reclamation (PID > pid_max)
+_pid_max="$(cat /proc/sys/kernel/pid_max 2>/dev/null | tr -cd '0-9')"
+[ -n "$_pid_max" ] && [ "$_pid_max" -gt 0 ] 2>/dev/null || _pid_max=4194304
+DEAD_PID="$((_pid_max + 9999))"
 STALE_LOCK="$WORK/data/test_stale.lock"
 mkdir -p "$STALE_LOCK"
-echo "999999" > "$STALE_LOCK/pid"
+echo "$DEAD_PID" > "$STALE_LOCK/pid"
+check "computed dead PID above pid_max is not alive" 1 "$(kill -0 "$DEAD_PID" 2>/dev/null; echo $?)"
 acquire_file_lock "$STALE_LOCK" 5
 check "acquire_file_lock reclaims dead-PID stale lock" 0 "$?"
 check "acquire_file_lock leaves no .stale.* residue" 0 "$(ls -d "$WORK/data"/test_stale.lock.stale.* 2>/dev/null | wc -l)"
 release_file_lock "$STALE_LOCK"
 check "release_file_lock removes lock dir" 0 "$([ -d "$STALE_LOCK" ] && echo 1 || echo 0)"
+
+# release_file_lock must refuse to drop a lock owned by a different PID
+FOREIGN_LOCK="$WORK/data/test_foreign.lock"
+mkdir -p "$FOREIGN_LOCK"
+_resolve_self_pid
+echo "$((_SELF_PID + 1))" > "$FOREIGN_LOCK/pid"
+release_file_lock "$FOREIGN_LOCK"
+check "release_file_lock refuses to remove lock owned by another PID" 1 "$([ -d "$FOREIGN_LOCK" ] && echo 1 || echo 0)"
+rm -rf "$FOREIGN_LOCK"
+
+# acquire_file_lock reclaims empty-PID lock older than 60s
+OLD_EMPTY_LOCK="$WORK/data/test_empty_old.lock"
+mkdir -p "$OLD_EMPTY_LOCK"
+if touch -d '2 minutes ago' "$OLD_EMPTY_LOCK" 2>/dev/null; then
+    acquire_file_lock "$OLD_EMPTY_LOCK" 5
+    check "acquire_file_lock reclaims >60s empty-PID stale lock" 0 "$?"
+    release_file_lock "$OLD_EMPTY_LOCK"
+fi
+rm -rf "$OLD_EMPTY_LOCK"
 
 TEST_SDK=33; TEST_INC="V14.0.7.0.TKUMIXM"; TEST_REGION="global"
 detect_rom_profile
@@ -609,8 +695,9 @@ check "collect_diagnostics HyperOS 4 GMS frozen=142s -> monitored" "monitored" "
 TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  reason=NO_RESTRICT_APP\n  [com.google.android.gms.dual] uid=99910259\n    frozen=45s  bg=200s\n')"
 DIAG_GZ_DUAL="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
 check "collect_diagnostics parses comma-separated uid:10259,99910259 (Dual Apps frozen -> monitored)" "monitored" "$(printf '%s\n' "$DIAG_GZ_DUAL" | grep '^gms_greezer=' | cut -d= -f2)"
-PARSED_UIDS="$(pm list packages -U com.google.android.gms | grep -E '^package:com\.google\.android\.gms ' | grep -o 'uid:[0-9,]*' | cut -d: -f2 | tr ',' '\n' | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-check "comma-separated pm -U extracts both 10259 and 99910259" "10259 99910259" "$PARSED_UIDS"
+TEST_GREEZER_DUMP="$(printf 'GreezerService:\n  [com.google.android.gms] uid=10259\n    frozen=0s  latestNoControl: reason=NO_RESTRICT_APP\n  [com.google.android.gms.dual] uid=99910259\n    frozen=0s  latestNoControl: reason=NO_RESTRICT_APP\n')"
+DIAG_GZ_DUAL_EX="$(DIAG_SS_MAPS="$WORK/ss.maps" collect_diagnostics "$WORK/mod")"
+check "collect_diagnostics reports exempt when both 10259 and 99910259 have active exemption" "exempt" "$(printf '%s\n' "$DIAG_GZ_DUAL_EX" | grep '^gms_greezer=' | cut -d= -f2)"
 
 # Red-Team gms_greezer negative & positive cases (#155)
 # (a) Greezer History THAW line must NEVER be treated as exempt -> unknown
@@ -689,16 +776,42 @@ PK_GLOBAL_CONF="$WORK/data/miui14_global_missing.conf"
 PK_GLOBAL_EXIST="$WORK/data/miui14_global_existing.conf"
 rm -f "$PK_GLOBAL_CONF" "$PK_GLOBAL_EXIST"
 printf 'keep_existing=1\n' > "$PK_GLOBAL_EXIST"
+export TEST_SDK=33 TEST_INC="V14.0.7.0.TKUMIXM" TEST_REGION="global"
+ROM_REGION=""
 export TEST_PK_GMS_RAW="No result found."
 backup_powerkeeper_state "$PK_GLOBAL_CONF"
 PK_GLOBAL_RC1=$?
 backup_powerkeeper_state "$PK_GLOBAL_EXIST"
 PK_GLOBAL_RC2=$?
 unset TEST_PK_GMS_RAW
-check "backup_powerkeeper_state returns 1 when content query exits 0 with 'No result found.'" 1 "$PK_GLOBAL_RC1"
-check "backup_powerkeeper_state creates/writes nothing on 'No result found.'" 0 "$([ -e "$PK_GLOBAL_CONF" ] && echo 1 || echo 0)"
-check "backup_powerkeeper_state returns 1 on existing conf when query has no value=" 1 "$PK_GLOBAL_RC2"
-check "backup_powerkeeper_state leaves existing conf untouched on 'No result found.'" "keep_existing=1" "$(cat "$PK_GLOBAL_EXIST")"
+check "backup_powerkeeper_state returns 1 on Global ROM when content query exits 0 with 'No result found.'" 1 "$PK_GLOBAL_RC1"
+check "backup_powerkeeper_state creates/writes nothing on Global ROM 'No result found.'" 0 "$([ -e "$PK_GLOBAL_CONF" ] && echo 1 || echo 0)"
+check "backup_powerkeeper_state returns 1 on Global ROM existing conf when query has no value=" 1 "$PK_GLOBAL_RC2"
+check "backup_powerkeeper_state leaves Global ROM existing conf untouched on 'No result found.'" "keep_existing=1" "$(cat "$PK_GLOBAL_EXIST")"
+
+# Clean HyperOS 4.0 CN ROM (e.g. OS4.0.5.0.XOACNXM.D02): live PowerKeeper provider returns
+# "No result found." until gms_control is first written; CN in-memory default is true (active),
+# so backup and diagnostics must treat it as true and disarmable (never unknown).
+export TEST_SDK=37 TEST_INC="OS4.0.5.0.XOACNXM.D02" TEST_REGION="cn"
+ROM_REGION=""
+PK_CN_NOROW_CONF="$WORK/data/cn_norow_stock.conf"
+rm -f "$PK_CN_NOROW_CONF" "$TEST_PK_GMS_STATE"
+export TEST_PK_GMS_RAW="No result found."
+backup_powerkeeper_state "$PK_CN_NOROW_CONF"
+PK_CN_RC=$?
+check "backup_powerkeeper_state succeeds on clean CN ROM with 'No result found.'" 0 "$PK_CN_RC"
+check "backup_powerkeeper_state records powerkeeper_gms_control=true on clean CN ROM 'No result found.'" 1 \
+    "$(grep -Fqx 'powerkeeper_gms_control=true' "$PK_CN_NOROW_CONF" && echo 1 || echo 0)"
+CN_NOROW_DIAG=$(collect_diagnostics "$WORK/nonexistent_mod")
+check "collect_diagnostics reports pk_gms_control=true on clean CN ROM with 'No result found.'" "true" \
+    "$(printf '%s\n' "$CN_NOROW_DIAG" | awk -F= '$1=="pk_gms_control"{print $2}')"
+export TEST_SDK=33 TEST_INC="V14.0.7.0.TKUMIXM" TEST_REGION="global"
+GLOB_NOROW_DIAG=$(collect_diagnostics "$WORK/nonexistent_mod")
+check "collect_diagnostics reports pk_gms_control=global_na on Global ROM with 'No result found.'" "global_na" \
+    "$(printf '%s\n' "$GLOB_NOROW_DIAG" | awk -F= '$1=="pk_gms_control"{print $2}')"
+unset TEST_PK_GMS_RAW
+export TEST_SDK=36 TEST_INC="OS3.0.307.0.WOKCNXM" TEST_REGION="cn"
+ROM_REGION=""
 
 # ── 5d. probe_unfold_provider & apply_unfold_policy state transitions ────────
 UNFOLD_CONF="$WORK/data/unfold_stock.conf"
@@ -823,7 +936,7 @@ cat > "$WORK/pfd_bin/mount" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$PFD_MOUNT_LOG"
 case "$*" in
-  *miui-services.jar*) exit 1 ;;
+  *-o\ bind*miui-services.jar*) exit 1 ;;
   *) exit 0 ;;
 esac
 STUB
@@ -839,7 +952,8 @@ chmod 0755 "$WORK/pfd_bin/mount" "$WORK/pfd_bin/umount" "$PFD_MOD/post-fs-data.s
     export PATH DALVIK_CACHE_ROOT PFD_MOUNT_LOG PFD_UMOUNT_LOG
     sh "$PFD_MOD/post-fs-data.sh" >/dev/null 2>&1
 )
-check "post-fs-data actually entered mount_stealth_jar for services.jar and miui-services.jar" 1 "$(grep -Fq 'services.jar' "$PFD_MOUNT_LOG" && grep -Fq 'miui-services.jar' "$PFD_MOUNT_LOG" && echo 1 || echo 0)"
+check "post-fs-data bind+remount,ro mounted services.jar and attempted bind on miui-services.jar" 1 \
+    "$(mount_log_has_bind_ro "$PFD_MOUNT_LOG" "$PFD_SYS/system/framework/services.jar" && grep -F -- '-o bind' "$PFD_MOUNT_LOG" | grep -Fq -- "$PFD_SYS/system_ext/framework/miui-services.jar" && echo 1 || echo 0)"
 check "post-fs-data rollback_mounts unmounted previously mounted services.jar" 1 "$(grep -Fq "$PFD_SYS/system/framework/services.jar" "$PFD_UMOUNT_LOG" && echo 1 || echo 0)"
 check "post-fs-data logged rolling back on miui-services.jar failure" 1 "$(grep -Fq 'rolling back' "$PFD_MOD/repatch.log" 2>/dev/null && echo 1 || echo 0)"
 check "post-fs-data rollback_mounts cleans AOT leftovers on mount failure" 0 "$(ls "$PFD_DC/arm64" 2>/dev/null | wc -l)"
@@ -861,6 +975,9 @@ TEST_DEX2OAT_RC=0
 verify_patched_jars "$WORK/mod/missing.jar" "/system/framework/services.jar" "$WORK/mod/m.jar" "/system_ext/framework/miui-services.jar"
 check "verify_patched_jars fails closed (rc=1) when staged jar missing" 1 "$?"
 
+VERIFY_NODEX_RC="$( ( resolve_dex2oat() { :; }; verify_patched_jars "$WORK/mod/s.jar" "/system/framework/services.jar" "$WORK/mod/m.jar" "/system_ext/framework/miui-services.jar"; echo $? ) )"
+check "verify_patched_jars returns 2 when dex2oat binary is missing" 2 "$VERIFY_NODEX_RC"
+
 # ── 7. WebUI cgi-bin/exec mock tests ─────────────────────────────────────────
 EXEC_MOD="$WORK/exec_mod"
 mkdir -p "$EXEC_MOD/webroot/cgi-bin"
@@ -879,12 +996,13 @@ echo 'last=log with "quotes" and C:\path'
 EOF
 chmod 0755 "$EXEC_MOD/repatch.sh"
 
-# Test status JSON validity
-STATUS_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+# Test status JSON validity (isolated clean CGI state; invoke with POSIX sh)
+reset_cgi_state
+STATUS_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
 check "exec status emits valid JSON" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok"' "$STATUS_JSON" 2>/dev/null; echo $?)"
 
 # Test save_config + preservation of FSI_PKG when omitted
-SAVE1="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"],"fsi_packages":["com.example.voip"],"keep_mode":"SELECTED","keep_packages":["com.example.chat"]}')"
+SAVE1="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"],"fsi_packages":["com.example.voip"],"keep_mode":"SELECTED","keep_packages":["com.example.chat"]}')"
 check "exec save_config returns ok" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$SAVE1" 2>/dev/null; echo $?)"
 check "save_config persisted MODE=WHITELIST" 1 "$(grep -Fqx 'MODE=WHITELIST' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 check "save_config persisted KEEP_NOTIF=SELECTED" 1 "$(grep -Fqx 'KEEP_NOTIF=SELECTED' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
@@ -892,55 +1010,113 @@ check "save_config persisted KEEP_PKG=com.example.chat" 1 "$(grep -Fqx 'KEEP_PKG
 check "save_config persisted FSI_PKG=com.example.voip" 1 "$(grep -Fqx 'FSI_PKG=com.example.voip' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 
 # Older payload omitting fsi_packages must keep existing FSI_PKG
-bash "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"]}' >/dev/null
+sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"]}' >/dev/null
 check "save_config preserves FSI_PKG when key omitted" 1 "$(grep -Fqx 'FSI_PKG=com.example.voip' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 
 # Test set_alert_fix
-ALERT_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" set_alert_fix '{"group_alert_fix":true,"anti_mute_update":false,"unthrottle_alert":true}')"
+ALERT_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_alert_fix '{"group_alert_fix":true,"anti_mute_update":false,"unthrottle_alert":true}')"
 check "exec set_alert_fix emits valid JSON with expected flags" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["group_alert_fix"] is True and d["anti_mute_update"] is False and d["unthrottle_alert"] is True' "$ALERT_JSON" 2>/dev/null; echo $?)"
 
 # Test notif_status & notif_set (including Dual Apps 999:pkg)
-NSTAT_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" notif_status)"
+NSTAT_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" notif_status)"
 check "exec notif_status emits valid on/off arrays with Dual Apps" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["on"]==["com.example.chat"] and "com.example.silent" in d["off"] and "999:com.example.chat" in d["off"]' "$NSTAT_JSON" 2>/dev/null; echo $?)"
 check "exec notif_status updates module.prop card with User 0 counts only" 1 "$( { grep -Fq '🔔 1 on · 🔕 1 off' "$EXEC_MOD/module.prop" || grep -Fq '🔔 1 açık · 🔕 1 kapalı' "$EXEC_MOD/module.prop"; } && echo 1 || echo 0)"
-NSET_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" notif_set '{"state":"on","packages":["com.example.silent","999:com.example.chat"]}')"
+NSET_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" notif_set '{"state":"on","packages":["com.example.silent","999:com.example.chat"]}')"
 check "exec notif_set user 0 + Dual Apps returns changed=2" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["changed"]==2 and d["failed"]==0' "$NSET_JSON" 2>/dev/null; echo $?)"
 
 # Test repatch_status JSON escaping
-RSTAT_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" repatch_status)"
+RSTAT_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" repatch_status)"
 check "exec repatch_status escapes quotes & backslashes into valid JSON" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and "\"quotes\"" in d["last"]' "$RSTAT_JSON" 2>/dev/null; echo $?)"
 
-# Test set_pk_gms uses miuiAuto for com.android.vending (v1.5 regression guard)
-: > "$TEST_CONTENT_LOG"
-bash "$EXEC_MOD/webroot/cgi-bin/exec" set_pk_gms false >/dev/null
+# Regression: Toybox tr octal range bug (\000-\010) must NOT strip literal '-' hyphens from patch_report.json
+printf '{"strategy":"HyperOS 4.0","vectors":{"v2":{"status":"pass","note":"Screen-OFF C2DM Thaw"},"v3":{"status":"pass","note":"-> return-void\000\001"}}}\n' > "$EXEC_MOD/patch_report.json"
+PR_HYPHEN_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "read_json_file_or_null preserves literal '-' hyphens while stripping NUL/0x01 control bytes" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d["patch_report"]["vectors"]; assert v["v2"]["note"]=="Screen-OFF C2DM Thaw" and v["v3"]["note"]=="-> return-void"' "$PR_HYPHEN_JSON" 2>/dev/null; echo $?)"
+rm -f "$EXEC_MOD/patch_report.json"
+
+# Test clean HyperOS 4.0 CN ROM with "No result found." -> status=true -> set_pk_gms false -> false
+reset_cgi_state
+export TEST_SDK=37 TEST_INC="OS4.0.5.0.XOACNXM.D02" TEST_REGION="cn"
+export TEST_PK_GMS_EMPTY_RAW="No result found."
+CN_NOROW_STATUS="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "exec status reports powerkeeper_gms_control=true on clean CN ROM 'No result found.'" "true" \
+    "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gms_parity"]["powerkeeper_gms_control"])' "$CN_NOROW_STATUS" 2>/dev/null)"
+CN_NOROW_DISARM="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_pk_gms false)"
+CN_NOROW_DISARM_RC=$?
+check "exec set_pk_gms false succeeds from CN ROM 'No result found.' state" 0 "$CN_NOROW_DISARM_RC"
+check "exec set_pk_gms false transitions CN ROM 'No result found.' to false" "false" \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok"; print(d["powerkeeper_gms_control"])' "$CN_NOROW_DISARM" 2>/dev/null)"
+unset TEST_PK_GMS_EMPTY_RAW
+# Numeric 0/1 normalization + fail-closed provider error on Global ROM
+export TEST_PK_GMS_RAW="Row: 0 name=gms_control, value=0"
+CN_NUM0_STATUS="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "exec status normalizes numeric gms_control value=0 to false" "false" \
+    "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gms_parity"]["powerkeeper_gms_control"])' "$CN_NUM0_STATUS" 2>/dev/null)"
+export TEST_PK_GMS_RAW="Row: 0 name=gms_control, value=1"
+CN_NUM1_STATUS="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "exec status normalizes numeric gms_control value=1 to true" "true" \
+    "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gms_parity"]["powerkeeper_gms_control"])' "$CN_NUM1_STATUS" 2>/dev/null)"
+unset TEST_PK_GMS_RAW
+export TEST_SDK=33 TEST_INC="V14.0.7.0.TKUMIXM" TEST_REGION="global"
+export TEST_CONTENT_FAIL_PK=1
+GLOB_ERR_STATUS="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+check "exec status reports unknown (not global_na) when PowerKeeper provider fails" "unknown" \
+    "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gms_parity"]["powerkeeper_gms_control"])' "$GLOB_ERR_STATUS" 2>/dev/null)"
+unset TEST_CONTENT_FAIL_PK
+export TEST_SDK=36 TEST_INC="OS3.0.307.0.WOKCNXM" TEST_REGION="cn"
+
+# Test set_pk_gms false / true / toggle with stateful content stub (real rc + JSON)
+reset_cgi_state
+TEST_PK_GMS_VAL="true"
+PK_DISARM_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_pk_gms false)"
+PK_DISARM_RC=$?
+check "exec set_pk_gms false exits 0" 0 "$PK_DISARM_RC"
+check "exec set_pk_gms false returns ok JSON with powerkeeper_gms_control=false" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["powerkeeper_gms_control"]=="false"' "$PK_DISARM_JSON" 2>/dev/null; echo $?)"
+check "exec set_pk_gms sets com.google.android.gms to noRestrict" \
+    1 "$(grep -F 'com.google.android.gms' "$TEST_CONTENT_LOG" | grep -Fq 'noRestrict' && echo 1 || echo 0)"
 check "exec set_pk_gms sets com.android.vending to miuiAuto" \
     1 "$(grep -F 'com.android.vending' "$TEST_CONTENT_LOG" | grep -Fq 'miuiAuto' && echo 1 || echo 0)"
 check "no com.android.vending noRestrict in PowerKeeper calls" \
     0 "$(grep -F 'com.android.vending' "$TEST_CONTENT_LOG" | grep -Fc 'noRestrict')"
 
+PK_REARM_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_pk_gms true)"
+PK_REARM_RC=$?
+check "exec set_pk_gms true exits 0" 0 "$PK_REARM_RC"
+check "exec set_pk_gms true returns ok JSON with powerkeeper_gms_control=true" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["powerkeeper_gms_control"]=="true"' "$PK_REARM_JSON" 2>/dev/null; echo $?)"
+
+PK_TOG_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_pk_gms toggle)"
+PK_TOG_RC=$?
+check "exec set_pk_gms toggle exits 0" 0 "$PK_TOG_RC"
+check "exec set_pk_gms toggle flips true -> false" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["powerkeeper_gms_control"]=="false"' "$PK_TOG_JSON" 2>/dev/null; echo $?)"
+
 # ── 7b. Phase 3 CGI endpoints (wake_grace, unfold, diagnose, export/import, force sync) ─
-SAVE_P3="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"],"wake_grace":false,"unfold_mode":"SELECTED","unfold_packages":["com.example.chat"]}')"
+reset_cgi_state
+SAVE_P3="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"],"wake_grace":false,"unfold_mode":"SELECTED","unfold_packages":["com.example.chat"]}')"
 check "exec save_config with wake_grace & unfold returns ok" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$SAVE_P3" 2>/dev/null; echo $?)"
 check "save_config persisted WAKE_GRACE=0" 1 "$(grep -Fqx 'WAKE_GRACE=0' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 check "save_config persisted UNFOLD_NOTIF=SELECTED" 1 "$(grep -Fqx 'UNFOLD_NOTIF=SELECTED' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 check "save_config persisted UNFOLD_PKG=com.example.chat" 1 "$(grep -Fqx 'UNFOLD_PKG=com.example.chat' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 
-STATUS_P3="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" status)"
+STATUS_P3="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
 check "exec status exposes wake_grace, unfold_mode, unfold_packages, dual_users" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["wake_grace"] is False and d["unfold_mode"]=="SELECTED" and d["unfold_packages"]==["com.example.chat"] and "999" in [str(u) for u in d["dual_users"]]' "$STATUS_P3" 2>/dev/null; echo $?)"
 
-WG_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" set_wake_grace '{"wake_grace":true}')"
+WG_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_wake_grace '{"wake_grace":true}')"
 check "exec set_wake_grace updates WAKE_GRACE=1" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["wake_grace"] is True' "$WG_JSON" 2>/dev/null; echo $?)"
 check "set_wake_grace persisted WAKE_GRACE=1" 1 "$(grep -Fqx 'WAKE_GRACE=1' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 
 printf '{"strategy":"HyperOS3","sdk":36,"os":"hyperos","region":"cn","vectors":{"v1":{"status":"pass","note":"ok"}}}\n' > "$EXEC_MOD/patch_report.json"
 printf '[2026-12-08] line with "quotes" and C:\\path\n' > "$EXEC_MOD/repatch.log"
-DIAG_JSON="$(DIAG_SS_MAPS="$WORK/ss.maps" bash "$EXEC_MOD/webroot/cgi-bin/exec" diagnose)"
+DIAG_JSON="$(DIAG_SS_MAPS="$WORK/ss.maps" sh "$EXEC_MOD/webroot/cgi-bin/exec" diagnose)"
 check "exec diagnose emits valid JSON with diag, patch_report and escaped logs" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["diag"]["aot_status"]=="aot" and d["patch_report"]["strategy"]=="HyperOS3" and len(d["logs"])==1 and "\"quotes\"" in d["logs"][0]' "$DIAG_JSON" 2>/dev/null; echo $?)"
 
-EXP_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" export_profile)"
+EXP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" export_profile)"
 check "exec export_profile returns version 1 profile JSON" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); p=d.get("profile", d); assert d["status"]=="ok" and p["version"]==1 and p["mode"]=="WHITELIST" and p["wake_grace"] is True and p["unfold_mode"]=="SELECTED"' "$EXP_JSON" 2>/dev/null; echo $?)"
 
-IMP_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" import_profile '{"version":1,"mode":"BLACKLIST","packages":["com.spam.app"],"fsi_packages":[],"keep_mode":"ALL","keep_packages":[],"wake_grace":false,"unfold_mode":"ALL","unfold_packages":[],"alert_fix":{"group_alert_fix":false,"anti_mute_update":true,"unthrottle_alert":false},"channel_sync":{"auto_sync_boot":false,"sync_sound":true,"sync_vibration":true,"sync_lockscreen":true,"sync_float":false},"pk_boot":false}')"
+IMP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" import_profile '{"version":1,"mode":"BLACKLIST","packages":["com.spam.app"],"fsi_packages":[],"keep_mode":"ALL","keep_packages":[],"wake_grace":false,"unfold_mode":"ALL","unfold_packages":[],"alert_fix":{"group_alert_fix":false,"anti_mute_update":true,"unthrottle_alert":false},"channel_sync":{"auto_sync_boot":false,"sync_sound":true,"sync_vibration":true,"sync_lockscreen":true,"sync_float":false},"pk_boot":false}')"
 check "exec import_profile succeeds" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$IMP_JSON" 2>/dev/null; echo $?)"
 check "import_profile applied MODE=BLACKLIST" 1 "$(grep -Fqx 'MODE=BLACKLIST' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 check "import_profile applied UNFOLD_NOTIF=ALL" 1 "$(grep -Fqx 'UNFOLD_NOTIF=ALL' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
@@ -949,7 +1125,7 @@ check "import_profile applied pk_boot=false" "false" "$(cat "$WORK/data/fcm_pk_b
 check "import_profile restored channel_sync (POSIX ERE)" 1 "$(grep -Fq '"auto_sync_boot":false' "$WORK/data/fcm_channel_sync.json" && echo 1 || echo 0)"
 
 # Partial profile import omitting mode & packages must preserve existing MODE & packages
-IMP_PARTIAL="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" import_profile '{"version":1,"channel_sync":{"auto_sync_boot":true,"sync_sound":true,"sync_vibration":false,"sync_lockscreen":true,"sync_float":true}}')"
+IMP_PARTIAL="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" import_profile '{"version":1,"channel_sync":{"auto_sync_boot":true,"sync_sound":true,"sync_vibration":false,"sync_lockscreen":true,"sync_float":true}}')"
 check "partial import_profile succeeds" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$IMP_PARTIAL" 2>/dev/null; echo $?)"
 check "partial import_profile preserved MODE=BLACKLIST" 1 "$(grep -Fqx 'MODE=BLACKLIST' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
 check "partial import_profile preserved wake packages" 1 "$(grep -Fqx 'com.spam.app' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
@@ -957,14 +1133,30 @@ check "partial import_profile updated sync_vibration=false" 1 "$(grep -Fq '"sync
 
 # Corrupt patch_report.json must degrade to null (never break diagnose JSON)
 printf '{corrupt-not-json}\n' > "$EXEC_MOD/patch_report.json"
-DIAG_BAD="$(DIAG_SS_MAPS="$WORK/ss.maps" bash "$EXEC_MOD/webroot/cgi-bin/exec" diagnose)"
+DIAG_BAD="$(DIAG_SS_MAPS="$WORK/ss.maps" sh "$EXEC_MOD/webroot/cgi-bin/exec" diagnose)"
 check "exec diagnose falls back to null on corrupt patch_report.json" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["patch_report"] is None' "$DIAG_BAD" 2>/dev/null; echo $?)"
 
-printf 'com.example.chat:msg_default\n' > "$WORK/data/fcm_synced_channels.txt"
-SYNC_JSON="$(bash "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
-check "exec run_channel_sync force=true returns valid ok JSON" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok"' "$SYNC_JSON" 2>/dev/null; echo $?)"
+# run_channel_sync force=true: must really sync >0 items (app + channel) and record fcm_synced_channels.txt
+reset_cgi_state
+printf 'MODE=WHITELIST\ncom.example.chat\n' > "$WORK/data/fcm_wake.conf"
+printf 'stale.entry:old\n' > "$WORK/data/fcm_synced_channels.txt"
+SYNC_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
+SYNC_RC=$?
+check "exec run_channel_sync force=true exits 0" 0 "$SYNC_RC"
+check "exec run_channel_sync force=true syncs total=2, synced=2 (synced>0)" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["total"]==2 and d["synced"]==2' "$SYNC_JSON" 2>/dev/null; echo $?)"
+check "run_channel_sync recorded app entry in fcm_synced_channels.txt" 1 \
+    "$(grep -Fqx 'com.example.chat' "$WORK/data/fcm_synced_channels.txt" && echo 1 || echo 0)"
+check "run_channel_sync recorded channel entry in fcm_synced_channels.txt" 1 \
+    "$(grep -Fqx 'com.example.chat:msg_default' "$WORK/data/fcm_synced_channels.txt" && echo 1 || echo 0)"
+check "run_channel_sync invoked setSound, setVibrate, setShowOnKeyguard, setFloat" 1 \
+    "$(grep -Fq 'setSound' "$TEST_CONTENT_LOG" && grep -Fq 'setVibrate' "$TEST_CONTENT_LOG" && grep -Fq 'setShowOnKeyguard' "$TEST_CONTENT_LOG" && grep -Fq 'setFloat' "$TEST_CONTENT_LOG" && echo 1 || echo 0)"
+SYNC_CACHED_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":false}')"
+check "exec run_channel_sync force=false skips already-cached channels (synced=0)" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["total"]==2 and d["synced"]==0' "$SYNC_CACHED_JSON" 2>/dev/null; echo $?)"
 
 # ── 7c. Stability regressions (#116): stdin 250+ pkgs, PK uppercase, hyphenated pkg, test_push U0, setFold restore ─
+reset_cgi_state
 BIG_PAYLOAD="$(python3 -c 'import json; pkgs=[f"com.bulk.app{i}" for i in range(255)]; print(json.dumps({"mode": "WHITELIST", "packages": pkgs, "unfold_mode": "SELECTED", "unfold_packages": ["com.unfold.one", "com.unfold.two"]}))')"
 BIG_RES="$(printf '%s' "$BIG_PAYLOAD" | sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config)"
 check "exec save_config handles 255 packages via stdin with spaced JSON" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$BIG_RES" 2>/dev/null; echo $?)"
@@ -976,7 +1168,15 @@ UNFOLD_REM="$(printf '%s' '{"mode":"WHITELIST","packages":["com.bulk.app0"],"unf
 check "exec save_config removing unfold pkg returns ok" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$UNFOLD_REM" 2>/dev/null; echo $?)"
 check "exec save_config restores setFoldImportance foldImportance:i:0 for removed pkg" 1 "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'com.unfold.two' | grep -Fq 'foldImportance:i:0' && echo 1 || echo 0)"
 
+# Uninstalled unfold_packages entry is filtered out via pm path & reported in warning
+UNFOLD_MISS="$(TEST_PM_MISSING_PKG="com.uninstalled.app" sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"],"unfold_mode":"SELECTED","unfold_packages":["com.example.chat","com.uninstalled.app"]}')"
+check "exec save_config skips uninstalled unfold_packages and emits warning" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and "com.uninstalled.app" in d.get("warning","")' "$UNFOLD_MISS" 2>/dev/null; echo $?)"
+check "exec save_config does not persist uninstalled unfold pkg" 0 \
+    "$(grep -Fxc 'UNFOLD_PKG=com.uninstalled.app' "$WORK/data/fcm_wake.conf")"
+
 # Uppercase PowerKeeper value=FALSE must be normalized to lowercase "false"
+rm -f "$TEST_PK_GMS_STATE"
 TEST_PK_GMS_VAL="FALSE"
 PK_UP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
 check "exec status normalizes uppercase PowerKeeper value=FALSE" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["gms_parity"]["powerkeeper_gms_control"]=="false"' "$PK_UP_JSON" 2>/dev/null; echo $?)"
@@ -993,14 +1193,34 @@ unset TEST_HYPHEN_PKG
 check "exec notif_set accepts hyphenated package name" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["changed"]==1' "$HYPH_JSON" 2>/dev/null; echo $?)"
 check "exec notif_set invoked pm grant for hyphenated package" 1 "$(grep -Fq 'grant --user 0 com.my-app.chat android.permission.POST_NOTIFICATIONS' "$TEST_PM_LOG" && echo 1 || echo 0)"
 
-# test_push isolates User 0 (User 999 Dual App running must NOT cause false woke_from_stopped=true)
+# test_push isolates User 0 (User 999 Dual App -> false; User 0 UID 10123 / u0_a123 -> true; prefix collision -> false)
 : > "$TEST_AM_LOG"
 export TEST_PS_OUTPUT="$(printf 'UID NAME\n99910123 com.example.chat\n')"
 TP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" test_push '{"package":"com.example.chat"}')"
 unset TEST_PS_OUTPUT
-check "exec test_push ignores User 999 process (woke_from_stopped=false)" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["woke_from_stopped"] is False' "$TP_JSON" 2>/dev/null; echo $?)"
+check "exec test_push ignores User 999 process (woke_from_stopped=false)" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["woke_from_stopped"] is False and d["running"] is False' "$TP_JSON" 2>/dev/null; echo $?)"
 check "exec test_push uses am force-stop --user 0" 1 "$(grep -Fq 'force-stop --user 0 com.example.chat' "$TEST_AM_LOG" && echo 1 || echo 0)"
 check "exec test_push uses am broadcast --user 0" 1 "$(grep -Fq 'broadcast --user 0 -a com.google.android.c2dm.intent.RECEIVE -p com.example.chat' "$TEST_AM_LOG" && echo 1 || echo 0)"
+
+export TEST_PS_OUTPUT="$(printf 'UID NAME\n10123 com.example.chat\n')"
+TP_POS_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" test_push '{"package":"com.example.chat"}')"
+unset TEST_PS_OUTPUT
+check "exec test_push detects woken User 0 numeric UID 10123 (woke_from_stopped=true)" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["woke_from_stopped"] is True and d["running"] is True' "$TP_POS_JSON" 2>/dev/null; echo $?)"
+
+export TEST_PS_OUTPUT="$(printf 'UID NAME\n')"
+export TEST_PS_USER_OUTPUT="$(printf 'USER NAME\nu0_a123 com.example.chat:push\n')"
+TP_USER_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" test_push '{"package":"com.example.chat"}')"
+unset TEST_PS_OUTPUT TEST_PS_USER_OUTPUT
+check "exec test_push detects woken User 0 via u0_a123 USER fallback + subprocess (woke_from_stopped=true)" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["woke_from_stopped"] is True and d["running"] is True' "$TP_USER_JSON" 2>/dev/null; echo $?)"
+
+export TEST_PS_OUTPUT="$(printf 'UID NAME\n10123 com.example.chat2\n')"
+TP_PFX_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" test_push '{"package":"com.example.chat"}')"
+unset TEST_PS_OUTPUT
+check "exec test_push rejects package prefix collision com.example.chat2 (woke_from_stopped=false)" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["woke_from_stopped"] is False' "$TP_PFX_JSON" 2>/dev/null; echo $?)"
+reset_cgi_state
 
 # Live device regression (#131): diagnose must preserve hyphens (-) while stripping control chars (\r, \x01)
 printf '{"strategy":"hyperos-cn","sdk":37,"os":"hyperos","region":"cn","vectors":{"v2":{"status":"pass","note":"Screen-OFF miui-services.jar"},"v3":{"status":"pass","note":"return-void\001"}}}\r\n' > "$EXEC_MOD/patch_report.json"
@@ -1055,7 +1275,7 @@ chmod 0755 "$EXEC_NOREPATCH/webroot/cgi-bin/exec"
 NOREPATCH_JSON="$(sh "$EXEC_NOREPATCH/webroot/cgi-bin/exec" repatch_status)"
 check "exec repatch_status returns state=unknown (never ok) when repatch.sh missing" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["state"]=="unknown"' "$NOREPATCH_JSON" 2>/dev/null; echo $?)"
 
-# ── 7d. CGI under LC_ALL=tr_TR.UTF-8: unfold_backend, whitelist case, json_escape ─
+# ── 7d. CGI unfold_backend, json_escape & LC_ALL=tr_TR.UTF-8 locale checks ───
 EXEC_TR="$WORK/exec_tr"
 EXEC_TR_DATA="$WORK/exec_tr_data"
 mkdir -p "$EXEC_TR/webroot/cgi-bin" "$EXEC_TR_DATA"
@@ -1074,53 +1294,70 @@ printf 'last=C:\\new\\path "quotes" end\\\n'
 EOF
 chmod 0755 "$EXEC_TR/repatch.sh"
 
-# status: unfold_backend="systemui" + v21_active=true when getFoldImportance returns foldImportance=0
-TR_ST_SYSUI="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=1 TEST_FOLD_IMPORTANCE=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
-check "exec status under tr_TR.UTF-8 reports unfold_backend=systemui & v21_active=true when provider works" 0 \
-    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="systemui" and d["v21_active"] is True' "$TR_ST_SYSUI" 2>/dev/null; echo $?)"
+# Always test locale-independent unfold_backend & json_escape under LC_ALL=C
+C_ST_SYSUI="$(LC_ALL=C TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=1 TEST_FOLD_IMPORTANCE=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status reports unfold_backend=systemui & v21_active=true when provider works" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="systemui" and d["v21_active"] is True' "$C_ST_SYSUI" 2>/dev/null; echo $?)"
 
-# status: unfold_backend="none" + v21_active=false when content fails or returns empty
-TR_ST_FAIL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=fail sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
-check "exec status under tr_TR.UTF-8 reports unfold_backend=none & v21_active=false when content fails" 0 \
-    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="none" and d["v21_active"] is False' "$TR_ST_FAIL" 2>/dev/null; echo $?)"
+C_ST_FAIL="$(LC_ALL=C TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=fail sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status reports unfold_backend=none & v21_active=false when content fails" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="none" and d["v21_active"] is False' "$C_ST_FAIL" 2>/dev/null; echo $?)"
 
-TR_ST_EMPTY="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
-check "exec status under tr_TR.UTF-8 reports unfold_backend=none & v21_active=false when content returns empty" 0 \
-    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="none" and d["v21_active"] is False' "$TR_ST_EMPTY" 2>/dev/null; echo $?)"
+C_ST_EMPTY="$(LC_ALL=C TMPDIR="$EXEC_TR_DATA" TEST_UNFOLD_PROVIDER=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+check "exec status reports unfold_backend=none & v21_active=false when content returns empty" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="none" and d["v21_active"] is False' "$C_ST_EMPTY" 2>/dev/null; echo $?)"
 
-# save_config: lowercase "whitelist" / "blacklist" under LC_ALL=tr_TR.UTF-8 never turns i -> İ (WHİTELİST -> ALL)
-TR_SAVE_WL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" save_config '{"mode":"whitelist","packages":["com.example.chat"],"keep_mode":"selected","unfold_mode":"off"}')"
-check "exec save_config lowercase whitelist under tr_TR.UTF-8 returns ok" 0 \
-    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$TR_SAVE_WL" 2>/dev/null; echo $?)"
-check "exec save_config under tr_TR.UTF-8 persists MODE=WHITELIST (not WHİTELİST->ALL)" 1 \
-    "$(grep -Fqx 'MODE=WHITELIST' "$EXEC_TR_DATA/fcm_wake.conf" && echo 1 || echo 0)"
-TR_ST_WL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
-check "exec status under tr_TR.UTF-8 reads back mode=WHITELIST" 0 \
-    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["mode"]=="WHITELIST"' "$TR_ST_WL" 2>/dev/null; echo $?)"
-
-TR_SAVE_BL="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" save_config '{"mode":"blacklist","packages":["com.spam.app"]}')"
-check "exec save_config lowercase blacklist under tr_TR.UTF-8 returns ok" 0 \
-    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$TR_SAVE_BL" 2>/dev/null; echo $?)"
-check "exec save_config under tr_TR.UTF-8 persists MODE=BLACKLIST" 1 \
-    "$(grep -Fqx 'MODE=BLACKLIST' "$EXEC_TR_DATA/fcm_wake.conf" && echo 1 || echo 0)"
-
-# json_escape: literal backslashes (\, \n, \", trailing \) doubled to \\ and produce valid JSON
-JE_RAW="$(LC_ALL=tr_TR.UTF-8 sh -c 'eval "$(sed -n "/^json_escape()/,/^}/p" "$1")"; json_escape "$2"' _ "$EXEC_TR/webroot/cgi-bin/exec" 'a\b\"c\')"
-check "json_escape under tr_TR.UTF-8 escapes backslashes to \\\\ and quotes to \\\"" 'a\\b\\\"c\\' "$JE_RAW"
+JE_C_RAW="$(LC_ALL=C sh -c 'eval "$(sed -n "/^json_escape()/,/^}/p" "$1")"; json_escape "$2"' _ "$EXEC_TR/webroot/cgi-bin/exec" 'a\b\"c\')"
+check "json_escape escapes backslashes to \\\\ and quotes to \\\"" 'a\\b\\\"c\\' "$JE_C_RAW"
 check "json_escape output parses as valid JSON and round-trips exact backslashes" 0 \
-    "$(python3 -c 'import json,sys; assert json.loads("\"" + sys.argv[1] + "\"") == "a\\b\\\"c\\"' "$JE_RAW" 2>/dev/null; echo $?)"
+    "$(python3 -c 'import json,sys; assert json.loads("\"" + sys.argv[1] + "\"") == "a\\b\\\"c\\"' "$JE_C_RAW" 2>/dev/null; echo $?)"
 
-TR_RSTAT="$(LC_ALL=tr_TR.UTF-8 TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" repatch_status)"
-check "exec repatch_status under tr_TR.UTF-8 escapes literal backslashes & trailing backslash into valid JSON" 0 \
+C_RSTAT="$(LC_ALL=C TMPDIR="$EXEC_TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" repatch_status)"
+check "exec repatch_status escapes literal backslashes & trailing backslash into valid JSON" 0 \
     "$(python3 -c '
 import json, sys
 raw = sys.argv[1]
 assert "C:\\\\new\\\\path" in raw and "end\\\\\"" in raw, repr(raw)
 d = json.loads(raw)
 assert d["status"] == "ok"
-last_val = d["last"]
-assert last_val == "C:\\new\\path \"quotes\" end\\", repr(last_val)
-' "$TR_RSTAT" 2>/dev/null; echo $?)"
+assert d["last"] == "C:\\new\\path \"quotes\" end\\", repr(d["last"])
+' "$C_RSTAT" 2>/dev/null; echo $?)"
+
+# Turkish locale regression checks: require an installed tr_TR.UTF-8 locale via `locale -a`
+# (never silently fall back to C and report a fake PASS).
+TR_LOCALE="$(locale -a 2>/dev/null | grep -Ei '^tr_TR\.utf-?8$' | head -n1)"
+if [ -n "$TR_LOCALE" ]; then
+    TR_DATA="$WORK/exec_tr_locale_data"
+    mkdir -p "$TR_DATA"
+    TR_ST_SYSUI="$(LC_ALL="$TR_LOCALE" TMPDIR="$TR_DATA" TEST_UNFOLD_PROVIDER=1 TEST_FOLD_IMPORTANCE=0 sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+    check "exec status under $TR_LOCALE reports unfold_backend=systemui & v21_active=true" 0 \
+        "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["unfold_backend"]=="systemui" and d["v21_active"] is True' "$TR_ST_SYSUI" 2>/dev/null; echo $?)"
+
+    # save_config: lowercase "whitelist" / "blacklist" under tr_TR.UTF-8 never turns i -> İ (WHİTELİST -> ALL)
+    TR_SAVE_WL="$(LC_ALL="$TR_LOCALE" TMPDIR="$TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" save_config '{"mode":"whitelist","packages":["com.example.chat"],"keep_mode":"selected","unfold_mode":"off"}')"
+    check "exec save_config lowercase whitelist under $TR_LOCALE returns ok" 0 \
+        "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$TR_SAVE_WL" 2>/dev/null; echo $?)"
+    check "exec save_config under $TR_LOCALE persists MODE=WHITELIST (not WHİTELİST->ALL)" 1 \
+        "$(grep -Fqx 'MODE=WHITELIST' "$TR_DATA/fcm_wake.conf" && echo 1 || echo 0)"
+    TR_ST_WL="$(LC_ALL="$TR_LOCALE" TMPDIR="$TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" status)"
+    check "exec status under $TR_LOCALE reads back mode=WHITELIST" 0 \
+        "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["mode"]=="WHITELIST"' "$TR_ST_WL" 2>/dev/null; echo $?)"
+
+    TR_SAVE_BL="$(LC_ALL="$TR_LOCALE" TMPDIR="$TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" save_config '{"mode":"blacklist","packages":["com.spam.app"]}')"
+    check "exec save_config lowercase blacklist under $TR_LOCALE returns ok" 0 \
+        "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$TR_SAVE_BL" 2>/dev/null; echo $?)"
+    check "exec save_config under $TR_LOCALE persists MODE=BLACKLIST" 1 \
+        "$(grep -Fqx 'MODE=BLACKLIST' "$TR_DATA/fcm_wake.conf" && echo 1 || echo 0)"
+
+    JE_RAW="$(LC_ALL="$TR_LOCALE" sh -c 'eval "$(sed -n "/^json_escape()/,/^}/p" "$1")"; json_escape "$2"' _ "$EXEC_TR/webroot/cgi-bin/exec" 'a\b\"c\')"
+    check "json_escape under $TR_LOCALE escapes backslashes & quotes" 'a\\b\\\"c\\' "$JE_RAW"
+
+    TR_RSTAT="$(LC_ALL="$TR_LOCALE" TMPDIR="$TR_DATA" sh "$EXEC_TR/webroot/cgi-bin/exec" repatch_status)"
+    check "exec repatch_status under $TR_LOCALE produces valid JSON with backslashes" 0 \
+        "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["last"]=="C:\\new\\path \"quotes\" end\\"' "$TR_RSTAT" 2>/dev/null; echo $?)"
+else
+    echo "  [SKIP] tr_TR.UTF-8 locale not available (locale -a); skipping Turkish locale regression checks"
+fi
 
 # ── 7e. Red-Team #184 Shell/Boot/Mount/OTA/Uninstall Regressions ─────────────
 
@@ -1243,6 +1480,7 @@ sed -e "s|/data/system/fcm_wake.conf|$WORK/svc_wake.conf|g" \
     -e "s|/data/system/fcm_pk_boot.conf|$WORK/svc_pk_boot.conf|g" \
     -e "s|/data/adb|$WORK/svc_adb|g" \
     "$DIR/module/service.sh" > "$SVC_MOD/service.sh"
+printf '\nwait\n' >> "$SVC_MOD/service.sh"
 chmod 0755 "$SVC_MOD/service.sh"
 : > "$TEST_SETTINGS_DB"
 : > "$TEST_SETTINGS_LOG"
@@ -1255,11 +1493,12 @@ settings put secure notification_animation_style stock_custom
     export XNF_SYNC_INIT_SLEEP=0 XNF_SYNC_FAST_TRIES=1 XNF_SYNC_FAST_SLEEP=0 XNF_SYNC_SLOW_TRIES=0 XNF_SYNC_SLOW_SLEEP=0
     export XNF_CARD_SLEEP=0
     sh "$SVC_MOD/service.sh" >/dev/null 2>&1
-    sleep 0.2
 )
 check "service.sh does not create .defaults_applied when stock backup fails" 0 "$([ -e "$SVC_MOD/.defaults_applied" ] && echo 1 || echo 0)"
 check "service.sh does not overwrite 9 settings when stock backup fails" 0 "$(grep -Ec '^put ' "$TEST_SETTINGS_LOG" || true)"
 check "service.sh preserves stock setting value when backup fails" "stock_custom" "$(settings get secure notification_animation_style)"
+: > "$TEST_SETTINGS_DB"
+: > "$TEST_SETTINGS_LOG"
 
 # (6) KRİTİK #1 + KRİTİK #2 + YÜKSEK #3 + YÜKSEK #7: restore-on-boot.sh end-to-end
 ROB_DIR="$WORK/rob_test"
@@ -1458,7 +1697,7 @@ check "stage_system_aot_overlay stages symlinked /system/system_ext miui-service
 check "staged symlinked miui-services.odex lands under system/system_ext/..." 1 \
     "$([ -s "$SYM_MOD/system/system_ext/framework/oat/arm64/miui-services.odex" ] && echo 1 || echo 0)"
 
-# post-fs-data.sh meta-overlayfs top-level system_ext symlink + partial AOT cleanup (core_ok=0)
+# post-fs-data.sh meta-overlayfs real top-level system_ext/ dir (no /system/system_ext SAR shadowing) + partial AOT cleanup (core_ok=0)
 MO_MOD="$WORK/mo_pfd_mod"
 MO_ADB="$WORK/mo_pfd_adb"
 MO_DC="$WORK/mo_pfd_dc"
@@ -1466,8 +1705,12 @@ mkdir -p "$MO_MOD/framework" "$MO_MOD/cache/arm64" "$MO_ADB/modules/meta-overlay
 printf 'metamodule=1\n' > "$MO_ADB/modules/meta-overlayfs/module.prop"
 : > "$MO_ADB/modules/meta-overlayfs/metamount.sh"
 ln -sfn "$MO_ADB/modules/meta-overlayfs" "$MO_ADB/metamodule"
-printf 'FcmWakeFilter-svc' > "$MO_MOD/framework/services.jar"
-printf 'FcmWakeFilter-miui' > "$MO_MOD/framework/miui-services.jar"
+python3 - "$MO_MOD/framework/services.jar" "$MO_MOD/framework/miui-services.jar" <<'PY'
+import sys
+for p in sys.argv[1:]:
+    with open(p, "wb") as f:
+        f.write(b"FcmWakeFilter" + b"X" * 1050000)
+PY
 # Only services AOT pair (missing miui-services -> core_ok=0 -> partial overlay AOT MUST be cleaned!)
 printf 'srv-odex' > "$MO_MOD/cache/arm64/system@framework@services.jar@classes.dex"
 printf 'srv-vdex' > "$MO_MOD/cache/arm64/system@framework@services.jar@classes.vdex"
@@ -1489,8 +1732,12 @@ chmod 0755 "$MO_MOD/post-fs-data.sh"
     export DALVIK_CACHE_ROOT
     sh "$MO_MOD/post-fs-data.sh" >/dev/null 2>&1
 )
-check "post-fs-data.sh meta-overlayfs creates top-level system_ext -> ./system/system_ext symlink" "./system/system_ext" \
-    "$(readlink "$MO_MOD/system_ext" 2>/dev/null || true)"
+check "post-fs-data.sh meta-overlayfs places miui-services.jar in real top-level system_ext/ dir" 1 \
+    "$([ -d "$MO_MOD/system_ext" ] && [ ! -L "$MO_MOD/system_ext" ] && [ -s "$MO_MOD/system_ext/framework/miui-services.jar" ] && echo 1 || echo 0)"
+check "post-fs-data.sh meta-overlayfs never creates system/system_ext (no SAR symlink shadowing)" 0 \
+    "$([ -e "$MO_MOD/system/system_ext" ] || [ -L "$MO_MOD/system/system_ext" ] && echo 1 || echo 0)"
+check "post-fs-data.sh meta-overlayfs stages services.jar under system/framework/" 1 \
+    "$([ -s "$MO_MOD/system/framework/services.jar" ] && echo 1 || echo 0)"
 check "post-fs-data.sh core_ok=0 purges partial overlay oat/ dir from system/" 0 \
     "$([ -e "$MO_MOD/system/framework/oat/arm64/services.odex" ] && echo 1 || echo 0)"
 check "post-fs-data.sh core_ok=0 falls back to deploying dalvik-cache" 1 \
@@ -1528,15 +1775,16 @@ sed -e "s|/data/dalvik-cache|$ST_DC|g" \
     -e "s|/system_ext/framework/miui-services.jar|$ST_SYS/system_ext/framework/miui-services.jar|g" \
     -e "s|/dev/\.fcm_stage_|$ST_DEV/.fcm_stage_|g" \
     -e "s|/data/adb|$WORK/st_no_adb|g" \
-    -e "s|/\^(system\|system_ext\|product)/|/^(${ST_SYS#/}\\|system\\|system_ext\\|product)/|g" \
     "$DIR/module/post-fs-data.sh" > "$ST_MOD/post-fs-data.sh"
-# Relax target root regex in test copy to allow $ST_SYS prefix
+# Relax target root regex in test copy to allow $ST_SYS prefix (fail loudly if pattern drifts)
 python3 - "$ST_MOD/post-fs-data.sh" "$ST_SYS" <<'PY'
 import sys
 p, st_sys = sys.argv[1], sys.argv[2]
 s = open(p, encoding="utf-8").read()
+old = 'if (tgt !~ /^\\/(system|system_ext|product)\\//) next'
+assert old in s, f"expected pattern not found in {p}"
 esc = st_sys.replace("/", "\\/")
-s = s.replace('if (tgt !~ /^\\/(system|system_ext|product)\\//) next', f'if (tgt !~ /^({esc}|\\/(system|system_ext|product))\\//) next')
+s = s.replace(old, f'if (tgt !~ /^({esc}|\\/(system|system_ext|product))\\//) next', 1)
 open(p, "w", encoding="utf-8", newline="\n").write(s)
 PY
 cat > "$WORK/st_bin/mount" <<'STUB'
@@ -1559,8 +1807,8 @@ check "post-fs-data.sh stealth AOT core_ok=0 unmounts partial services.odex & se
     "$(grep -Fq "$ST_SYS/system/framework/oat/arm64/services.odex" "$ST_UMOUNT_LOG" && grep -Fq "$ST_SYS/system/framework/oat/arm64/services.vdex" "$ST_UMOUNT_LOG" && echo 1 || echo 0)"
 check "post-fs-data.sh stealth AOT core_ok=0 falls back to deploying dalvik-cache" 1 \
     "$([ -s "$ST_DC/arm64/system@framework@services.jar@classes.dex" ] && echo 1 || echo 0)"
-check "post-fs-data.sh stealth AOT rollback clears staged tmpfs files on jar failure" 1 \
-    "$(grep -Fq 'rm -f "$_st_o" "$_st_v"' "$DIR/module/post-fs-data.sh" && echo 1 || echo 0)"
+check "post-fs-data.sh stealth AOT core_ok=0 leaves no staged tmpfs AOT files behind" 0 \
+    "$(find "$ST_DEV" -type f \( -name '*.odex' -o -name '*.vdex' \) 2>/dev/null | wc -l | tr -cd '0-9')"
 
 # repatch.sh: live system/ preservation & atomic stock/ stash (no mixed versions on partial failure)
 RP_MOD="$WORK/rp_mod"
@@ -1653,7 +1901,10 @@ TEST_CONTENT_EXIT0_ERR=1 apply_unfold_policy "$AUP_FAIL_CONF" "OFF" "SELECTED" "
 check "apply_unfold_policy OFF->SELECTED returns 1 on content exit-0 provider error" 1 "$?"
 TEST_SETTINGS_FAIL_PUT=1 apply_unfold_policy "$AUP_FAIL_CONF" "OFF" "ALL" "" ""
 check "apply_unfold_policy OFF->ALL returns 1 when settings put fails" 1 "$?"
-AUP_EXEC_RES="$(TEST_CONTENT_EXIT0_ERR=1 sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"ALL","packages":[],"unfold_mode":"SELECTED","unfold_packages":["com.example.chat"]}')"
+AUP_EXEC_DATA="$WORK/data_aup_exec"
+mkdir -p "$AUP_EXEC_DATA"
+rm -f "$EXEC_MOD/stock_settings.conf"
+AUP_EXEC_RES="$(TMPDIR="$AUP_EXEC_DATA" TEST_CONTENT_EXIT0_ERR=1 sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"ALL","packages":[],"unfold_mode":"SELECTED","unfold_packages":["com.example.chat"]}')"
 check "cgi-bin/exec save_config emits unfold_applied=false + warning when apply_unfold_policy fails" 0 \
     "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d.get("unfold_applied") is False and d.get("warning")' "$AUP_EXEC_RES" 2>/dev/null; echo $?)"
 
@@ -1753,6 +2004,8 @@ check "uninstall.sh preserves separate unfold_user_fold=-3 line when stock_setti
     "$(grep -Fqx 'unfold_user_fold=-3' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
 check "uninstall.sh appends fsi_pkg:com.example.voip on its own line (no line merge)" 1 \
     "$(grep -Fqx 'fsi_pkg:com.example.voip' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
+: > "$TEST_SETTINGS_DB"
+: > "$TEST_SETTINGS_LOG"
 
 NL_CONF="$WORK/data/no_trailing_nl.conf"
 printf 'custom_key=keep' > "$NL_CONF"
@@ -1896,8 +2149,8 @@ check "post-fs-data + NoMount v2.4.0 keeps skip_mount intact (Boot 1)" 1 \
     "$([ -f "$NM_PFD_MOD/skip_mount" ] && echo 1 || echo 0)"
 check "post-fs-data + NoMount v2.4.0 removes stale system/ staging tree" 0 \
     "$([ -d "$NM_PFD_MOD/system" ] && echo 1 || echo 0)"
-check "post-fs-data + NoMount v2.4.0 stealth-mounts services.jar & miui-services.jar" 1 \
-    "$(grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'miui-services.jar' "$NM_MOUNT_LOG" && echo 1 || echo 0)"
+check "post-fs-data + NoMount v2.4.0 stealth-mounts services.jar & miui-services.jar (bind + remount,ro)" 1 \
+    "$(mount_log_has_bind_ro "$NM_MOUNT_LOG" "services.jar" && mount_log_has_bind_ro "$NM_MOUNT_LOG" "miui-services.jar" && echo 1 || echo 0)"
 check "post-fs-data + NoMount v2.4.0 does NOT write .delegated_metamodule" 0 \
     "$([ -e "$NM_PFD_MOD/.delegated_metamodule" ] && echo 1 || echo 0)"
 rm -f "$NM_PFD_MOD/boot_attempts" "$NM_PFD_MOD/repatch.log"
@@ -1931,8 +2184,8 @@ check "2-stage Boot 2 keeps skip_mount and drops staged system/" 1 \
     "$([ -f "$NM_PFD_MOD/skip_mount" ] && [ ! -d "$NM_PFD_MOD/system" ] && echo 1 || echo 0)"
 check "2-stage Boot 2 preserves AOT cache archive (MODDIR/cache/arm64)" 1 \
     "$([ -s "$NM_PFD_MOD/cache/arm64/system@framework@services.jar@classes.dex" ] && echo 1 || echo 0)"
-check "2-stage Boot 2 switches to stealth mount (services + miui)" 1 \
-    "$(grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'miui-services.jar' "$NM_MOUNT_LOG" && echo 1 || echo 0)"
+check "2-stage Boot 2 switches to stealth mount (services + miui bind + remount,ro)" 1 \
+    "$(mount_log_has_bind_ro "$NM_MOUNT_LOG" "services.jar" && mount_log_has_bind_ro "$NM_MOUNT_LOG" "miui-services.jar" && echo 1 || echo 0)"
 check "2-stage Boot 2 increments boot_attempts to 2 (so hard guard still catches Boot 3)" "2" \
     "$(cat "$NM_PFD_MOD/boot_attempts" 2>/dev/null || true)"
 
@@ -1941,7 +2194,7 @@ check "2-stage Boot 2 increments boot_attempts to 2 (so hard guard still catches
 rm -f "$NM_PFD_MOD/boot_attempts"
 run_nm_pfd
 check "Subsequent boot on bypassed nomount|890 uses stealth mount immediately" 1 \
-    "$([ -f "$NM_PFD_MOD/skip_mount" ] && grep -Fq 'services.jar' "$NM_MOUNT_LOG" && [ "$(cat "$NM_PFD_MOD/boot_attempts" 2>/dev/null)" = "1" ] && echo 1 || echo 0)"
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && mount_log_has_bind_ro "$NM_MOUNT_LOG" "services.jar" && mount_log_has_bind_ro "$NM_MOUNT_LOG" "miui-services.jar" && [ "$(cat "$NM_PFD_MOD/boot_attempts" 2>/dev/null)" = "1" ] && echo 1 || echo 0)"
 
 # User updates NoMount to v2.4.2 (900): stale .metamodule_bypass expires and delegation resumes!
 rm -f "$NM_PFD_MOD/boot_attempts"
@@ -2009,7 +2262,7 @@ rm -f "$NM_PFD_MOD/disable" "$NM_PFD_MOD/boot_attempts" "$NM_PFD_MOD/.delegated_
     sh "$NM_PFD_MOD/post-fs-data.sh" >/dev/null 2>&1
 )
 check "post-fs-data refuses delegation on SELinux label mismatch and falls back to stealth mount" 1 \
-    "$([ -f "$NM_PFD_MOD/skip_mount" ] && [ ! -d "$NM_PFD_MOD/system" ] && grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'SELinux system_file' "$NM_PFD_MOD/repatch.log" && echo 1 || echo 0)"
+    "$([ -f "$NM_PFD_MOD/skip_mount" ] && [ ! -d "$NM_PFD_MOD/system" ] && mount_log_has_bind_ro "$NM_MOUNT_LOG" "services.jar" && mount_log_has_bind_ro "$NM_MOUNT_LOG" "miui-services.jar" && grep -Fq 'SELinux system_file' "$NM_PFD_MOD/repatch.log" && echo 1 || echo 0)"
 
 # Legacy _src_in_system=1 layout: SELinux label failure MUST refuse delegation, preserve system/ sources, and fall back to stealth mount
 LEG_ADB="$WORK/leg_adb"
@@ -2053,10 +2306,12 @@ chmod 0755 "$LEG_MOD/post-fs-data.sh"
     sh "$LEG_MOD/post-fs-data.sh" >/dev/null 2>&1
 )
 check "legacy _src_in_system=1 refuses delegation on SELinux failure, preserves system/ sources, and stealth-mounts" 1 \
-    "$([ -f "$LEG_MOD/skip_mount" ] && [ -f "$LEG_MOD/system/framework/services.jar" ] && grep -Fq 'services.jar' "$NM_MOUNT_LOG" && grep -Fq 'legacy system/ tree' "$LEG_MOD/repatch.log" && echo 1 || echo 0)"
+    "$([ -f "$LEG_MOD/skip_mount" ] && [ -f "$LEG_MOD/system/framework/services.jar" ] && mount_log_has_bind_ro "$NM_MOUNT_LOG" "services.jar" && mount_log_has_bind_ro "$NM_MOUNT_LOG" "miui-services.jar" && grep -Fq 'legacy system/ tree' "$LEG_MOD/repatch.log" && echo 1 || echo 0)"
 
-# 11d. collect_diagnostics accurately reports metamodule=nomount + mount_mode=stealth when fcm_stage is active
+# 11d. collect_diagnostics accurately reports metamodule=nomount + mount_mode=stealth (fcm_stage) vs metamodule (no fcm_stage)
 DIAG_MI="$WORK/diag_stealth_mountinfo"
+DIAG_MI_EMPTY="$WORK/diag_empty_mountinfo"
+: > "$DIAG_MI_EMPTY"
 DIAG_FAKE_SRV="$WORK/diag_srv.jar"
 DIAG_FAKE_MIUI="$WORK/diag_miui.jar"
 printf 'FcmWakeFilter' > "$DIAG_FAKE_SRV"
@@ -2074,39 +2329,108 @@ EOF
 DIAG_NM_ST="$( ( . "$WORK/common_diag_nm.sh"; DIAG_MOUNTINFO="$DIAG_MI" DIAG_SS_MAPS="$WORK/ss_sys_oat.maps" collect_diagnostics "$WORK/mod" ) )"
 check "collect_diagnostics reports metamodule=nomount + mount_mode=stealth when stealth active over NoMount" "nomount:stealth" \
     "$(printf '%s\n' "$DIAG_NM_ST" | awk -F= '$1=="metamodule"{m=$2} $1=="mount_mode"{mm=$2} END{print m ":" mm}')"
+DIAG_NM_MM="$( ( . "$WORK/common_diag_nm.sh"; DIAG_MOUNTINFO="$DIAG_MI_EMPTY" DIAG_SS_MAPS="$WORK/ss_sys_oat.maps" collect_diagnostics "$WORK/mod" ) )"
+check "collect_diagnostics reports metamodule=nomount + mount_mode=metamodule when fcm_stage absent" "nomount:metamodule" \
+    "$(printf '%s\n' "$DIAG_NM_MM" | awk -F= '$1=="metamodule"{m=$2} $1=="mount_mode"{mm=$2} END{print m ":" mm}')"
 
 # Verify tests never leaked stock_settings.conf or temp files into repo module/
 check "no test artifact leaked into repo module/stock_settings.conf" 0 "$([ -e "$DIR/module/stock_settings.conf" ] && echo 1 || echo 0)"
 
 # ── 8. Static checks: i18n parity, shell syntax, LF endings, JS check ────────
 I18N_ERR="$(python3 - "$DIR/module/webroot/lang" <<'PY'
-import glob, json, os, sys
+import glob, json, os, re, sys
 lang_dir = sys.argv[1]
-en_path = os.path.join(lang_dir, "en.json")
-with open(en_path, encoding="utf-8") as f:
-    en_keys = set(json.load(f).keys())
 errs = []
-for path in sorted(glob.glob(os.path.join(lang_dir, "*.json"))):
-    name = os.path.basename(path)
-    if name in ("en.json", "index.json"):
+
+index_path = os.path.join(lang_dir, "index.json")
+try:
+    with open(index_path, encoding="utf-8") as f:
+        index_data = json.load(f)
+except Exception as e:
+    print(f"index.json invalid: {e}")
+    sys.exit(0)
+
+if not isinstance(index_data, list):
+    print("index.json must be a JSON array")
+    sys.exit(0)
+
+index_codes = []
+for entry in index_data:
+    if not isinstance(entry, dict) or not isinstance(entry.get("code"), str) or not entry["code"].strip() or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+        errs.append(f"invalid index.json entry: {entry!r}")
+    else:
+        index_codes.append(entry["code"])
+
+if len(index_codes) != len(set(index_codes)):
+    errs.append("duplicate language codes in index.json")
+
+disk_files = sorted(
+    os.path.basename(p) for p in glob.glob(os.path.join(lang_dir, "*.json"))
+    if os.path.basename(p) != "index.json"
+)
+disk_codes = [fn[:-5] for fn in disk_files]
+
+if len(disk_files) != 8:
+    errs.append(f"expected exactly 8 language files, found {len(disk_files)} ({disk_files})")
+if sorted(index_codes) != sorted(disk_codes):
+    errs.append(f"index.json codes {sorted(index_codes)} != disk files {sorted(disk_codes)}")
+
+en_path = os.path.join(lang_dir, "en.json")
+try:
+    with open(en_path, encoding="utf-8") as f:
+        en_data = json.load(f)
+except Exception as e:
+    print(f"en.json invalid: {e}")
+    sys.exit(0)
+
+if not isinstance(en_data, dict) or not en_data:
+    print("en.json must be a non-empty JSON object")
+    sys.exit(0)
+
+ph_re = re.compile(r"\{[A-Za-z0-9_]+\}")
+en_keys = set(en_data.keys())
+en_ph = {}
+for k, v in en_data.items():
+    if not isinstance(v, str) or not v.strip():
+        errs.append(f"en.json empty/non-string value for {k}")
+    else:
+        en_ph[k] = sorted(ph_re.findall(v))
+
+for name in disk_files:
+    if name == "en.json":
         continue
+    path = os.path.join(lang_dir, name)
     try:
         with open(path, encoding="utf-8") as f:
-            keys = set(json.load(f).keys())
+            data = json.load(f)
     except Exception as e:
         errs.append(f"{name}: invalid JSON ({e})")
         continue
+    if not isinstance(data, dict):
+        errs.append(f"{name}: root must be object")
+        continue
+    keys = set(data.keys())
     missing = sorted(en_keys - keys)
     extra = sorted(keys - en_keys)
     if missing:
         errs.append(f"{name} missing {len(missing)}: {missing[:5]}")
     if extra:
         errs.append(f"{name} extra {len(extra)}: {extra[:5]}")
+    empty_keys = [k for k, v in data.items() if not isinstance(v, str) or not v.strip()]
+    if empty_keys:
+        errs.append(f"{name} empty values {len(empty_keys)}: {empty_keys[:5]}")
+    ph_bad = [
+        k for k in (en_keys & keys)
+        if isinstance(data[k], str) and k in en_ph and sorted(ph_re.findall(data[k])) != en_ph[k]
+    ]
+    if ph_bad:
+        errs.append(f"{name} placeholder mismatch {len(ph_bad)}: {ph_bad[:5]}")
+
 if errs:
     print("; ".join(errs))
 PY
 )"
-check "all 8 WebUI lang/*.json have 100% key parity with en.json" "" "$I18N_ERR"
+check "all 8 WebUI lang/*.json match index.json with 100% key, non-empty & {placeholder} parity" "" "$I18N_ERR"
 
 SYNTAX_ERR=""
 for shf in "$DIR"/module/*.sh "$DIR"/module/webroot/cgi-bin/exec "$DIR"/module/tools/patcher "$DIR"/build.sh "$DIR"/tests/*.sh; do
@@ -2151,10 +2475,31 @@ PY
 )"
 check "all shell scripts use LF line endings (no CRLF)" "" "$CRLF_ERR"
 
+NODE_BIN=""
+APP_JS_PATH="$DIR/module/webroot/app.js"
 if command -v node >/dev/null 2>&1; then
-    check "module/webroot/app.js passes node --check" 0 "$(node --check "$DIR/module/webroot/app.js" 2>/dev/null; echo $?)"
+    NODE_BIN="node"
+elif command -v node.exe >/dev/null 2>&1; then
+    NODE_BIN="node.exe"
+    if command -v wslpath >/dev/null 2>&1; then
+        APP_JS_PATH="$(wslpath -w "$APP_JS_PATH")"
+    elif command -v cygpath >/dev/null 2>&1; then
+        APP_JS_PATH="$(cygpath -w "$APP_JS_PATH")"
+    fi
+fi
+if [ -n "$NODE_BIN" ]; then
+    case "$APP_JS_PATH" in
+        \\\\*)
+            check "module/webroot/app.js passes $NODE_BIN --check" 0 "$("$NODE_BIN" --check < "$DIR/module/webroot/app.js" 2>/dev/null; echo $?)"
+            ;;
+        *)
+            check "module/webroot/app.js passes $NODE_BIN --check" 0 "$("$NODE_BIN" --check "$APP_JS_PATH" 2>/dev/null; echo $?)"
+            ;;
+    esac
+elif [ "${CI:-}" = "true" ]; then
+    check "node installed in CI for module/webroot/app.js syntax check" "installed" "missing"
 else
-    echo "  [SKIP] node not installed; skipping app.js syntax check"
+    echo "  [SKIP] node / node.exe not installed; skipping app.js syntax check"
 fi
 
 echo

@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.7 (versionCode: 23)
+### Highlights
+- **Clean HyperOS 4.0 China PowerKeeper Auto-Disarm**: On fresh China ROMs (such as HyperOS 4.0 `OS4.0.5.0.XOACNXM.D02`) where PowerKeeper has not created a `gms_control` row yet (`No result found.`), XNotifyFix now recognizes the active China default, backs it up safely, disarms it automatically on boot (`gms_control=false`), and keeps WebUI switches unlocked instead of getting stuck on `Unknown`.
+- **Android 15–17 & HyperOS 4.0 / 4.1 Patcher Hardening**: Capped DEX writing at safe `dex\n040\0` (API 34) for API 35+ system JARs, fixed 4-byte DEX alignment on devices booting with pre-1980 (`1970`) RTC clocks, replaced full-method register checks with exact backward-CFG reachability (`DexUtils.isRegisterUnmodifiedBefore`) so VoIP FullScreenIntent (Vector 18) and Running Compatibility (Vector 17) patch cleanly alongside D8 post-site register reuse, and hardened MIUI 14 try-block and multi-DEX patching.
+- **Metamodule & Bootloop Protection**: Fixed `meta-overlayfs` staging so `/system_ext` and `/product` never shadow system-as-root symlinks, strengthened NoMount (`disabled` flag + case-insensitive v2.4 detection), Mountify, and Hybrid Mount detection, and added F2FS atomic `fsync` barriers and `>1 MB` JAR integrity checks before mounting.
+
+### Fixed
+- **Direct Boot Battery & Dual Apps**: Removed repeated `content` binder calls while the screen is still locked during Direct Boot, and added Dual Apps (`User 999`) backup and restore for GMS AppOps and PowerKeeper settings.
+- **Sound Backup, Channel Sync & Clean Uninstall**: Prevented failed `settings` queries or empty backup files from wiping stock sound settings, fixed notification channel sync corrupting channel IDs containing `:`, fixed Android Toybox `tr` stripping literal hyphens from `patch_report.json` / `fcm_stats.json`, and hardened `uninstall.sh` / `restore-on-boot.sh` against Direct Boot and third-party AOT mounts.
+- **GMS Whitelist & Honest Diagnostics**: Ensured GMS/GSF are never blocked in Whitelist mode, fixed `FileObserver` config reload and 1-arg `XNF_DUMP_STATS` fail-closed guards, and fixed diagnostics checking cgroup/Greezer state before querying GMS (including `ip6tables` firewall checks).
+- **WebUI, 8-Language i18n & CI/Tests**: Fixed cold-start translation fallback, status cache poisoning, rapid toggle race conditions, clipboard copy fallback, narrow-screen layout and hidden toast overlap, keyboard focus accessibility, 8-language translation consistency, `test-user-jars.yml` `curl` argument order + SSRF protection, `build.sh` Windows/space-path compatibility, and replaced tautological Java/shell tests with real assertions.
+
 ## v1.6.6 (versionCode: 22)
 ### Highlights
 - **NoMount v2.4.0 Compatibility & 2-Stage Metamodule Fallback**: Proactively switches XNotifyFix to in-memory stealth mount (with full `r-xp` system-trusted AOT) on NoMount v2.4.0 (`versionCode=875`) while keeping `skip_mount` intact so NoMount continues serving all other modules without bootloops. If any future metamodule update fails on Boot 1, Boot 2 automatically falls back to stealth mount using a version-scoped bypass (preserving AOT cache and never disabling XNotifyFix) and automatically re-enables delegation once the metamodule is updated or rolled back.

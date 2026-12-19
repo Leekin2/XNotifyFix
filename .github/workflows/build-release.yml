@@ -24,10 +24,13 @@ jobs:
   unit-tests:
     name: Fast Unit, Shell & i18n Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -40,11 +43,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Generate tr_TR.UTF-8 Locale (Turkish dotless-i regression tests)
+        run: |
+          sudo locale-gen tr_TR.UTF-8 >/dev/null
+          locale -a | grep -Eiq '^tr_TR\.utf-?8$'
+
       - name: Restore Maven Test Dependencies Cache
         uses: actions/cache@v4
         with:
           path: .deps/*.jar
-          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
+          key: patcher-deps-nosdk-${{ runner.os }}-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
 
       - name: Run Unit, Shell & Static Test Suite
         run: |
@@ -52,21 +60,74 @@ jobs:
           ./tests/run_ci_tests.sh --unit-only
 
   build:
-    name: ${{ startsWith(github.ref, 'refs/tags/v') && 'Build Module + Publish Release' || 'Build Flashable Module' }}
+    name: Build Flashable Module
     needs: unit-tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Build runs third-party actions and repository scripts: keep it read-only.
+    # Publishing happens in the separate, tag-push-only `release` job below.
     permissions:
-      contents: write
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       version_code: ${{ steps.version.outputs.version_code }}
       tag_name: ${{ steps.version.outputs.tag_name }}
+      is_release: ${{ steps.version.outputs.is_release }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate Module Version & Release Context
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 "^version=" module/module.prop | cut -d= -f2- | tr -d '\r' || true)
+          VERSION_CODE=$(grep -m1 "^versionCode=" module/module.prop | cut -d= -f2- | tr -d '\r' || true)
+          if ! [[ "$VERSION" =~ ^v[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "[!] module/module.prop version '$VERSION' is missing or malformed (expected vX.Y.Z[-suffix])" >&2
+            exit 1
+          fi
+          if ! [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "[!] module/module.prop versionCode '$VERSION_CODE' must be a positive integer" >&2
+            exit 1
+          fi
+
+          # A release is only ever cut by an actual tag push. Re-running the
+          # workflow manually on an old tag (workflow_dispatch) must never
+          # overwrite a published release or downgrade update.json on main.
+          IS_RELEASE=false
+          TAG_NAME="$VERSION"
+          if [ "$EVENT_NAME" = "push" ] && [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            IS_RELEASE=true
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if [ "$TAG_NAME" != "$VERSION" ]; then
+              echo "[!] Tag/version mismatch: tag '$TAG_NAME' != module/module.prop version '$VERSION'" >&2
+              exit 1
+            fi
+          fi
+          PRERELEASE=false
+          case "$TAG_NAME" in
+            *-*) PRERELEASE=true ;;
+          esac
+
+          {
+            echo "VERSION=$VERSION"
+          } >> "$GITHUB_ENV"
+          {
+            echo "version=$VERSION"
+            echo "version_code=$VERSION_CODE"
+            echo "tag_name=$TAG_NAME"
+            echo "is_release=$IS_RELEASE"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "[*] version=$VERSION versionCode=$VERSION_CODE tag=$TAG_NAME release=$IS_RELEASE prerelease=$PRERELEASE"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -85,46 +146,30 @@ jobs:
 
       - name: Install Android Build Tools & Platform
         run: |
-          yes | sdkmanager --licenses || true
+          yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
       - name: Restore Build Dependencies Cache
         uses: actions/cache@v4
         with:
           path: .deps/*.jar
-          key: patcher-deps-${{ hashFiles('build.sh', 'tests/run_ci_tests.sh') }}
-
-      - name: Grant Execute Permission for Scripts
-        run: chmod +x build.sh 2>/dev/null || true
+          key: patcher-deps-sdk-${{ runner.os }}-${{ hashFiles('build.sh') }}
 
       - name: Build Flashable KernelSU / Magisk Module Zip
-        run: ./build.sh
+        run: |
+          chmod +x build.sh
+          ./build.sh
 
-      - name: Extract Module Version & Generate SHA256 Asset
-        id: version
+      - name: Verify Archive & SHA256 Asset
         run: |
           set -euo pipefail
-          VERSION=$(grep "^version=" module/module.prop | cut -d= -f2 | tr -d '\r')
-          VERSION_CODE=$(grep "^versionCode=" module/module.prop | cut -d= -f2 | tr -d '\r')
-          [ -z "$VERSION" ] && VERSION="v1.0"
-          [ -z "$VERSION_CODE" ] && VERSION_CODE="1"
-          TAG_NAME="${GITHUB_REF_NAME:-$VERSION}"
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] && [ "$TAG_NAME" != "$VERSION" ]; then
-            echo "[!] Tag/version mismatch: tag '$TAG_NAME' != module/module.prop version '$VERSION'" >&2
-            exit 1
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-
           ZIP_FILE="out/XNotifyFix-${VERSION}.zip"
           if [ ! -f "$ZIP_FILE" ]; then
             echo "[!] Expected built archive not found: $ZIP_FILE" >&2
             exit 1
           fi
           (cd out && sha256sum "XNotifyFix-${VERSION}.zip" > "XNotifyFix-${VERSION}.zip.sha256")
-          cat "out/XNotifyFix-${VERSION}.zip.sha256"
+          (cd out && sha256sum -c "XNotifyFix-${VERSION}.zip.sha256")
 
       - name: Upload Module Artifact
         uses: actions/upload-artifact@v4
@@ -133,11 +178,38 @@ jobs:
           path: |
             out/*.zip
             out/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Module Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: XNotifyFix-${{ needs.build.outputs.version }}
+          path: out
+
+      - name: Verify Downloaded Artifact
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c "XNotifyFix-${VERSION}.zip.sha256")
 
       - name: Publish GitHub Release Asset
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.build.outputs.tag_name }}
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.build.outputs.prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
           files: |
             out/*.zip
             out/*.sha256
@@ -147,17 +219,24 @@ jobs:
 
   update-manifest:
     name: Update update.json on Main
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, release]
+    # Stable tag pushes only: never pre-releases, never manual re-runs.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.is_release == 'true' && needs.build.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
+    # Serialize manifest updates across tags so two releases never race on main.
+    concurrency:
+      group: update-manifest-main
+      cancel-in-progress: false
 
     steps:
       - name: Checkout Main Branch
         uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
 
       - name: Update update.json and Commit to Main
         env:
@@ -167,27 +246,70 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          python3 -c '
-          import json, os
-          repo = os.environ["REPO"]
-          tag = os.environ["TAG_NAME"]
-          ver = os.environ["VERSION"]
-          manifest = {
-              "version": ver,
-              "versionCode": int(os.environ["VERSION_CODE"]),
-              "zipUrl": f"https://github.com/{repo}/releases/download/{tag}/XNotifyFix-{ver}.zip",
-              "changelog": f"https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md",
-          }
-          with open("update.json", "w", encoding="utf-8") as f:
-              json.dump(manifest, f, indent=2)
-              f.write("\n")
-          '
+          if ! [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "[!] Refusing to write non-numeric versionCode '$VERSION_CODE'" >&2
+            exit 1
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add update.json
 
-          if ! git diff --cached --quiet; then
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+
+            # Exit 0 = written, 3 = not newer than current manifest (skip).
+            set +e
+            python3 - <<'PY'
+          import json, os, sys
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG_NAME"]
+          ver = os.environ["VERSION"]
+          new_code = int(os.environ["VERSION_CODE"])
+          cur_code = -1
+          try:
+              with open("update.json", "r", encoding="utf-8") as f:
+                  cur = json.load(f)
+              cur_code = int(cur.get("versionCode", -1))
+          except FileNotFoundError:
+              pass
+          except (ValueError, TypeError) as e:
+              print(f"[!] Existing update.json is invalid ({e}); overwriting", file=sys.stderr)
+          if new_code <= cur_code:
+              print(f"[*] update.json already at versionCode {cur_code} >= {new_code}; not downgrading")
+              sys.exit(3)
+          manifest = {
+              "version": ver,
+              "versionCode": new_code,
+              "zipUrl": f"https://github.com/{repo}/releases/download/{tag}/XNotifyFix-{ver}.zip",
+              "changelog": f"https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md",
+          }
+          tmp = "update.json.tmp"
+          with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          os.replace(tmp, "update.json")
+          PY
+            rc=$?
+            set -e
+            if [ "$rc" -eq 3 ]; then
+              exit 0
+            elif [ "$rc" -ne 0 ]; then
+              echo "[!] Failed to generate update.json (rc=$rc)" >&2
+              exit 1
+            fi
+
+            git add update.json
+            if git diff --cached --quiet; then
+              echo "[*] update.json unchanged"
+              exit 0
+            fi
             git commit -m "chore(release): auto-update update.json for ${VERSION} (${VERSION_CODE}) [skip ci]"
-            git push origin main
-          fi
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "[!] Push rejected (attempt $attempt); retrying on top of latest main" >&2
+            sleep $((attempt * 5))
+          done
+          echo "[!] Could not push update.json after 5 attempts" >&2
+          exit 1

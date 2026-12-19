@@ -4,53 +4,96 @@ import com.hyperos.fcm.patcher.common.PatcherStrategy;
 import com.hyperos.fcm.patcher.common.PatchResult;
 
 import java.io.File;
+import java.util.Locale;
 
 /**
- * Strategy implementation for Xiaomi HyperOS (Android 14-17 / SDK 34-37) China ROM.
+ * Strategy implementation for Xiaomi HyperOS (Android 14+ / SDK 34+) China ROM.
  */
 public class Hyperos3A16CnPatcherStrategy implements PatcherStrategy {
 
     private final int sdk;
+    private final String osVersionOverride;
+    private final String region;
 
     public Hyperos3A16CnPatcherStrategy() {
-        this(36);
+        this(36, null, "China");
     }
 
     public Hyperos3A16CnPatcherStrategy(int sdk) {
-        this.sdk = sdk > 0 ? sdk : 36;
+        this(sdk, null, "China");
+    }
+
+    public Hyperos3A16CnPatcherStrategy(int sdk, String osArg) {
+        this(sdk, osArg, "China");
+    }
+
+    public Hyperos3A16CnPatcherStrategy(int sdk, String osArg, String regionArg) {
+        this.sdk = sdk > 0 ? sdk : 0;
+        this.osVersionOverride = normalizeOsOverride(osArg);
+        this.region = normalizeRegion(regionArg);
+    }
+
+    private static String normalizeOsOverride(String osArg) {
+        if (osArg == null) return null;
+        String trimmed = osArg.trim();
+        if (trimmed.isEmpty()) return null;
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("hyperos")) {
+            String suffix = trimmed.substring(7).trim();
+            if (suffix.isEmpty()) return null;
+            if (suffix.matches("[0-9]+")) {
+                return "HyperOS " + suffix + ".0";
+            }
+            if (suffix.matches("[0-9]+(\\.[0-9]+)+")) {
+                return "HyperOS " + suffix;
+            }
+            return "HyperOS " + suffix;
+        }
+        return null;
+    }
+
+    private static String normalizeRegion(String regionArg) {
+        if (regionArg == null) return "China";
+        String trimmed = regionArg.trim();
+        if (trimmed.isEmpty()) return "China";
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.equals("cn") || lower.equals("china")) return "China";
+        if (lower.equals("global")) return "Global";
+        if (lower.equals("eea")) return "EEA";
+        return trimmed;
     }
 
     @Override
     public String getStrategyName() {
-        return getOsVersion() + " China (" + getAndroidVersion() + ")";
+        return getOsVersion() + " " + getRegion() + " (" + getAndroidVersion() + ")";
     }
 
     @Override
     public String getTargetRomDescription() {
-        return "Xiaomi " + getOsVersion() + " China (BroadcastController + DomesticPolicyManager + ModernStub)";
+        return "Xiaomi " + getOsVersion() + " " + getRegion()
+            + " (BroadcastController + GreezeManagerService + ModernStub)";
     }
 
     @Override
     public String getOsVersion() {
-        if (sdk >= 37) return "HyperOS 4.0";
+        if (osVersionOverride != null) return osVersionOverride;
+        if (sdk == 37) return "HyperOS 4.0";
         if (sdk == 36) return "HyperOS 3.0";
         if (sdk == 35) return "HyperOS 2.0";
-        if (sdk == 34) return "HyperOS 1.0";
+        if (sdk == 34 || sdk == 33) return "HyperOS 1.0";
         return "HyperOS";
     }
 
     @Override
     public String getAndroidVersion() {
-        if (sdk >= 37) return "Android 17 (SDK " + sdk + ")";
-        if (sdk == 36) return "Android 16 (SDK 36)";
-        if (sdk == 35) return "Android 15 (SDK 35)";
-        if (sdk == 34) return "Android 14 (SDK 34)";
-        return "Android (SDK " + sdk + ")";
+        if (sdk >= 33) return "Android " + (sdk - 20) + " (SDK " + sdk + ")";
+        if (sdk > 0) return "Android (SDK " + sdk + ")";
+        return "Android (SDK unknown)";
     }
 
     @Override
     public String getRegion() {
-        return "China";
+        return region;
     }
 
     @Override

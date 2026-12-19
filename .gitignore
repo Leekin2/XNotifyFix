@@ -2,8 +2,11 @@ out/
 .deps/
 module/tools/patcher.jar
 *.log
+*.tmp
+*.tmp.*
+*.lf.*
+*.bak
+.DS_Store
+__MACOSX/
 tests/fixtures/
 __pycache__/
-
-reports
-reviews.txt

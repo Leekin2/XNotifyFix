@@ -50,7 +50,8 @@
     --accent-purple-soft: rgba(91, 91, 214, 0.14);
     --accent-purple-text: #4545B5;
 
-    --switch-track-off: #E0E0E0;
+    /* >= 3:1 against #FFFFFF thumb/card and #F0F0F0 / #EAF2FF list rows (WCAG 1.4.11) */
+    --switch-track-off: #878787;
     --switch-thumb: #FFFFFF;
 
     --window-dim: rgba(0, 0, 0, 0.36);
@@ -90,7 +91,7 @@
         --small-title: #9FA7C2;
 
         --primary: #1F6EE6;
-        --primary-hover: #2E7BF0;
+        --primary-hover: #1A5FCC;
         --primary-soft: #263752;
         --on-primary-soft: #7DB3FF;
 
@@ -108,7 +109,7 @@
         --accent-rose-soft: rgba(211, 47, 47, 0.20);
         --accent-rose-text: #FF8A87;
 
-        --accent-cyan: #26B5A6;
+        --accent-cyan: #0E8C7F;
         --accent-cyan-fill: #00776A;
         --accent-cyan-soft: rgba(38, 181, 166, 0.17);
         --accent-cyan-text: #5CD6C9;
@@ -117,7 +118,7 @@
         --accent-purple-soft: rgba(91, 91, 214, 0.24);
         --accent-purple-text: #B3B3FF;
 
-        --switch-track-off: #505050;
+        --switch-track-off: #808080;
         --switch-thumb: #FFFFFF;
 
         --window-dim: rgba(0, 0, 0, 0.65);
@@ -149,7 +150,7 @@
     --small-title: #9FA7C2;
 
     --primary: #1F6EE6;
-    --primary-hover: #2E7BF0;
+    --primary-hover: #1A5FCC;
     --primary-soft: #263752;
     --on-primary-soft: #7DB3FF;
 
@@ -167,7 +168,7 @@
     --accent-rose-soft: rgba(211, 47, 47, 0.20);
     --accent-rose-text: #FF8A87;
 
-    --accent-cyan: #26B5A6;
+    --accent-cyan: #0E8C7F;
     --accent-cyan-fill: #00776A;
     --accent-cyan-soft: rgba(38, 181, 166, 0.17);
     --accent-cyan-text: #5CD6C9;
@@ -176,7 +177,7 @@
     --accent-purple-soft: rgba(91, 91, 214, 0.24);
     --accent-purple-text: #B3B3FF;
 
-    --switch-track-off: #505050;
+    --switch-track-off: #808080;
     --switch-thumb: #FFFFFF;
 
     --window-dim: rgba(0, 0, 0, 0.65);
@@ -222,7 +223,7 @@ body {
     line-height: 1.4;
     min-height: 100vh;
     min-height: 100dvh;
-    padding: max(12px, env(safe-area-inset-top, 12px)) 12px calc(92px + env(safe-area-inset-bottom, 16px)) 12px;
+    padding: max(12px, env(safe-area-inset-top, 12px)) max(12px, env(safe-area-inset-right, 12px)) calc(92px + env(safe-area-inset-bottom, 16px)) max(12px, env(safe-area-inset-left, 12px));
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
     font-variant-numeric: tabular-nums;
@@ -293,6 +294,22 @@ body.modal-open {
     transition: transform 0.12s ease, background-color 0.14s ease;
 }
 
+.theme-btn:focus-visible,
+.btn:focus-visible,
+.mode-btn:focus-visible,
+.filter-tab:focus-visible,
+.save-btn:focus-visible,
+.notif-pick:focus-visible,
+.modal-close:focus-visible,
+.fsi-btn:focus-visible,
+.keep-btn:focus-visible,
+.unfold-btn:focus-visible,
+.diag-vec-pill:focus-visible,
+.app-pkg-container:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
 .theme-btn:active {
     transform: scale(0.92);
     background: var(--surface-high);
@@ -357,13 +374,31 @@ body.modal-open {
 
 .card-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
     margin-bottom: 12px;
 }
 
+/* Long localized status pills wrap below the title instead of crushing it */
+.card-header > .status-pill,
+.row-trailing > .status-pill,
+.sound-row > .status-pill {
+    white-space: normal;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: break-word;
+    text-align: center;
+}
+
+.sound-row > .status-pill {
+    margin-left: auto;
+}
+
 .card-header-toggle {
+    flex-wrap: nowrap;
     cursor: pointer;
     user-select: none;
     margin-bottom: 0;
@@ -410,7 +445,11 @@ body.modal-open {
     gap: 12px;
     color: var(--text-main);
     min-width: 0;
-    flex: 1;
+    flex: 1 1 170px;
+}
+
+.card-header-toggle .card-title {
+    flex: 1 1 0;
 }
 
 .card-title-text {
@@ -443,7 +482,7 @@ body.modal-open {
 
 .tile-blue   { background: #3482FF; }
 .tile-indigo { background: #5B5BD6; }
-.tile-orange { background: #FF8A00; }
+.tile-orange { background: #D46F00; }
 .tile-purple { background: #7C4DFF; }
 .tile-green  { background: #34A853; }
 .tile-teal   { background: #00897B; }
@@ -456,7 +495,7 @@ body.modal-open {
  * ========================================================================== */
 .mode-segmented {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 4px;
     background: var(--surface-high);
     padding: 4px;
@@ -479,6 +518,10 @@ body.modal-open {
     user-select: none;
     font-family: var(--font);
     line-height: 1.2;
+    min-width: 0;
+    overflow-wrap: break-word;
+    word-break: normal;
+    hyphens: auto;
 }
 
 .mode-btn:active {
@@ -658,6 +701,7 @@ body.modal-open {
     text-align: center;
     user-select: none;
     font-family: var(--font);
+    min-height: 32px;
 }
 
 .filter-tab:active {
@@ -927,8 +971,8 @@ body.modal-open {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
+    width: 32px;
+    height: 32px;
     border-radius: 10px;
     border: none;
     background: var(--bg-card);
@@ -937,7 +981,6 @@ body.modal-open {
     transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
     flex-shrink: 0;
     padding: 0;
-    outline: none;
 }
 
 .fsi-btn svg,
@@ -978,6 +1021,16 @@ body.modal-open {
     width: 46px;
     height: 26px;
     flex-shrink: 0;
+}
+
+/* Enlarge the vertical touch target to >= 36px without changing layout */
+.switch::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -5px;
+    bottom: -5px;
 }
 
 .switch input {
@@ -1026,6 +1079,11 @@ input:checked + .slider:before {
     transform: translateX(20px);
 }
 
+.switch input:focus-visible + .slider {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
 /* ==========================================================================
  * Loading Spinner
  * ========================================================================== */
@@ -1068,9 +1126,10 @@ input:checked + .slider:before {
 
 .sound-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px 12px;
     padding: 13px 2px;
     border-bottom: 1px solid var(--border-subtle);
 }
@@ -1085,7 +1144,7 @@ input:checked + .slider:before {
     flex-direction: column;
     gap: 3px;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 160px;
 }
 
 .sound-name {
@@ -1103,9 +1162,14 @@ input:checked + .slider:before {
 
 .row-trailing {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: 8px;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-left: auto;
 }
 
 /* ==========================================================================
@@ -1172,13 +1236,16 @@ input:checked + .slider:before {
     gap: 10px;
     box-shadow: var(--save-bar-shadow);
     z-index: 100;
-    transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
+    visibility: hidden;
+    transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease, visibility 0s linear 0.25s;
 }
 
 .save-bar.visible {
     transform: translateX(-50%) translateY(0);
     opacity: 1;
+    visibility: visible;
     pointer-events: auto;
+    transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease, visibility 0s linear 0s;
 }
 
 .save-bar-copy {
@@ -1234,6 +1301,10 @@ input:checked + .slider:before {
 }
 
 @media (max-width: 420px) {
+    /* The save bar wraps to two rows here (~107px incl. offset) */
+    body {
+        padding-bottom: calc(132px + env(safe-area-inset-bottom, 0px));
+    }
     .save-bar {
         flex-wrap: wrap;
         padding: 10px 12px;
@@ -1265,8 +1336,8 @@ input:checked + .slider:before {
     .fsi-btn,
     .keep-btn,
     .unfold-btn {
-        width: 28px;
-        height: 28px;
+        width: 32px;
+        height: 32px;
         border-radius: 9px;
     }
     .fsi-btn svg,
@@ -1299,6 +1370,7 @@ input:checked + .slider:before {
     align-items: flex-end;
     justify-content: center;
     padding: 12px;
+    padding: max(12px, env(safe-area-inset-top, 12px)) max(12px, env(safe-area-inset-right, 12px)) max(12px, env(safe-area-inset-bottom, 12px)) max(12px, env(safe-area-inset-left, 12px));
     z-index: 1000;
 }
 
@@ -1319,6 +1391,12 @@ input:checked + .slider:before {
     padding: 20px;
     width: 100%;
     max-width: 500px;
+    /* Stay inside the (keyboard-shrunk) viewport and scroll instead of clipping */
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - max(12px, env(safe-area-inset-top, 12px)) - max(12px, env(safe-area-inset-bottom, 12px)));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.30);
 }
 
@@ -1440,15 +1518,21 @@ input:checked + .slider:before {
     font-size: 0.80rem;
     font-weight: 600;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-    transition: transform 0.24s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+    opacity: 0;
+    visibility: hidden;
+    transition: transform 0.24s cubic-bezier(0.175, 0.885, 0.32, 1.275), opacity 0.18s ease, visibility 0s linear 0.24s;
     z-index: 2000;
     pointer-events: none;
     max-width: calc(100% - 32px);
     text-align: center;
+    overflow-wrap: break-word;
 }
 
 .toast.show {
     transform: translateX(-50%) translateY(0);
+    opacity: 1;
+    visibility: visible;
+    transition: transform 0.24s cubic-bezier(0.175, 0.885, 0.32, 1.275), opacity 0.18s ease, visibility 0s linear 0s;
 }
 
 /* ==========================================================================
@@ -1549,10 +1633,17 @@ input:checked + .slider:before {
 
 .notif-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
     margin-top: 10px;
+}
+
+.notif-actions .btn {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .notif-pick {
@@ -1562,9 +1653,16 @@ input:checked + .slider:before {
     font-size: 0.82rem;
     font-weight: 600;
     padding: 8px 6px;
+    min-height: 36px;
     cursor: pointer;
     font-family: var(--font);
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-left: auto;
+    text-align: end;
+    overflow-wrap: break-word;
+    border-radius: 10px;
 }
 
 /* ==========================================================================
@@ -1572,12 +1670,15 @@ input:checked + .slider:before {
  * ========================================================================== */
 .diag-modal-box {
     max-width: 520px;
+    max-height: 88vh;
     max-height: 88dvh;
     display: flex;
     flex-direction: column;
 }
 
 .diag-body {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -1639,7 +1740,10 @@ input:checked + .slider:before {
     font-size: 0.66rem;
     font-weight: 700;
     font-family: var(--font-mono);
-    padding: 3px 8px;
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 4px 10px;
     border-radius: var(--radius-full);
     cursor: pointer;
 }
@@ -1727,6 +1831,7 @@ input:checked + .slider:before {
     font-size: 0.74rem;
     font-family: var(--font-mono);
     background: var(--bg-card);
+    white-space: pre-wrap;
     word-break: break-all;
 }
 
@@ -1742,4 +1847,22 @@ input:checked + .slider:before {
     white-space: pre-wrap;
     word-break: break-all;
     line-height: 1.4;
+}
+
+/* ==========================================================================
+ * Reduced Motion (WCAG 2.3.3)
+ * ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        transition-delay: 0s !important;
+        scroll-behavior: auto !important;
+    }
+    .skeleton {
+        animation: none !important;
+    }
 }

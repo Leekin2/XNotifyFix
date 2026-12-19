@@ -42,11 +42,24 @@ for a in "$@"; do
   esac
 done
 if [ -n "$appimg" ] && { [ "${FAIL_APP_IMAGE:-0}" = "1" ] || [ "${TEST_FAIL_APP_IMAGE:-0}" = "1" ]; }; then
+  # An older dex2oat that rejects the flag can leave a half-written image
+  # behind; the caller has to delete it before the retry.
+  printf 'corrupt-art\n' > "$appimg"
+  echo "Error: --app-image-file unsupported" >&2
+  exit 1
+fi
+if [ -n "${FAIL_DEX2OAT_LOC:-}" ] && [ "$loc" = "$FAIL_DEX2OAT_LOC" ]; then
+  [ -n "$oat" ] && printf 'partial\n' > "$oat"
+  echo "Error: injected dex2oat failure" >&2
   exit 1
 fi
 [ -n "$oat" ] || exit 1
 printf 'oat:%s\n' "$loc" > "$oat"
-printf 'vdex:%s\n' "$loc" > "${oat%.dex}.vdex"
+if [ -n "${EMPTY_VDEX_LOC:-}" ] && [ "$loc" = "$EMPTY_VDEX_LOC" ]; then
+  : > "${oat%.dex}.vdex"
+else
+  printf 'vdex:%s\n' "$loc" > "${oat%.dex}.vdex"
+fi
 [ -n "$appimg" ] && printf 'art:%s\n' "$loc" > "$appimg"
 exit 0
 STUB
@@ -63,12 +76,24 @@ cat > "$WORK/bin/pidof" <<'STUB'
 #!/usr/bin/env bash
 exit 1
 STUB
-for t in chcon restorecon; do
-  printf '#!/usr/bin/env bash\n[ -n "${CHCON_LOG:-}" ] && printf "%%s\\n" "$*" >> "$CHCON_LOG"\nexit 0\n' > "$WORK/bin/$t"
-done
+# chcon and restorecon log to SEPARATE files: a shared log cannot tell a
+# missing chcon from a restorecon that happened to name the same path.
+cat > "$WORK/bin/chcon" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${CHCON_LOG:-}" ] && printf '%s\n' "$*" >> "$CHCON_LOG"
+exit 0
+STUB
+cat > "$WORK/bin/restorecon" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${RESTORECON_LOG:-}" ] && printf '%s\n' "$*" >> "$RESTORECON_LOG"
+exit 0
+STUB
 chmod 0755 "$WORK/bin"/*
 PATH="$WORK/bin:$PATH"
 export PATH
+# resolve_chcon prefers /system/bin/chcon; pin it to the stub so the result
+# does not depend on the host the test runs on.
+export XNF_CHCON_BIN="$WORK/bin/chcon"
 
 # shellcheck source=/dev/null
 . "$DIR/module/common.sh"
@@ -105,6 +130,22 @@ perm() {
     }'
 }
 
+# d2o_lines <dex-location>: every logged dex2oat invocation whose
+# --dex-location is EXACTLY that path (a substring grep would let
+# "miui-services.jar" or a CLC entry stand in for "services.jar").
+d2o_lines() {
+    awk -v want="--dex-location=$1" '{ for (i = 1; i <= NF; i++) if ($i == want) { print; next } }' "$DEX2OAT_ARGS_LOG"
+}
+# d2o_arg <dex-location> <flag>: value of --<flag>= in the FIRST invocation for
+# that location (empty when absent).
+d2o_arg() {
+    d2o_lines "$1" | awk -v f="--$2=" 'NR == 1 { for (i = 1; i <= NF; i++) if (index($i, f) == 1) { print substr($i, length(f) + 1); exit } }'
+}
+# d2o_has <dex-location> <flag>: 1 when the first invocation carries --<flag>=.
+d2o_has() {
+    d2o_lines "$1" | awk -v f="--$2=" 'NR == 1 { for (i = 1; i <= NF; i++) if (index($i, f) == 1) { found = 1 } } END { print found ? 1 : 0 }'
+}
+
 echo "== AOT cache survival =="
 
 # ── 1. compile_aot_cache publishes into dalvik-cache and archives the same set ─
@@ -120,8 +161,13 @@ export STANDALONE_SYSTEMSERVER_JARS="$STANDALONE"
 export BOOTCLASSPATH=""   # common.sh reads it unguarded; the device shell has no set -u
 
 CACHE="$WORK/mod/cache"
+export CHCON_LOG="$WORK/chcon_compile.log" RESTORECON_LOG="$WORK/restorecon_compile.log"
+: > "$CHCON_LOG"; : > "$RESTORECON_LOG"
 compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE"
 check "compile_aot_cache succeeds against the stub" 0 "$?"
+unset CHCON_LOG RESTORECON_LOG
+check "compile_aot_cache leaves AOT_COMPILE_ERROR empty" "" "$AOT_COMPILE_ERROR"
+check "downstream + standalone counted" 2 "$COMPILED_DOWNSTREAM_COUNT"
 
 # name_of <jar path>: the dalvik-cache name ART derives from a jar location.
 name_of() { echo "$1" | sed 's|^/||; s|/|@|g'; }
@@ -140,6 +186,27 @@ check "archived artifact has 0644 permissions" "644" "$(perm "$CACHE/$ISA/$(base
 check "primary dex2oat omits single --boot-image flag (artd parity)" 0 "$(grep -Fc -- '--boot-image=' "$DEX2OAT_ARGS_LOG")"
 check "primary dex2oat passes --instruction-set-variant=kryo385" 1 "$(grep -Fq -- '--instruction-set-variant=kryo385' "$DEX2OAT_ARGS_LOG" && echo 1 || echo 0)"
 check "primary dex2oat passes --instruction-set-features=default,-sve" 1 "$(grep -Fq -- '--instruction-set-features=default,-sve' "$DEX2OAT_ARGS_LOG" && echo 1 || echo 0)"
+# ClassLoaderContext: each jar sees exactly what precedes it on
+# SYSTEMSERVERCLASSPATH; the compile context swaps in the staged (patched) jars,
+# the stored context keeps the on-device paths ART will check at boot.
+check "services.jar compiled from the staged jar" "$STAGED_SVC" "$(d2o_arg "$TARGET_SVC" dex-file)"
+check "services.jar CLC is PCL[]" "PCL[]" "$(d2o_arg "$TARGET_SVC" class-loader-context)"
+check "services.jar carries no stored CLC" 0 "$(d2o_has "$TARGET_SVC" stored-class-loader-context)"
+check "miui-services.jar compile CLC uses the staged services.jar" "PCL[$STAGED_SVC]" "$(d2o_arg "$TARGET_MIUI" class-loader-context)"
+check "miui-services.jar stored CLC uses the device services.jar" "PCL[$TARGET_SVC]" "$(d2o_arg "$TARGET_MIUI" stored-class-loader-context)"
+check "downstream compile CLC uses both staged jars" "PCL[$STAGED_SVC:$STAGED_MIUI]" "$(d2o_arg "$DOWNSTREAM" class-loader-context)"
+check "downstream stored CLC uses both device jars" "PCL[$TARGET_SVC:$TARGET_MIUI]" "$(d2o_arg "$DOWNSTREAM" stored-class-loader-context)"
+check "standalone compile CLC is PCL[];PCL[<staged sscp>]" "PCL[];PCL[$STAGED_SVC:$STAGED_MIUI:$DOWNSTREAM]" "$(d2o_arg "$STANDALONE" class-loader-context)"
+check "standalone stored CLC is PCL[];PCL[<device sscp>]" "PCL[];PCL[$TARGET_SVC:$TARGET_MIUI:$DOWNSTREAM]" "$(d2o_arg "$STANDALONE" stored-class-loader-context)"
+# Live publish labels with chcon AND relabels with restorecon -F, separately.
+check "live publish chcon'd services oat+vdex and miui oat+vdex" 1 \
+    "$(grep -Fqx "u:object_r:dalvikcache_data_file:s0 $SVC_DEX ${SVC_DEX%.dex}.vdex $MIUI_DEX ${MIUI_DEX%.dex}.vdex" "$WORK/chcon_compile.log" && echo 1 || echo 0)"
+check "live publish restorecon -F'd services oat+vdex and miui oat+vdex" 1 \
+    "$(grep -Fqx -- "-F $SVC_DEX ${SVC_DEX%.dex}.vdex $MIUI_DEX ${MIUI_DEX%.dex}.vdex" "$WORK/restorecon_compile.log" && echo 1 || echo 0)"
+check "live publish restorecon -F'd the downstream pair" 1 \
+    "$(grep -Fqx -- "-F $DOWN_DEX ${DOWN_DEX%.dex}.vdex" "$WORK/restorecon_compile.log" && echo 1 || echo 0)"
+check "restorecon never logged into the chcon log" 0 "$(grep -Fc -- '-F ' "$WORK/chcon_compile.log")"
+check "no staging leftovers in dalvik-cache" 0 "$(ls -A "$DC" | grep -Fc '.tmp.')"
 
 # ── 2. The nightly cleanup takes everything; restore puts it all back ────────
 rm -f "$DC"/*
@@ -169,18 +236,38 @@ rm -f "$SVC_DEX" "${SVC_DEX%.dex}.vdex"
 check "partial restore counts only the missing pair" 2 "$(restore_aot_cache "$CACHE" "$ISA")"
 check "dalvik-cache complete again" 8 "$(ls "$DC" | wc -l)"
 
-# ── 5. Cross-filesystem archive: copy fallback still restores ────────────────
+# ── 5. Link-move archive: hardlink on one filesystem, copy across two ────────
+# archive_aot_cache only tries `ln -f` when AOT_ARCHIVE_LINK_MOVE=1 (the
+# archive-only build dir); the default always copies. Both branches of the
+# `ln -f || cp -f` fallback are exercised here, the cross-FS one for real.
+SAMEFS="$WORK/linkmove"
+AOT_ARCHIVE_LINK_MOVE=1 archive_aot_cache "$SAMEFS" "$ISA" "$SVC_DEX" "${SVC_DEX%.dex}.vdex"
+check "link-move archive on one filesystem succeeds" 0 "$?"
+check "link-move on one filesystem shares the inode (ln -f taken)" "$(ino "$SVC_DEX")" "$(ino "$SAMEFS/$ISA/$(basename "$SVC_DEX")")"
+AOT_ARCHIVE_LINK_MOVE=0 archive_aot_cache "$SAMEFS" "$ISA" "$SVC_DEX" "${SVC_DEX%.dex}.vdex"
+check "default archive never hardlinks" 1 "$([ "$(ino "$SVC_DEX")" != "$(ino "$SAMEFS/$ISA/$(basename "$SVC_DEX")")" ] && echo 1 || echo 0)"
+rm -rf "$SAMEFS"
+
 SHM=""
 if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -c %d /dev/shm)" != "$(stat -c %d "$WORK")" ]; then
     SHM="$(mktemp -d -p /dev/shm)"
-    archive_aot_cache "$SHM/cache" "$ISA" "$SVC_DEX" "${SVC_DEX%.dex}.vdex"
+    # Prove the premise: a hardlink really is refused across these two.
+    check "cross-fs premise: ln is refused (EXDEV)" 1 "$(ln -f "$SVC_DEX" "$SHM/probe" 2>/dev/null && echo 0 || echo 1)"
+    rm -f "$SHM/probe"
+    AOT_ARCHIVE_LINK_MOVE=1 archive_aot_cache "$SHM/cache" "$ISA" "$SVC_DEX" "${SVC_DEX%.dex}.vdex"
+    check "cross-fs link-move archive succeeds via the cp fallback" 0 "$?"
     check "cross-fs archive falls back to a copy" 2 "$(grep -c '' "$SHM/cache/$ISA/$AOT_CACHE_MANIFEST")"
+    check "cross-fs AOT_ARCHIVED counts both files" 2 "$AOT_ARCHIVED"
     check "copy is a different inode" 1 "$([ "$(ino "$SVC_DEX")" != "$(ino "$SHM/cache/$ISA/$(basename "$SVC_DEX")")" ] && echo 1 || echo 0)"
+    check "copied archive file has 0644 permissions" 644 "$(perm "$SHM/cache/$ISA/$(basename "$SVC_DEX")")"
     rm -f "$SVC_DEX" "${SVC_DEX%.dex}.vdex"
     check "cross-fs restore copies back" 2 "$(restore_aot_cache "$SHM/cache" "$ISA")"
     check "copied content intact" "oat:$TARGET_SVC" "$(cat "$SVC_DEX")"
+    check "copied vdex intact" "vdex:$TARGET_SVC" "$(cat "${SVC_DEX%.dex}.vdex")"
+elif [ "${CI:-}" = "true" ]; then
+    check "cross-filesystem fallback needs /dev/shm on a second filesystem in CI" available missing
 else
-    echo "  [SKIP] cross-filesystem fallback: no second filesystem available here"
+    echo "  [SKIP] cross-filesystem fallback: /dev/shm is missing, read-only or on the same filesystem as $WORK"
 fi
 
 # ── 6. A missing or empty manifest restores nothing, quietly ─────────────────
@@ -193,10 +280,43 @@ check "dalvik-cache names gone" 0 "$(ls "$DC" | wc -l)"
 
 # ── 8. compile without a cache dir archives nothing (old behaviour intact) ───
 compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI"
+check "compile without cache_dir returns 0" 0 "$?"
 check "compile without cache_dir still publishes" 8 "$(ls "$DC" | wc -l)"
 check "and creates no archive" 1 "$([ ! -d "$CACHE" ] && echo 1 || echo 0)"
 check "no archive requested, no warning" "" "${AOT_ARCHIVE_WARNING:-}"
-check "a complete archive raises no warning either" "" "$(compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE" >/dev/null; echo "$AOT_ARCHIVE_WARNING")"
+check "a complete archive returns 0 and raises no warning" "rc=0 warn=" "$(compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE" >/dev/null; echo "rc=$? warn=$AOT_ARCHIVE_WARNING")"
+rm -rf "$CACHE"
+
+# ── 8b. dex2oat failures fail closed and leave nothing half-published ────────
+rm -f "$DC"/*
+FAIL_DEX2OAT_LOC="$TARGET_SVC" compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE"
+check "services.jar dex2oat failure returns 1" 1 "$?"
+check "failure names services.jar and carries dex2oat's last line" \
+    "services.jar dex2oat failed (rc=1): Error: injected dex2oat failure" "$AOT_COMPILE_ERROR"
+check "failed compile publishes nothing (tmp + err log cleaned)" 0 "$(ls -A "$DC" | wc -l)"
+check "failed compile creates no archive" 1 "$([ ! -d "$CACHE" ] && echo 1 || echo 0)"
+
+EMPTY_VDEX_LOC="$TARGET_MIUI" compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE"
+check "empty vdex from dex2oat returns 1" 1 "$?"
+check "empty vdex is reported" "dex2oat produced missing or empty oat/vdex artifact" "$AOT_COMPILE_ERROR"
+check "empty vdex publishes nothing" 0 "$(ls -A "$DC" | wc -l)"
+
+# archive-only cannot run without a writable cache_dir
+compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "" "archive-only"
+check "archive-only without cache_dir returns 1" 1 "$?"
+check "archive-only without cache_dir is reported" "archive-only mode requires cache_dir" "$AOT_COMPILE_ERROR"
+
+# missing dex2oat (only meaningful when the host has none of its own)
+if ! PATH="/usr/bin:/bin" command -v dex2oat64 >/dev/null 2>&1 && ! PATH="/usr/bin:/bin" command -v dex2oat >/dev/null 2>&1 \
+   && [ ! -e /apex/com.android.art/bin/dex2oat64 ] && [ ! -e /system/bin/dex2oat64 ] \
+   && [ ! -e /apex/com.android.art/bin/dex2oat ] && [ ! -e /apex/com.android.runtime/bin/dex2oat ] && [ ! -e /system/bin/dex2oat ]; then
+    mkdir -p "$WORK/bin_nod2o"
+    for t in getprop pidof chcon restorecon; do cp "$WORK/bin/$t" "$WORK/bin_nod2o/$t"; done
+    _nod2o_out="$(PATH="$WORK/bin_nod2o:/usr/bin:/bin"; compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE" >/dev/null; echo "rc=$? err=$AOT_COMPILE_ERROR")"
+    check "missing dex2oat fails with a clear error" "rc=1 err=dex2oat binary not found" "$_nod2o_out"
+else
+    echo "  [SKIP] missing-dex2oat case: this host provides a dex2oat of its own"
+fi
 rm -rf "$CACHE"
 
 # ── 9. An archive that cannot be written is reported, and the compile stands ─
@@ -287,8 +407,14 @@ rm -rf "$CACHE"
 # ── 14. archive-only mode (OTA repatch staging without touching live cache) ──
 rm -f "$DC"/*
 printf 'live-stock-oat\n' > "$SVC_DEX"
+export CHCON_LOG="$WORK/chcon_archive_only.log" RESTORECON_LOG="$WORK/restorecon_archive_only.log"
+: > "$CHCON_LOG"; : > "$RESTORECON_LOG"
 compile_aot_cache "$STAGED_SVC" "$TARGET_SVC" "$STAGED_MIUI" "$TARGET_MIUI" "$CACHE" "archive-only"
 check "compile_aot_cache archive-only succeeds" 0 "$?"
+unset CHCON_LOG RESTORECON_LOG
+check "archive-only never chcon's the staging build" 0 "$(wc -l < "$WORK/chcon_archive_only.log" | tr -d ' ')"
+check "archive-only never restorecon's the staging build" 0 "$(wc -l < "$WORK/restorecon_archive_only.log" | tr -d ' ')"
+check "archive-only leaves the archive as the only link (no .build leftovers)" 1 "$(stat -c %h "$CACHE/$ISA/$(basename "$SVC_DEX")")"
 check "archive-only archived all 8 entries" 8 "$(grep -c '' "$CACHE/$ISA/$AOT_CACHE_MANIFEST")"
 check "archive-only did not overwrite live dalvik-cache" "live-stock-oat" "$(cat "$SVC_DEX")"
 check "archive-only left no .build.* staging dir" 0 "$(ls -d "$CACHE"/.build.* 2>/dev/null | wc -l)"
@@ -346,19 +472,40 @@ MOD_OVL="$WORK/mod_ovl"
 mkdir -p "$MOD_OVL"
 compile_aot_cache "$STAGED_SVC" "/system/framework/services.jar" "$STAGED_MIUI" "/system_ext/framework/miui-services.jar" "$MOD_OVL/cache" "archive-only"
 check "archive-only with stock .art succeeds" 0 "$?"
-check "dex2oat invoked with --app-image-file for services.jar (stock .art present)" 1 "$(grep -F 'services.jar' "$DEX2OAT_ARGS_LOG" | grep -Fq -- '--app-image-file=' && echo 1 || echo 0)"
-check "dex2oat omits --app-image-file for miui-services.jar (no stock .art)" 0 "$(grep -F 'miui-services.jar' "$DEX2OAT_ARGS_LOG" | grep -Fc -- '--app-image-file=')"
-check ".manifest lists archived services.art" 1 "$(grep -Fq 'system@framework@services.jar@classes.art' "$MOD_OVL/cache/$ISA/$AOT_CACHE_MANIFEST" && echo 1 || echo 0)"
+# Exact --dex-location match: "services.jar" as a substring also matches
+# miui-services.jar and the CLC, which hid a services.jar that lost the flag.
+check "services.jar invoked exactly once" 1 "$(d2o_lines /system/framework/services.jar | wc -l | tr -d ' ')"
+check "dex2oat invoked with --app-image-file for services.jar (stock .art present)" 1 "$(d2o_has /system/framework/services.jar app-image-file)"
+check "services.jar app image is written next to its staged oat" 1 \
+    "$(case "$(d2o_arg /system/framework/services.jar app-image-file)" in "$MOD_OVL/cache/.build."*"/system@framework@services.jar@classes.tmp."*".art") echo 1 ;; *) echo 0 ;; esac)"
+check "dex2oat omits --app-image-file for miui-services.jar (no stock .art)" 0 "$(d2o_has /system_ext/framework/miui-services.jar app-image-file)"
+check "miui-services.jar was compiled at all" 1 "$(d2o_lines /system_ext/framework/miui-services.jar | wc -l | tr -d ' ')"
+check ".manifest lists archived services.art" 1 "$(grep -Fqx 'system@framework@services.jar@classes.art' "$MOD_OVL/cache/$ISA/$AOT_CACHE_MANIFEST" && echo 1 || echo 0)"
 check ".sysmap lists services.odex, services.vdex, services.art + miui-services.{odex,vdex} (5 lines)" 5 "$(wc -l < "$MOD_OVL/cache/$ISA/$AOT_SYS_MAP" | tr -d ' ')"
+EXPECTED_SYSMAP="$(printf '%s\n' \
+    "system@framework@services.jar@classes.art|/system/framework/oat/$ISA/services.art" \
+    "system@framework@services.jar@classes.dex|/system/framework/oat/$ISA/services.odex" \
+    "system@framework@services.jar@classes.vdex|/system/framework/oat/$ISA/services.vdex" \
+    "system_ext@framework@miui-services.jar@classes.dex|/system_ext/framework/oat/$ISA/miui-services.odex" \
+    "system_ext@framework@miui-services.jar@classes.vdex|/system_ext/framework/oat/$ISA/miui-services.vdex")"
+check ".sysmap maps each archive name to its system oat target" "$EXPECTED_SYSMAP" "$(LC_ALL=C sort "$MOD_OVL/cache/$ISA/$AOT_SYS_MAP")"
+check "archive-only removed its .build staging dir" 0 "$(ls -d "$MOD_OVL/cache"/.build.* 2>/dev/null | wc -l | tr -d ' ')"
 
 # Fallback when dex2oat rejects --app-image-file (older ROMs): retries without .art and still succeeds
 export FAIL_APP_IMAGE=1
+: > "$DEX2OAT_ARGS_LOG"
 MOD_NOART="$WORK/mod_noart"
 mkdir -p "$MOD_NOART"
 compile_aot_cache "$STAGED_SVC" "/system/framework/services.jar" "$STAGED_MIUI" "/system_ext/framework/miui-services.jar" "$MOD_NOART/cache" "archive-only"
 check "compile_aot_cache falls back cleanly when FAIL_APP_IMAGE=1" 0 "$?"
+check "services.jar was retried once (2 invocations)" 2 "$(d2o_lines /system/framework/services.jar | wc -l | tr -d ' ')"
+check "first services.jar attempt carried --app-image-file" 1 "$(d2o_lines /system/framework/services.jar | sed -n 1p | grep -Fc -- '--app-image-file=')"
+check "retry dropped --app-image-file" 0 "$(d2o_lines /system/framework/services.jar | sed -n 2p | grep -Fc -- '--app-image-file=')"
 check "fallback .sysmap omits .art and keeps 4 odex/vdex entries" 4 "$(wc -l < "$MOD_NOART/cache/$ISA/$AOT_SYS_MAP" | tr -d ' ')"
+# The stub leaves a corrupt .art before failing; it must be deleted, not archived.
 check "fallback .sysmap has zero .art lines" 0 "$(grep -Fc '.art' "$MOD_NOART/cache/$ISA/$AOT_SYS_MAP")"
+check "fallback manifest has zero .art entries" 0 "$(grep -Fc '.art' "$MOD_NOART/cache/$ISA/$AOT_CACHE_MANIFEST")"
+check "no corrupt .art anywhere in the fallback cache" 0 "$(find "$MOD_NOART" -name '*.art' | wc -l | tr -d ' ')"
 unset FAIL_APP_IMAGE
 
 # ── 18. stage_system_aot_overlay (hybrid_mount, guards, nomount, .old recovery) ─
@@ -371,22 +518,64 @@ check "staged services.odex has 0644 permissions" "644" "$(perm "$MOD_OVL/system
 check "staged services.art present" 1 "$([ -s "$MOD_OVL/system/framework/oat/$ISA/services.art" ] && echo 1 || echo 0)"
 check "staged miui-services.odex under system/system_ext/..." 1 "$([ -s "$MOD_OVL/system/system_ext/framework/oat/$ISA/miui-services.odex" ] && echo 1 || echo 0)"
 check "stage_system_aot_overlay labeled files u:object_r:system_file:s0" 1 "$(grep -Fq "u:object_r:system_file:s0 $MOD_OVL/system/framework/oat/$ISA/services.odex" "$WORK/chcon_sys_oat.log" && echo 1 || echo 0)"
+check "stage_system_aot_overlay labeled the oat directory u:object_r:system_file:s0" 1 "$(grep -Fqx "u:object_r:system_file:s0 $MOD_OVL/system/framework/oat/$ISA" "$WORK/chcon_sys_oat.log" && echo 1 || echo 0)"
+check "staged services.odex is a link to the archive (no copy)" "$(ino "$MOD_OVL/cache/$ISA/system@framework@services.jar@classes.dex")" "$(ino "$MOD_OVL/system/framework/oat/$ISA/services.odex")"
 
-# Half-pair guard + traversal rejection + nomount filter
+# Every guard below is tested on its own, with REAL archive names
+# (system_ext@framework@miui-services.jar@classes.{dex,vdex} exist in the
+# archive) and complete .odex/.vdex pairs, so the half-pair check cannot be
+# what rejects them: only the guard under test stands between the line and
+# a staged file.
+MIUI_ARC_DEX="system_ext@framework@miui-services.jar@classes.dex"
+MIUI_ARC_VDEX="system_ext@framework@miui-services.jar@classes.vdex"
+check "guard fixture: the real miui-services archive pair exists" 1 \
+    "$([ -s "$MOD_OVL/cache/$ISA/$MIUI_ARC_DEX" ] && [ -s "$MOD_OVL/cache/$ISA/$MIUI_ARC_VDEX" ] && echo 1 || echo 0)"
+
+# 18a. Half-pair + traversal + /system/{system_ext,product} rejection, in
+# hybrid_mount mode (no target-existence filter that could mask them).
 MOD_GUARD="$WORK/mod_guard"
 mkdir -p "$MOD_GUARD/cache/$ISA"
 cp "$MOD_OVL/cache/$ISA"/* "$MOD_OVL/cache/$ISA/$AOT_CACHE_MANIFEST" "$MOD_OVL/cache/$ISA/$AOT_SYS_MAP" "$MOD_GUARD/cache/$ISA/"
 # Remove services.vdex -> services.odex and services.art MUST NOT be staged
 rm -f "$MOD_GUARD/cache/$ISA/system@framework@services.jar@classes.vdex"
-# Inject malicious traversal & invalid /system/system_ext targets
-printf 'system@framework@miui-services.jar@classes.dex|/system/../data/evil.odex\n' >> "$MOD_GUARD/cache/$ISA/$AOT_SYS_MAP"
-printf 'system@framework@miui-services.jar@classes.dex|/system/system_ext/framework/oat/%s/bad.odex\n' "$ISA" >> "$MOD_GUARD/cache/$ISA/$AOT_SYS_MAP"
-printf 'system@framework@miui-services.jar@classes.dex|/product/framework/oat/%s/nonexistent.odex\n' "$ISA" >> "$MOD_GUARD/cache/$ISA/$AOT_SYS_MAP"
-printf 'system@framework@miui-services.jar@classes.vdex|/product/framework/oat/%s/nonexistent.vdex\n' "$ISA" >> "$MOD_GUARD/cache/$ISA/$AOT_SYS_MAP"
-GUARD_N="$(stage_system_aot_overlay "$MOD_GUARD" "$ISA" "nomount")"
-check "half-pair + traversal + nomount guard stages only valid existing miui-services pair (2)" 2 "$GUARD_N"
+# Make the forbidden targets exist on the fake system so nothing but the guard
+# can refuse them.
+mkdir -p "$SYSROOT/data" "$SYSROOT/system/system_ext/framework/oat/$ISA"
+: > "$SYSROOT/data/evil.odex"; : > "$SYSROOT/data/evil.vdex"
+: > "$SYSROOT/system/system_ext/framework/oat/$ISA/bad.odex"; : > "$SYSROOT/system/system_ext/framework/oat/$ISA/bad.vdex"
+{
+    printf '%s|/system/../data/evil.odex\n' "$MIUI_ARC_DEX"
+    printf '%s|/system/../data/evil.vdex\n' "$MIUI_ARC_VDEX"
+    printf '%s|/system/system_ext/framework/oat/%s/bad.odex\n' "$MIUI_ARC_DEX" "$ISA"
+    printf '%s|/system/system_ext/framework/oat/%s/bad.vdex\n' "$MIUI_ARC_VDEX" "$ISA"
+} >> "$MOD_GUARD/cache/$ISA/$AOT_SYS_MAP"
+GUARD_N="$(stage_system_aot_overlay "$MOD_GUARD" "$ISA" "hybrid_mount")"
+check "half-pair + traversal + /system/system_ext guards stage only the real miui-services pair (2)" 2 "$GUARD_N"
 check "half-pair guard skipped services.odex and services.art" 0 "$([ -e "$MOD_GUARD/system/framework/oat/$ISA/services.odex" ] || [ -e "$MOD_GUARD/system/framework/oat/$ISA/services.art" ] && echo 1 || echo 0)"
-check "nomount skipped non-existent /product target" 0 "$([ -e "$MOD_GUARD/system/product/framework/oat/$ISA/nonexistent.odex" ] && echo 1 || echo 0)"
+check "traversal target was never created anywhere" 0 "$(find "$WORK" -path "$SYSROOT" -prune -o -name 'evil.*' -print | wc -l | tr -d ' ')"
+check "/system/system_ext/ target was never created" 0 "$(find "$MOD_GUARD" -name 'bad.*' | wc -l | tr -d ' ')"
+check "the real miui-services pair was staged" 1 "$([ -s "$MOD_GUARD/system/system_ext/framework/oat/$ISA/miui-services.odex" ] && [ -s "$MOD_GUARD/system/system_ext/framework/oat/$ISA/miui-services.vdex" ] && echo 1 || echo 0)"
+
+# 18b. nomount serves existing VFS paths only: an existing /product pair is
+# staged, a non-existent one is not.
+MOD_NOMNT="$WORK/mod_nomount"
+mkdir -p "$MOD_NOMNT/cache/$ISA"
+cp "$MOD_GUARD/cache/$ISA"/* "$MOD_OVL/cache/$ISA/$AOT_CACHE_MANIFEST" "$MOD_NOMNT/cache/$ISA/"
+grep -Fv -e 'evil.' -e 'bad.' "$MOD_GUARD/cache/$ISA/$AOT_SYS_MAP" > "$MOD_NOMNT/cache/$ISA/$AOT_SYS_MAP"
+: > "$SYSROOT/product/framework/oat/$ISA/present.odex"; : > "$SYSROOT/product/framework/oat/$ISA/present.vdex"
+{
+    printf '%s|/product/framework/oat/%s/present.odex\n' "$MIUI_ARC_DEX" "$ISA"
+    printf '%s|/product/framework/oat/%s/present.vdex\n' "$MIUI_ARC_VDEX" "$ISA"
+    printf '%s|/product/framework/oat/%s/nonexistent.odex\n' "$MIUI_ARC_DEX" "$ISA"
+    printf '%s|/product/framework/oat/%s/nonexistent.vdex\n' "$MIUI_ARC_VDEX" "$ISA"
+} >> "$MOD_NOMNT/cache/$ISA/$AOT_SYS_MAP"
+NOMNT_N="$(stage_system_aot_overlay "$MOD_NOMNT" "$ISA" "nomount")"
+check "nomount stages the miui pair + the existing /product pair (4)" 4 "$NOMNT_N"
+check "nomount staged the existing /product target" 1 "$([ -s "$MOD_NOMNT/system/product/framework/oat/$ISA/present.odex" ] && [ -s "$MOD_NOMNT/system/product/framework/oat/$ISA/present.vdex" ] && echo 1 || echo 0)"
+check "nomount skipped non-existent /product target" 0 "$(find "$MOD_NOMNT" -name 'nonexistent.*' | wc -l | tr -d ' ')"
+GUARD_HYB_N="$(stage_system_aot_overlay "$MOD_NOMNT" "$ISA" "hybrid_mount")"
+check "the same map in hybrid_mount also stages the non-existent target (6)" 6 "$GUARD_HYB_N"
+rm -f "$SYSROOT/data/evil."* "$SYSROOT/system/system_ext/framework/oat/$ISA/bad."*
 
 # .old archive recovery during stage_system_aot_overlay
 MOD_OLD="$WORK/mod_old_ovl"
@@ -396,15 +585,51 @@ OLD_N="$(stage_system_aot_overlay "$MOD_OLD" "$ISA" "hybrid_mount")"
 check "stage_system_aot_overlay recovers .old archive and stages all 5 files" 5 "$OLD_N"
 check "stage_system_aot_overlay moved .old into canonical cache dir" 1 "$([ -s "$MOD_OLD/cache/$ISA/$AOT_CACHE_MANIFEST" ] && [ ! -d "$MOD_OLD/cache/$ISA.old" ] && echo 1 || echo 0)"
 
-# ── 19. purge_legacy_dalvik_cache ────────────────────────────────────────────
+# ── 19. purge_legacy_dalvik_cache + manifest traversal guards ────────────────
 rm -f "$DC"/*
 printf 'x' > "$DC/system@framework@services.jar@classes.dex"
 printf 'x' > "$DC/system_ext@framework@miui-services.jar@classes.vdex"
 printf 'x' > "$DC/apex@com.android.wifi@javalib@service-wifi.jar@classes.dex"
 printf 'x' > "$DC/system@priv-app@GoogleServicesFramework@GoogleServicesFramework.apk@classes.dex"
-purge_legacy_dalvik_cache
+printf 'x' > "$DC/custom@extra@classes.dex"
+printf 'keep' > "$WORK/outside.sentinel"
+printf 'keep' > "$DC/.dotfile"
+MOD_PURGE="$WORK/mod_purge"
+mkdir -p "$MOD_PURGE/cache/$ISA"
+printf '%s\n' \
+    "custom@extra@classes.dex" \
+    "../../outside.sentinel" \
+    ".dotfile" > "$MOD_PURGE/cache/$ISA/$AOT_CACHE_MANIFEST"
+purge_legacy_dalvik_cache "$MOD_PURGE/cache" "$ISA"
 check "purge_legacy_dalvik_cache removed framework & APEX artifacts" 0 "$([ -e "$DC/system@framework@services.jar@classes.dex" ] || [ -e "$DC/system_ext@framework@miui-services.jar@classes.vdex" ] || [ -e "$DC/apex@com.android.wifi@javalib@service-wifi.jar@classes.dex" ] && echo 1 || echo 0)"
+check "purge_legacy_dalvik_cache removed extra manifest entry" 0 "$([ -e "$DC/custom@extra@classes.dex" ] && echo 1 || echo 0)"
 check "purge_legacy_dalvik_cache preserved GoogleServicesFramework artifact" 1 "$([ -f "$DC/system@priv-app@GoogleServicesFramework@GoogleServicesFramework.apk@classes.dex" ] && echo 1 || echo 0)"
+check "purge_legacy_dalvik_cache ignored traversal & dotfile manifest entries" 1 "$([ -f "$WORK/outside.sentinel" ] && [ -f "$DC/.dotfile" ] && echo 1 || echo 0)"
+
+# restore_aot_cache and forget_aot_cache ignore */* and .* manifest entries too
+MOD_TRAV="$WORK/mod_trav"
+mkdir -p "$MOD_TRAV/cache/$ISA"
+printf 'evil' > "$MOD_TRAV/cache/$ISA/.dotfile"
+printf '%s\n' "../../outside.sentinel" ".dotfile" > "$MOD_TRAV/cache/$ISA/$AOT_CACHE_MANIFEST"
+check "restore_aot_cache ignores traversal & dotfile manifest entries" 0 "$(restore_aot_cache "$MOD_TRAV/cache" "$ISA" force)"
+check "outside sentinel untouched by restore" "keep" "$(cat "$WORK/outside.sentinel")"
+check "dotfile untouched by restore" "keep" "$(cat "$DC/.dotfile")"
+forget_aot_cache "$MOD_TRAV/cache" "$ISA"
+check "outside sentinel untouched by forget" "keep" "$(cat "$WORK/outside.sentinel")"
+check "dotfile untouched by forget" "keep" "$(cat "$DC/.dotfile")"
+rm -f "$DC/.dotfile" "$WORK/outside.sentinel"
+
+# ── 20. SYSTEMSERVERCLASSPATH alias alignment ────────────────────────────────
+# Caller passes /system/system_ext/framework/miui-services.jar while
+# SYSTEMSERVERCLASSPATH holds the canonical /system_ext/framework/miui-services.jar.
+: > "$DEX2OAT_ARGS_LOG"
+MOD_ALIAS="$WORK/mod_alias"
+mkdir -p "$MOD_ALIAS"
+compile_aot_cache "$STAGED_SVC" "/system/framework/services.jar" "$STAGED_MIUI" "/system/system_ext/framework/miui-services.jar" "$MOD_ALIAS/cache" "archive-only"
+check "alias-aligned compile succeeds" 0 "$?"
+check "miui-services compiled with canonical SYSTEMSERVERCLASSPATH --dex-location" 1 "$(d2o_lines /system_ext/framework/miui-services.jar | wc -l | tr -d ' ')"
+check "archive uses canonical system_ext@... filename" 1 "$([ -s "$MOD_ALIAS/cache/$ISA/system_ext@framework@miui-services.jar@classes.dex" ] && echo 1 || echo 0)"
+check "archive does not use non-canonical system@system_ext@... filename" 0 "$([ -e "$MOD_ALIAS/cache/$ISA/system@system_ext@framework@miui-services.jar@classes.dex" ] && echo 1 || echo 0)"
 
 export SYSTEMSERVERCLASSPATH="$OLD_SSCP2"
 export STANDALONE_SYSTEMSERVER_JARS="$OLD_STAND2"

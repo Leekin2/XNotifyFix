@@ -51,7 +51,7 @@ public class PatchResult {
     public String v21_note = "";
 
     public boolean isAllSuccess() {
-        return (v1_wake_flag || (v2_screenoff_thaw && v3_gms_quickfreeze && v4_autostart_bypass)) && success;
+        return success && v1_wake_flag && isAllMiuiServicesSuccess();
     }
 
     public boolean isAllMiuiServicesSuccess() {

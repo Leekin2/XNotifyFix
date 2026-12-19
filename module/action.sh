@@ -3,15 +3,29 @@
 # system diagnostics summary (framework patch, AOT speed vs JIT, metamodule &
 # conflicts, GMS/PowerKeeper health, app notifications including Dual Apps) and
 # refreshes the notification counts on the module card.
-MODDIR="${0%/*}"
-if [ -z "$MODDIR" ] || [ "$MODDIR" = "." ] || [ "$MODDIR" = "$0" ] || [ ! -d "$MODDIR" ]; then
-    if [ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ]; then
+case "$0" in
+    */*) _a_dir="${0%/*}" ;;
+    *)   _a_dir="." ;;
+esac
+MODDIR=""
+if [ -d "$_a_dir" ]; then
+    _a_abs="$(cd "$_a_dir" 2>/dev/null && pwd || true)"
+    if [ -n "$_a_abs" ] && [ "$_a_abs" != "/" ] && [ -f "$_a_abs/common.sh" ]; then
+        MODDIR="$_a_abs"
+    fi
+fi
+if [ -z "$MODDIR" ]; then
+    if [ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ] && [ -f "$MODPATH/common.sh" ]; then
         MODDIR="$MODPATH"
     elif [ -d "/data/adb/modules/fcm_notification_fix" ]; then
         MODDIR="/data/adb/modules/fcm_notification_fix"
     elif [ -d "/data/adb/modules_update/fcm_notification_fix" ]; then
         MODDIR="/data/adb/modules_update/fcm_notification_fix"
     fi
+fi
+if [ -z "$MODDIR" ] || [ ! -f "$MODDIR/common.sh" ]; then
+    echo "XNotifyFix: common.sh not found in ${MODDIR:-<unknown>}" >&2
+    exit 1
 fi
 . "$MODDIR/common.sh"
 

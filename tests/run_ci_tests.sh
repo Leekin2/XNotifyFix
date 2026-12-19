@@ -35,6 +35,26 @@ while [ $# -gt 0 ]; do
             RUN_INTEGRATION=1
             shift
             ;;
+        -h|--help)
+            sed -n '4,7p' "$DIR/tests/run_ci_tests.sh" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        --)
+            shift
+            if [ $# -gt 0 ]; then
+                FIXTURES_ARG="$1"
+                shift
+            fi
+            if [ $# -gt 0 ]; then
+                echo "[!] ERROR: unexpected extra argument: $1" >&2
+                exit 2
+            fi
+            ;;
+        -*)
+            echo "[!] ERROR: unknown option: $1" >&2
+            echo "    Usage: $0 [--unit-only | --integration-only] [fixtures_dir]" >&2
+            exit 2
+            ;;
         *)
             FIXTURES_ARG="$1"
             shift
@@ -75,6 +95,17 @@ if [ "$RUN_UNIT" -eq 1 ]; then
 fi
 
 # 1. Resolve Java / JDK Environment
+if [ -n "${JAVA_HOME:-}" ]; then
+    _jh="$JAVA_HOME"
+    if command -v cygpath >/dev/null 2>&1; then
+        _jh="$(cygpath -u "$JAVA_HOME" 2>/dev/null || printf '%s' "$JAVA_HOME")"
+    fi
+    if [ -x "$_jh/bin/javac" ] || [ -x "$_jh/bin/javac.exe" ]; then
+        export PATH="$_jh/bin:$PATH"
+    fi
+    unset _jh
+fi
+
 if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/javac" ]; then
     if [ -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
         source "$HOME/.sdkman/bin/sdkman-init.sh" 2>/dev/null || true
@@ -86,7 +117,7 @@ fi
 
 if ! command -v javac &>/dev/null; then
     for probe in /usr/local/sdkman/candidates/java/*/bin \
-                 $HOME/.sdkman/candidates/java/*/bin \
+                 "$HOME"/.sdkman/candidates/java/*/bin \
                  /usr/lib/jvm/java-*-openjdk*/bin \
                  /usr/lib/jvm/default-java/bin; do
         if [ -x "$probe/javac" ]; then
@@ -119,10 +150,24 @@ download_dep() {
         fi
     fi
     if [ ! -f "$dest" ]; then
-        echo "[*] Downloading $(basename "$dest")..."
+        echo "[*] Downloading $(basename -- "$dest")..."
         local tmp="${dest}.tmp.$$"
-        curl -fsSL "$url" -o "$tmp"
-        mv -f "$tmp" "$dest"
+        if ! curl -fsSL --retry 3 "$url" -o "$tmp"; then
+            rm -f "$tmp"
+            echo "[!] ERROR: download failed: $url" >&2
+            return 1
+        fi
+        local tsz
+        tsz=$(stat -c%s "$tmp" 2>/dev/null || stat -f%z "$tmp" 2>/dev/null || echo 0)
+        if [ "$tsz" -lt 1000 ]; then
+            rm -f "$tmp"
+            echo "[!] ERROR: downloaded file is empty/truncated (${tsz} bytes): $url" >&2
+            return 1
+        fi
+        if ! mv -f "$tmp" "$dest"; then
+            rm -f "$tmp"
+            return 1
+        fi
     fi
 }
 
@@ -147,7 +192,8 @@ ANDROID_JAR=$( { find "$ANDROID_SDK/platforms" -name android.jar -type f 2>/dev/
 
 if [ -z "$ANDROID_JAR" ] || [ ! -f "$ANDROID_JAR" ]; then
     echo "[!] Warning: android.jar not found in SDK platforms. Using fallback stub compilation."
-    download_dep "https://repo1.maven.org/maven2/com/google/android/android/4.1.1.4/android-4.1.1.4.jar" "$DEPS_DIR/android-stub.jar"
+    download_dep "https://repo1.maven.org/maven2/com/google/android/android/4.1.1.4/android-4.1.1.4.jar" "$DEPS_DIR/android-stub.jar" \
+        || echo "[!] Warning: android stub jar could not be downloaded."
     if [ -f "$DEPS_DIR/android-stub.jar" ]; then
         ANDROID_CP="$CP${CP_SEP}$DEPS_DIR/android-stub.jar"
     else
@@ -238,8 +284,8 @@ if [ "$NEEDS_BUILD" -eq 1 ]; then
     fi
     if [ -n "$ANDROID_JAR" ] && [ -n "$D8_BIN" ]; then
         echo "[3/4] Building module/tools/patcher.jar via build.sh..."
-        chmod +x "$DIR/build.sh" 2>/dev/null || true
-        "$DIR/build.sh"
+        # build.sh must not inherit the MSYS path-conversion overrides exported above
+        env -u MSYS_NO_PATHCONV -u MSYS2_ARG_CONV_EXCL bash "$DIR/build.sh"
     else
         echo "[!] ERROR: Android SDK platform and d8 are required to build DEX patcher.jar for integration tests."
         echo "    ANDROID_SDK=$ANDROID_SDK"
@@ -251,22 +297,31 @@ fi
 
 # 6. Execute Integration Test Suite across ROM Fixtures
 FIXTURES_DIR="${FIXTURES_ARG:-$DIR/tests/fixtures}"
-mkdir -p "$FIXTURES_DIR"
+mkdir -p -- "$FIXTURES_DIR"
 
 echo "[4/4] Executing Patcher Integration Test Suite across: $FIXTURES_DIR"
-STAGE_OUT="/tmp/fcm_test_runs_$$"
-mkdir -p "$STAGE_OUT"
+STAGE_OUT="$(mktemp -d "${TMPDIR:-/tmp}/fcm_test_runs.XXXXXX")"
 
 cleanup() {
-    rm -rf "$STAGE_OUT"
+    rm -rf -- "$STAGE_OUT"
 }
 trap cleanup EXIT
 
+# Windows java.exe cannot resolve POSIX (/c/...) paths while MSYS path conversion is disabled
+J_FIXTURES_DIR="$FIXTURES_DIR"
+J_PATCHER_JAR="$PATCHER_JAR"
+J_STAGE_OUT="$STAGE_OUT"
+if [ "$CP_SEP" = ";" ] && command -v cygpath >/dev/null 2>&1; then
+    J_FIXTURES_DIR="$(cygpath -m "$FIXTURES_DIR")"
+    J_PATCHER_JAR="$(cygpath -m "$PATCHER_JAR")"
+    J_STAGE_OUT="$(cygpath -m "$STAGE_OUT")"
+fi
+
 TEST_STATUS=0
 java -cp "$BUILD_CLASSES${CP_SEP}$ANDROID_CP" com.hyperos.fcm.patcher.test.PatcherIntegrationTest \
-    "$FIXTURES_DIR" \
-    "$PATCHER_JAR" \
-    "$STAGE_OUT" || TEST_STATUS=$?
+    "$J_FIXTURES_DIR" \
+    "$J_PATCHER_JAR" \
+    "$J_STAGE_OUT" || TEST_STATUS=$?
 
 echo "================================================="
 if [ "$TEST_STATUS" -eq 0 ]; then
@@ -278,7 +333,7 @@ echo "================================================="
 
 # 7. Generate GitHub Step Summary if running in GitHub Actions
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    TARGET_LABEL="$(basename "$FIXTURES_DIR")"
+    TARGET_LABEL="$(basename -- "$FIXTURES_DIR")"
     if [ "$TARGET_LABEL" = "fixtures" ]; then
         TARGET_LABEL="All ROM Fixtures"
     fi

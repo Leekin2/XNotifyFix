@@ -19,7 +19,12 @@ if [ ! -f "$JAR" ]; then
     fi
 fi
 
-: "${ANDROID_DATA:=/data/local/tmp}"
+# Isolate ART's dalvik-cache from the live system: init.environ.rc exports
+# ANDROID_DATA=/data in adb/su shells, which would make dalvikvm write into the
+# real /data/dalvik-cache. Only honour a caller-provided private directory.
+if [ -z "${ANDROID_DATA:-}" ] || [ "$ANDROID_DATA" = "/data" ] || [ "$ANDROID_DATA" = "/data/" ]; then
+    ANDROID_DATA="/data/local/tmp"
+fi
 export ANDROID_DATA
 
 # 1. Prefer dalvikvm
