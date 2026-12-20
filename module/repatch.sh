@@ -118,7 +118,7 @@ _repatch_lock_is_stale() {
             # Live PID: check cmdline for legacy pre-boot_id PID reuse; otherwise
             # it is a live repatch process (do NOT expire on NTP clock jumps).
             if [ -z "$_rls_lbid" ] && [ -r "/proc/$_rls_pid/cmdline" ]; then
-                _rls_cmd="$(tr '\0' ' ' < "/proc/$_rls_pid/cmdline" 2>/dev/null || true)"
+                _rls_cmd="$(cat "/proc/$_rls_pid/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
                 case "$_rls_cmd" in
                     *repatch*|*sh*|*ash*|*mksh*|*bash*) return 1 ;;
                     ?*) return 0 ;;

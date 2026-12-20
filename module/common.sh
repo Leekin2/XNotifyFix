@@ -3264,8 +3264,8 @@ execute_patcher_engine() {
     if [ -z "$_epe_bcp" ]; then
         _epe_zyg="$(pidof zygote64 2>/dev/null || pidof zygote 2>/dev/null || echo 1)"
         _epe_zyg="${_epe_zyg%% *}"
-        [ -n "$_epe_zyg" ] && [ -r "/proc/$_epe_zyg/environ" ] && _epe_bcp="$(tr '\0' '\n' 2>/dev/null < "/proc/$_epe_zyg/environ" | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
-        [ -z "$_epe_bcp" ] && [ -r /proc/1/environ ] && _epe_bcp="$(tr '\0' '\n' 2>/dev/null < /proc/1/environ | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
+        [ -n "$_epe_zyg" ] && [ -r "/proc/$_epe_zyg/environ" ] && _epe_bcp="$(cat "/proc/$_epe_zyg/environ" 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
+        [ -z "$_epe_bcp" ] && [ -r /proc/1/environ ] && _epe_bcp="$(cat /proc/1/environ 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
     fi
 
     # 1. Prefer dalvikvm
@@ -3709,7 +3709,9 @@ ${_cd_su}"
                 IFS= read -r _cd_raw 2>/dev/null < "$_cd_pdir/cmdline" || true
                 case "$_cd_raw" in
                     com.google.android.gms*)
-                        _cd_argv0=$(tr '\0' '\n' 2>/dev/null < "$_cd_pdir/cmdline" | head -n1)
+                        # toybox tr spins forever when read() fails (the process
+                        # exited after open); cat stops, so cat does the reading.
+                        _cd_argv0=$(cat "$_cd_pdir/cmdline" 2>/dev/null | tr '\0' '\n' | head -n1)
                         case "$_cd_argv0" in
                             com.google.android.gms|com.google.android.gms:*|com.google.android.gms.*)
                                 _cd_gms_pids="${_cd_gms_pids}${_cd_gms_pids:+,}${_cd_p}"

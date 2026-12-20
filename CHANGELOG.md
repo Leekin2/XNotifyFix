@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.6.8 (versionCode: 24)
+### Fixed
+- Empty app list in the WebUI
+- Pressing Save in v1.6.7 could erase your selected apps
+- A stuck background command that could cause heating and battery drain
+
+Flash over your current version and reboot. If your selected apps are gone, select them again and press Save.
+
+### Türkçe
+- WebUI'da uygulama listesinin boş görünmesi düzeltildi
+- v1.6.7'de Kaydet'e basınca seçili uygulamaların silinebilmesi düzeltildi
+- Isınmaya ve hızlı pil tüketimine yol açabilen, arka planda takılı kalan bir komut düzeltildi
+
+Mevcut sürümün üzerine kurup telefonu yeniden başlatın. Seçtiğiniz uygulamalar silinmişse yeniden seçip Kaydet'e basın.
+
 ## v1.6.7 (versionCode: 23)
 ### Highlights
 - **Clean HyperOS 4.0 China PowerKeeper Auto-Disarm**: On fresh China ROMs (such as HyperOS 4.0 `OS4.0.5.0.XOACNXM.D02`) where PowerKeeper has not created a `gms_control` row yet (`No result found.`), XNotifyFix now recognizes the active China default, backs it up safely, disarms it automatically on boot (`gms_control=false`), and keeps WebUI switches unlocked instead of getting stuck on `Unknown`.

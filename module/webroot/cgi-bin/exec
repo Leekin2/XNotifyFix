@@ -288,8 +288,10 @@ read_conf_packages() {
     '
 }
 
+# pkgs_to_json [list]: newline-separated packages to a JSON array. Reads stdin
+# when called without an argument, so it works at the end of a pipeline too.
 pkgs_to_json() {
-    printf '%s\n' "$1" | awk 'BEGIN { printf "["; n = 0 } NF { if (n++) printf ","; printf "\"%s\"", $0 } END { printf "]" }'
+    if [ "$#" -gt 0 ]; then printf '%s\n' "$1"; else cat; fi | awk 'BEGIN { printf "["; n = 0 } NF { if (n++) printf ","; printf "\"%s\"", $0 } END { printf "]" }'
 }
 
 bool_flag() {
@@ -2729,7 +2731,7 @@ case "$ACTION" in
                     [ -r "$_pdir/status" ] && [ -r "$_pdir/cmdline" ] || continue
                     _puid=$(awk '/^Uid:/ { print $2; exit }' "$_pdir/status" 2>/dev/null)
                     [ "$_puid" = "$_U0_UID" ] || continue
-                    _pcmd=$(tr '\0' '\n' < "$_pdir/cmdline" 2>/dev/null | head -n1)
+                    _pcmd=$(cat "$_pdir/cmdline" 2>/dev/null | tr '\0' '\n' | head -n1)
                     case "$_pcmd" in
                         "$TARGET_PKG"|"${TARGET_PKG}:"*)
                             IS_RUNNING=true

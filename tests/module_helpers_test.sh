@@ -1104,6 +1104,8 @@ check "save_config persisted UNFOLD_PKG=com.example.chat" 1 "$(grep -Fqx 'UNFOLD
 STATUS_P3="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" status)"
 check "exec status exposes wake_grace, unfold_mode, unfold_packages, dual_users" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["wake_grace"] is False and d["unfold_mode"]=="SELECTED" and d["unfold_packages"]==["com.example.chat"] and "999" in [str(u) for u in d["dual_users"]]' "$STATUS_P3" 2>/dev/null; echo $?)"
 
+check "exec status returns the saved filter packages and the installed app list" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["packages"]==["com.example.chat"] and "com.example.chat" in d["installed"]' "$STATUS_P3" 2>/dev/null; echo $?)"
+
 WG_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" set_wake_grace '{"wake_grace":true}')"
 check "exec set_wake_grace updates WAKE_GRACE=1" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["wake_grace"] is True' "$WG_JSON" 2>/dev/null; echo $?)"
 check "set_wake_grace persisted WAKE_GRACE=1" 1 "$(grep -Fqx 'WAKE_GRACE=1' "$WORK/data/fcm_wake.conf" && echo 1 || echo 0)"
@@ -1115,6 +1117,8 @@ check "exec diagnose emits valid JSON with diag, patch_report and escaped logs" 
 
 EXP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" export_profile)"
 check "exec export_profile returns version 1 profile JSON" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); p=d.get("profile", d); assert d["status"]=="ok" and p["version"]==1 and p["mode"]=="WHITELIST" and p["wake_grace"] is True and p["unfold_mode"]=="SELECTED"' "$EXP_JSON" 2>/dev/null; echo $?)"
+
+check "exec export_profile keeps the saved filter packages" 0 "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["profile"]["packages"]==["com.example.chat"]' "$EXP_JSON" 2>/dev/null; echo $?)"
 
 IMP_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" import_profile '{"version":1,"mode":"BLACKLIST","packages":["com.spam.app"],"fsi_packages":[],"keep_mode":"ALL","keep_packages":[],"wake_grace":false,"unfold_mode":"ALL","unfold_packages":[],"alert_fix":{"group_alert_fix":false,"anti_mute_update":true,"unthrottle_alert":false},"channel_sync":{"auto_sync_boot":false,"sync_sound":true,"sync_vibration":true,"sync_lockscreen":true,"sync_float":false},"pk_boot":false}')"
 check "exec import_profile succeeds" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$IMP_JSON" 2>/dev/null; echo $?)"
@@ -2501,6 +2505,10 @@ elif [ "${CI:-}" = "true" ]; then
 else
     echo "  [SKIP] node / node.exe not installed; skipping app.js syntax check"
 fi
+
+# toybox tr never exits when read() fails, so a per-process /proc file must not be its stdin
+check "no script feeds a per-process /proc file straight into tr" 0 \
+    "$(grep -rnE "(^|[^a-zA-Z_])tr [^|]*<[^|]*/(cmdline|environ|status|stat|maps|comm)([^a-zA-Z_]|\$)" "$DIR/module" --include='*.sh' --include=exec | wc -l | tr -d ' ')"
 
 echo
 if [ "$FAILURES" -eq 0 ]; then
