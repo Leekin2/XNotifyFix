@@ -48,7 +48,7 @@
         <p class="modal-hint" id="modalHelp">
             <span id="modalHelpText" data-i18n="modal.help.import">Tap below, long-press to Paste, or type packages (separated by newlines or commas):</span>
         </p>
-        <textarea class="modal-textarea" id="modalTextarea" aria-labelledby="modalTitle modalHelpText" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp"></textarea>
+        <textarea class="modal-textarea" id="modalTextarea" autocapitalize="none" aria-labelledby="modalTitle modalHelpText" placeholder="com.whatsapp&#10;org.telegram.messenger&#10;com.bKash.customerapp"></textarea>
         <div class="modal-actions">
             <button class="btn" id="modalClearBtn" type="button" onclick="onModalSecondaryAction()" data-i18n="modal.clear">Clear Box</button>
             <button class="btn btn-primary" id="modalApplyBtn" type="button" onclick="applyModalAction()" data-i18n="modal.apply">Apply to List</button>
@@ -308,7 +308,7 @@
             </div>
             <div class="search-box notif-search-box">
                 <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-                <input type="text" id="notifSearchInput" placeholder="Search package name..." aria-label="Search package name..." data-i18n-ph="search.placeholder" data-i18n-aria="search.placeholder" autocomplete="off" spellcheck="false" oninput="onNotifSearchInput()">
+                <input type="text" id="notifSearchInput" autocapitalize="none" placeholder="Search package name..." aria-label="Search package name..." data-i18n-ph="search.placeholder" data-i18n-aria="search.placeholder" autocomplete="off" spellcheck="false" oninput="onNotifSearchInput()">
             </div>
             <div class="app-list notif-list" id="notifList" onscroll="handleNotifListScroll()"></div>
         </div>
@@ -331,7 +331,7 @@
 
         <div class="collapsible-panel" id="appPanelBody" style="display: none;">
         <!-- Clean Balanced Action Grid -->
-        <button class="btn btn-recommend btn-full" type="button" onclick="selectRecommended()" style="margin-bottom: 8px;">
+        <button class="btn btn-recommend btn-full" id="btnRecommended" type="button" onclick="selectRecommended()" style="margin-bottom: 8px;">
             <svg aria-hidden="true" focusable="false" class="btn-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
             <span data-i18n="act.recommended" data-strip-emoji="1">Recommended</span>
         </button>
@@ -365,7 +365,7 @@
         <!-- Search Bar -->
         <div class="search-box">
             <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-            <input type="text" id="searchInput" placeholder="Search package name..." aria-label="Search package name..." data-i18n-ph="search.placeholder" data-i18n-aria="search.placeholder" autocomplete="off" spellcheck="false" oninput="onSearchInput()">
+            <input type="text" id="searchInput" autocapitalize="none" placeholder="Search package name..." aria-label="Search package name..." data-i18n-ph="search.placeholder" data-i18n-aria="search.placeholder" autocomplete="off" spellcheck="false" oninput="onSearchInput()">
         </div>
 
         <!-- Dynamic App List -->

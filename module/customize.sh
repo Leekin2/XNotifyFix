@@ -191,25 +191,6 @@ if [ -d "$OLD_MOD_DIR" ]; then
 fi
 
 if [ "$OLD_MOD_DIR" != "$MODPATH" ]; then
-    if _xnf_valid_jar "$OLD_MOD_DIR/stock/services.jar" && \
-       _xnf_valid_jar "$OLD_MOD_DIR/stock/miui-services.jar" && \
-       [ -s "$OLD_MOD_DIR/stock/fingerprint" ]; then
-        rm -rf "$STOCK_DIR" 2>/dev/null || true
-        mkdir -p "$STOCK_DIR"
-        _os_sz_s=$(wc -c < "$OLD_MOD_DIR/stock/services.jar" 2>/dev/null | tr -cd '0-9')
-        _os_sz_m=$(wc -c < "$OLD_MOD_DIR/stock/miui-services.jar" 2>/dev/null | tr -cd '0-9')
-        if cp -f "$OLD_MOD_DIR/stock/services.jar" "$STOCK_DIR/services.jar" 2>/dev/null && \
-           cp -f "$OLD_MOD_DIR/stock/miui-services.jar" "$STOCK_DIR/miui-services.jar" 2>/dev/null && \
-           cp -f "$OLD_MOD_DIR/stock/fingerprint" "$STOCK_DIR/fingerprint" 2>/dev/null && \
-           [ "$(wc -c < "$STOCK_DIR/services.jar" 2>/dev/null | tr -cd '0-9')" = "$_os_sz_s" ] && \
-           [ "$(wc -c < "$STOCK_DIR/miui-services.jar" 2>/dev/null | tr -cd '0-9')" = "$_os_sz_m" ] && \
-           [ -s "$STOCK_DIR/fingerprint" ]; then
-            _aot_sync "$STOCK_DIR/services.jar" "$STOCK_DIR/miui-services.jar" "$STOCK_DIR/fingerprint" "$STOCK_DIR"
-        else
-            rm -rf "$STOCK_DIR" 2>/dev/null || true
-        fi
-    fi
-
     # Carry forward stock settings backup atomically with NUL-stripping + fsync;
     # refuse to continue if an existing backup cannot be preserved.
     if [ -f "$OLD_MOD_DIR/stock_settings.conf" ]; then
@@ -226,7 +207,7 @@ if [ "$OLD_MOD_DIR" != "$MODPATH" ]; then
                 abort_install "Failed to preserve existing stock_settings.conf across upgrade."
             fi
         else
-            rm -f "$_sc_tmp" "${_sc_tmp}.raw" 2>/dev/null
+            rm -f "$_sc_tmp" 2>/dev/null
             abort_install "Failed to copy existing stock_settings.conf across upgrade."
         fi
     fi
@@ -260,6 +241,27 @@ if [ "$OLD_MOD_DIR" != "$MODPATH" ]; then
         else
             rm -f "$_mb_tmp" 2>/dev/null
             abort_install "Failed to copy .metamodule_bypass guard across upgrade."
+        fi
+    fi
+
+    # The 60 MB jar copy comes last: an install that is cut off here must already hold the
+    # backup and markers, or the next boot would save the changed settings as "stock".
+    if _xnf_valid_jar "$OLD_MOD_DIR/stock/services.jar" && \
+       _xnf_valid_jar "$OLD_MOD_DIR/stock/miui-services.jar" && \
+       [ -s "$OLD_MOD_DIR/stock/fingerprint" ]; then
+        rm -rf "$STOCK_DIR" 2>/dev/null || true
+        mkdir -p "$STOCK_DIR"
+        _os_sz_s=$(wc -c < "$OLD_MOD_DIR/stock/services.jar" 2>/dev/null | tr -cd '0-9')
+        _os_sz_m=$(wc -c < "$OLD_MOD_DIR/stock/miui-services.jar" 2>/dev/null | tr -cd '0-9')
+        if cp -f "$OLD_MOD_DIR/stock/services.jar" "$STOCK_DIR/services.jar" 2>/dev/null && \
+           cp -f "$OLD_MOD_DIR/stock/miui-services.jar" "$STOCK_DIR/miui-services.jar" 2>/dev/null && \
+           cp -f "$OLD_MOD_DIR/stock/fingerprint" "$STOCK_DIR/fingerprint" 2>/dev/null && \
+           [ "$(wc -c < "$STOCK_DIR/services.jar" 2>/dev/null | tr -cd '0-9')" = "$_os_sz_s" ] && \
+           [ "$(wc -c < "$STOCK_DIR/miui-services.jar" 2>/dev/null | tr -cd '0-9')" = "$_os_sz_m" ] && \
+           [ -s "$STOCK_DIR/fingerprint" ]; then
+            _aot_sync "$STOCK_DIR/services.jar" "$STOCK_DIR/miui-services.jar" "$STOCK_DIR/fingerprint" "$STOCK_DIR"
+        else
+            rm -rf "$STOCK_DIR" 2>/dev/null || true
         fi
     fi
 fi
@@ -448,6 +450,25 @@ else
     abort_install "Patched framework failed ART verification ($VERIFY_FAILED_JAR)."
 fi
 
+# An uninstall whose restore has not finished still holds the true stock values, and its
+# script drops them once it sees this install: take them over as this install's backup.
+_pend="/data/adb/fcm_notification_fix_restore.conf"
+_pend_snd="/data/adb/fcm_notification_fix_sound_backup.json"
+if [ ! -f "$MODPATH/stock_settings.conf" ] && [ -s "$_pend" ]; then
+    _sc_tmp="$MODPATH/stock_settings.conf.tmp.$$"
+    if _clean_copy_conf_to_tmp "$_pend" "${_sc_tmp}.clean" && \
+       _filter_to_file "$_sc_tmp" awk '!/^fsi_pkg:/' "${_sc_tmp}.clean" && \
+       [ -s "$_sc_tmp" ] && chmod 0600 "$_sc_tmp" 2>/dev/null; then
+        _aot_sync "$_sc_tmp"
+        mv -f "$_sc_tmp" "$MODPATH/stock_settings.conf" 2>/dev/null && _aot_sync "$MODPATH" && \
+            ui_print "- Kept the stock settings backup of the unfinished uninstall."
+    fi
+    rm -f "$_sc_tmp" "${_sc_tmp}.clean" 2>/dev/null
+fi
+if [ ! -s /data/system/fcm_sound_backup.json ] && [ -s "$_pend_snd" ]; then
+    cp -f "$_pend_snd" /data/system/fcm_sound_backup.json 2>/dev/null && _aot_sync /data/system/fcm_sound_backup.json /data/system
+fi
+
 # Initialize default FCM dynamic filter config atomically AFTER ART verification passes
 CONF_FILE="/data/system/fcm_wake.conf"
 if [ ! -f "$CONF_FILE" ]; then
@@ -552,7 +573,7 @@ fi
 if ! _xnf_atomic_write "$MODPATH/rom.fingerprint" "$CURRENT_FP"; then
     abort_install "Failed to write rom.fingerprint."
 fi
-rm -f "$MODPATH/repatch_pending" "$MODPATH/repatch_failed" "$MODPATH/repatch_reboot" "$MODPATH/repatch_running" "$MODPATH/boot_attempts" "$MODPATH/.delegated_metamodule"
+rm -f "$MODPATH/repatch_pending" "$MODPATH/repatch_failed" "$MODPATH/repatch_reboot" "$MODPATH/repatch_running" "$MODPATH/boot_attempts" "$MODPATH/boot_unproven" "$MODPATH/.fp_strict" "$MODPATH/.delegated_metamodule"
 touch "$MODPATH/skip_mount"
 _aot_sync "$MODPATH/skip_mount" "$MODPATH"
 

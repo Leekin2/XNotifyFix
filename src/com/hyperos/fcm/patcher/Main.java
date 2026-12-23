@@ -226,7 +226,6 @@ public class Main {
         String v9Note = optionalVectorNote(miuiResult.v9_aurogon_filter, miuiResult.v9_note, isMiui14);
         boolean v14Passed = v1Result.v14_playsound_unthrottle || miuiResult.v14_playsound_unthrottle;
         String v14Note = optionalVectorNote(v14Passed, combineNotes(v1Result.v14_note, miuiResult.v14_note), isMiui14);
-        String v17Note = optionalVectorNote(miuiResult.v17_running_compat, miuiResult.v17_note, isMiui14);
         String v18Note = optionalVectorNote(miuiResult.v18_fullscreen_intent, miuiResult.v18_note, isMiui14);
         String v19Note = optionalVectorNote(miuiResult.v19_alarm_whitelist, miuiResult.v19_note, isMiui14);
         String v20Note = optionalVectorNote(miuiResult.v20_keep_notifications, miuiResult.v20_note, isMiui14);
@@ -237,7 +236,6 @@ public class Main {
         System.out.println("  [Vector 8] International Policy Mode:         " + (miuiResult.v8_policy_intl ? "PASS ✓  (" + miuiResult.v8_note + ")" : "DISABLED (" + v8DisabledNote + ")"));
         printOptionalVector("Vector 9",  "Aurogon GMS Freeze Shield",        miuiResult.v9_aurogon_filter,      v9Note);
         printOptionalVector("Vector 14", "Alert Rate-Limit Unthrottle",      v14Passed,                         v14Note);
-        printOptionalVector("Vector 17", "Running Compatibility Filter",     miuiResult.v17_running_compat,     v17Note);
         printOptionalVector("Vector 18", "FullScreenIntent VoIP Filter",     miuiResult.v18_fullscreen_intent,  v18Note);
         printOptionalVector("Vector 19", "AlarmManager Global Whitelist",    miuiResult.v19_alarm_whitelist,    v19Note);
         printOptionalVector("Vector 20", "Keep Notifications On Clean",      miuiResult.v20_keep_notifications, v20Note);
@@ -372,8 +370,6 @@ public class Main {
             appendVectorJson(sb, "v9", miuiResult.v9_aurogon_filter ? "pass" : "skip",
                 optionalVectorNote(miuiResult.v9_aurogon_filter, miuiResult.v9_note, isMiui14), true);
             appendVectorJson(sb, "v14", v14Passed ? "pass" : "skip", v14Note, true);
-            appendVectorJson(sb, "v17", miuiResult.v17_running_compat ? "pass" : "skip",
-                optionalVectorNote(miuiResult.v17_running_compat, miuiResult.v17_note, isMiui14), true);
             appendVectorJson(sb, "v18", miuiResult.v18_fullscreen_intent ? "pass" : "skip",
                 optionalVectorNote(miuiResult.v18_fullscreen_intent, miuiResult.v18_note, isMiui14), true);
             appendVectorJson(sb, "v19", miuiResult.v19_alarm_whitelist ? "pass" : "skip",

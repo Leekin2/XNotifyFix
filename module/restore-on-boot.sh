@@ -236,7 +236,7 @@ if [ -f "$RESTORE_CONF" ] && grep -q '^gms_appop:' "$RESTORE_CONF" 2>/dev/null; 
                         $1 == key { print substr($0, index($0, "=") + 1); exit }
                     ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
                     case "$saved_mode" in
-                        allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
+                        allow|ignore|deny|foreground|default|ask) mode="$saved_mode" ;;
                         *) mode="default" ;;
                     esac
                     cmd appops set com.google.android.gms "$op" "$mode" >/dev/null 2>&1 || RESTORE_FAILED=1
@@ -246,7 +246,7 @@ if [ -f "$RESTORE_CONF" ] && grep -q '^gms_appop:' "$RESTORE_CONF" 2>/dev/null; 
                         $1 == key { print substr($0, index($0, "=") + 1); exit }
                     ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
                     case "$saved_mode" in
-                        allow|ignore|deny|foreground|default) mode="$saved_mode" ;;
+                        allow|ignore|deny|foreground|default|ask) mode="$saved_mode" ;;
                         *) mode="default" ;;
                     esac
                     cmd appops set --user "$_u" com.google.android.gms "$op" "$mode" >/dev/null 2>&1 || RESTORE_FAILED=1
@@ -332,7 +332,7 @@ if [ -f "$RESTORE_CONF" ]; then
                     $1 == key { print substr($0, index($0, "=") + 1); exit }
                 ' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
                 case "$_mode" in
-                    allow|ignore|deny|foreground|default) ;;
+                    allow|ignore|deny|foreground|default|ask) ;;
                     *) _mode="default" ;;
                 esac
                 if [ "$_fsi_u" = "0" ]; then
@@ -418,6 +418,9 @@ fi
 # _content_op_ok (catching exit-0 Java exceptions), retry up to 5x2s for slow
 # PowerKeeper startup, and preserve any earlier RESTORE_FAILED flag.
 if [ -f "$RESTORE_CONF" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$RESTORE_CONF" 2>/dev/null; then
+    # Rows of further users (Dual Apps 999) are recorded with their user id.
+    _pk_rows="com.google.android.gms com.android.vending $(tr -d '\000\r' < "$RESTORE_CONF" 2>/dev/null |
+        sed -n 's/^powerkeeper_user:\([0-9][0-9]*:[A-Za-z0-9._]*\):exists=.*/\1/p' | tr '\n' ' ')"
     _pk_try=0
     _pk_max="${XNF_PK_RETRIES:-5}"
     _pk_failed=0
@@ -432,16 +435,19 @@ if [ -f "$RESTORE_CONF" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$RESTO
             _content_op_ok "$_pk_c_rc" "$_pk_c_out" 'Result:' || _pk_failed=1
         fi
 
-        for pk_pkg in com.google.android.gms com.android.vending; do
-            pk_existed=$(awk -F= -v key="powerkeeper_user:${pk_pkg}:exists" \
+        for pk_row_id in $_pk_rows; do
+            pk_pkg="${pk_row_id#*:}"
+            pk_uid=0
+            [ "$pk_pkg" = "$pk_row_id" ] || pk_uid="${pk_row_id%%:*}"
+            pk_existed=$(awk -F= -v key="powerkeeper_user:${pk_row_id}:exists" \
               '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
             if [ "$pk_existed" = "0" ]; then
                 _pk_d_rc=0
                 _pk_d_out=$(content delete --uri content://com.miui.powerkeeper.configure/userTable \
-                  --where "pkgName='${pk_pkg}' AND userId=0" 2>&1) || _pk_d_rc=$?
+                  --where "pkgName='${pk_pkg}' AND userId=${pk_uid}" 2>&1) || _pk_d_rc=$?
                 _content_op_ok "$_pk_d_rc" "$_pk_d_out" || _pk_failed=1
             elif [ "$pk_existed" = "1" ]; then
-                pk_bg_control=$(awk -F= -v key="powerkeeper_user:${pk_pkg}:bg_control" \
+                pk_bg_control=$(awk -F= -v key="powerkeeper_user:${pk_row_id}:bg_control" \
                   '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$RESTORE_CONF" 2>/dev/null | tr -d '\r')
                 if [ -z "$pk_bg_control" ]; then
                     _pk_failed=1
@@ -449,7 +455,7 @@ if [ -f "$RESTORE_CONF" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$RESTO
                 fi
                 pk_query_status=0
                 pk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
-                  --where "pkgName='${pk_pkg}' AND userId=0" 2>&1) || pk_query_status=$?
+                  --where "pkgName='${pk_pkg}' AND userId=${pk_uid}" 2>&1) || pk_query_status=$?
                 if ! _content_op_ok "$pk_query_status" "$pk_row" '(Row:|No result found)'; then
                     _pk_failed=1
                     continue
@@ -462,9 +468,9 @@ if [ -f "$RESTORE_CONF" ] && grep -Eq '^powerkeeper_(gms_control|user:)' "$RESTO
                 if printf '%s\n' "$pk_row" | grep -Fq "pkgName=${pk_pkg}"; then
                     _pk_u_rc=0
                     _pk_u_out=$(content update --uri content://com.miui.powerkeeper.configure/userTable \
-                      --bind "$pk_binding" --where "pkgName='${pk_pkg}' AND userId=0" 2>&1) || _pk_u_rc=$?
+                      --bind "$pk_binding" --where "pkgName='${pk_pkg}' AND userId=${pk_uid}" 2>&1) || _pk_u_rc=$?
                     _content_op_ok "$_pk_u_rc" "$_pk_u_out" || _pk_failed=1
-                else
+                elif [ "$pk_uid" = 0 ]; then
                     _pk_i_rc=0
                     _pk_i_out=$(content insert --uri content://com.miui.powerkeeper.configure/userTable \
                       --bind pkgName:s:"$pk_pkg" --bind userId:i:0 --bind "$pk_binding" 2>&1) || _pk_i_rc=$?
@@ -554,6 +560,8 @@ fi
 # Restore stock lockscreen/AOD settings ONLY when backup records exist.
 # Never destructively delete stock settings when no ^(secure|system|global):
 # entries were captured (e.g. uninstall before first completed boot).
+# `settings` hands its stdin to system_server, and SELinux denies system_server
+# files below /data/adb: without </dev/null every call in this loop fails.
 if [ -f "$RESTORE_CONF" ] && grep -Eq '^(secure|system|global):[^=]+=' "$RESTORE_CONF" 2>/dev/null; then
     while IFS= read -r line || [ -n "$line" ]; do
         line=$(printf '%s' "$line" | tr -d '\000\r')
@@ -565,13 +573,20 @@ if [ -f "$RESTORE_CONF" ] && grep -Eq '^(secure|system|global):[^=]+=' "$RESTORE
                 k="${ns_k#*:}"
                 [ -n "$k" ] || continue
                 if [ -z "$val" ] || [ "$val" = "null" ] || [ "$val" = "NULL" ]; then
-                    settings delete "$ns" "$k" >/dev/null 2>&1 || RESTORE_FAILED=1
+                    settings delete "$ns" "$k" </dev/null >/dev/null 2>&1 || RESTORE_FAILED=1
                 else
-                    settings put "$ns" "$k" "$val" >/dev/null 2>&1 || RESTORE_FAILED=1
+                    settings put "$ns" "$k" "$val" </dev/null >/dev/null 2>&1 || RESTORE_FAILED=1
                 fi
                 ;;
         esac
     done < "$RESTORE_CONF"
+fi
+
+# App pre-launch property, recorded when the WebUI switch first changed it.
+if [ -f "$RESTORE_CONF" ] && grep -q '^prop:persist\.sys\.miui\.prestart=' "$RESTORE_CONF" 2>/dev/null; then
+    setprop persist.sys.miui.prestart \
+        "$(sed -n 's/^prop:persist\.sys\.miui\.prestart=//p' "$RESTORE_CONF" 2>/dev/null | head -n1 | tr -d '\r')" \
+        >/dev/null 2>&1 || RESTORE_FAILED=1
 fi
 
 cmd notification cancel fcm_repatch 2>/dev/null || true

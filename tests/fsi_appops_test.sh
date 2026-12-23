@@ -191,12 +191,19 @@ cmd appops set "$OTHER" 10021 allow
 restore_fsi_appops "$CONF" "$OTHER"
 check "unrecorded op falls back to default" default "$(live "$OTHER" 10021)"
 
-# ── 8. A mode the reader cannot classify is recorded as unknown and restored ──
-# as default. MIUI has modes beyond the five the shell setter takes - MODE_ASK
-# among them - and writing back a mode `cmd appops set` may reject would leave
-# the module's own allow standing, which is worse than the neutral value.
+# ── 8. MIUI's extra mode "ask" is given back. `cmd appops get` and `set` share
+# one name table (AppOpsManager.MODE_NAMES), so what is printed is also accepted.
+# A mode the reader cannot classify is recorded as unknown and restored as
+# default: writing back a mode the setter may reject would leave the module's own
+# allow standing, which is worse than the neutral value.
 : > "$CONF"
 cmd appops set "$OTHER" 10021 ask
+apply_fsi_appops "$CONF" "$OTHER"
+check "MIUI ask mode is recorded" ask "$(raw "$OTHER" 10021)"
+restore_fsi_appops "$CONF" "$OTHER"
+check "MIUI ask mode is given back" ask "$(live "$OTHER" 10021)"
+: > "$CONF"
+cmd appops set "$OTHER" 10021 sometimes
 apply_fsi_appops "$CONF" "$OTHER"
 check "unclassifiable mode is recorded as unknown" unknown "$(raw "$OTHER" 10021)"
 restore_fsi_appops "$CONF" "$OTHER"

@@ -551,7 +551,6 @@ public class Miui14A13GlobalMiuiServicesPatcher {
             result.v8_note = "N/A on MIUI 14";
             result.v9_note = "N/A on MIUI 14 (no AurogonFilterManager)";
             result.v14_note = "N/A on MIUI 14";
-            result.v17_note = "N/A on MIUI 14";
             result.v18_note = "N/A on MIUI 14";
             result.v19_note = "N/A on MIUI 14";
             result.v20_note = "N/A on MIUI 14";

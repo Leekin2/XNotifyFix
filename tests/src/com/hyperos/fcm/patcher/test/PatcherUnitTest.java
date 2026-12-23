@@ -25,8 +25,10 @@ import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableExceptionHandler;
+import com.android.tools.smali.dexlib2.immutable.ImmutableField;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter;
@@ -91,6 +93,7 @@ public class PatcherUnitTest {
         testPatcherSafetyRegressions();
         testLinkageVerifier();
         testAlignedJarRepacker();
+        testContentBatch();
 
         if (failures > 0) {
             System.err.println("\n[FAIL] " + failures + " unit test assertion(s) failed.");
@@ -234,10 +237,6 @@ public class PatcherUnitTest {
             expectInt("WHITELIST Greeze allows subprocess", 1, FcmWakeFilter.checkGreezeBroadcastAllow(C2DM, "com.example.chat:push"));
             expectInt("WHITELIST Greeze denies unlisted", 0, FcmWakeFilter.checkGreezeBroadcastAllow(C2DM, "com.example.blocked"));
 
-            expectTrue("shouldAllowRunningCompatibility allowed", FcmWakeFilter.shouldAllowRunningCompatibility(new ComponentName("com.example.chat", ".Svc")));
-            expectTrue("shouldAllowRunningCompatibility denied", !FcmWakeFilter.shouldAllowRunningCompatibility(new ComponentName("com.example.blocked", ".Svc")));
-            expectTrue("shouldAllowRunningCompatibility null", !FcmWakeFilter.shouldAllowRunningCompatibility(null));
-
             // FSI opt-in under tr_TR (uppercase I query forces toLowerCase(Locale.ROOT))
             expectTrue("FSI allows listed pkg under tr_TR (uppercase I query)",
                 FcmWakeFilter.shouldBypassFullScreenIntent("com.example.VOIP"));
@@ -339,6 +338,30 @@ public class PatcherUnitTest {
         expectTrue("WAKE_GRACE=0 disables app grace window", !FcmWakeFilter.shouldShieldFromFreeze("com.example.chat"));
         expectTrue("WAKE_GRACE=0 still shields GMS", FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms"));
         expectTrue("WAKE_GRACE=0 shields GMS :persistent subprocess", FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms:persistent"));
+
+        // V9 policy-aware overload: PolicyMaker.checkFilterWhitelist() asks with NO_RESTRICT (64) and neither AUDIO (2)
+        // nor DOWNLOAD (4); shielding a woken app there cancels the delayed freeze for good. Every other query retries.
+        installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.example.chat"), Collections.emptySet(),
+            FcmWakeFilter.KEEP_OFF, Collections.emptySet(), false, true, false,
+            true, FcmWakeFilter.UNFOLD_OFF, Collections.emptySet());
+        FcmWakeFilter.applyFlags(new Intent(C2DM).setPackage("com.example.chat"));
+        for (int whitelistQuery : new int[] { 0x20026a40, 0x24a60 }) {
+            String q = "0x" + Integer.toHexString(whitelistQuery);
+            expectTrue("V9 whitelist query " + q + " lets the scheduler keep a woken app",
+                !FcmWakeFilter.shouldShieldFromFreeze("com.example.chat", whitelistQuery));
+            expectTrue("V9 whitelist query " + q + " still shields GMS",
+                FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms", whitelistQuery)
+                && FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms:persistent", whitelistQuery));
+            expectTrue("V9 whitelist query " + q + " is null-safe", !FcmWakeFilter.shouldShieldFromFreeze(null, whitelistQuery));
+        }
+        for (int freezeQuery : new int[] { 0x20, 0x02000004, 0x50a00000, 0x00a00000, 0x50000000, 0x20000000,
+                0x023feefe, 0x0237eafa, 0x00378ab2 }) {
+            String q = "0x" + Integer.toHexString(freezeQuery);
+            expectTrue("V9 freeze query " + q + " shields a woken app and GMS, nothing else",
+                FcmWakeFilter.shouldShieldFromFreeze("com.example.chat", freezeQuery)
+                && FcmWakeFilter.shouldShieldFromFreeze("com.google.android.gms", freezeQuery)
+                && !FcmWakeFilter.shouldShieldFromFreeze("com.example.other", freezeQuery));
+        }
 
         // WAKE_GRACE >= 64 deterministic non-destructive eviction + sMaxWakeGraceUntil fast-path
         installTestSnapshot(FcmWakeFilter.MODE_ALL, Collections.emptySet(), Collections.emptySet(),
@@ -516,7 +539,6 @@ public class PatcherUnitTest {
         expectTrue("shouldShieldFromFreeze(null) returns false safely", !FcmWakeFilter.shouldShieldFromFreeze(null));
         expectTrue("shouldKeepNotificationsOnClean(null) returns false safely", !FcmWakeFilter.shouldKeepNotificationsOnClean(null));
         expectTrue("shouldBypassFullScreenIntent(null) returns false safely", !FcmWakeFilter.shouldBypassFullScreenIntent(null));
-        expectTrue("shouldAllowRunningCompatibility(null) returns false safely", !FcmWakeFilter.shouldAllowRunningCompatibility(null));
         expectTrue("isPackageAllowed(null) returns false safely", !FcmWakeFilter.isPackageAllowed(null));
         expectTrue("isPackageInFilterSet(null) returns false safely", !FcmWakeFilter.isPackageInFilterSet(null));
         expectEq("getTargetPackage(null) returns null safely", null, FcmWakeFilter.getTargetPackage(null));
@@ -751,6 +773,27 @@ public class PatcherUnitTest {
             !FcmWakeFilter.shouldCancelEffectsOnUpdate(0));
         expectTrue("V7 stockCancel=false stays false even with FLAG_INSISTENT",
             !FcmWakeFilter.shouldCancelEffectsOnUpdate(false, FcmWakeFilter.FLAG_INSISTENT));
+
+        // V7 owner notes: an app that silences its own ring usually drops FLAG_INSISTENT in that very update
+        try {
+            FcmWakeFilter.noteSoundOwner(0x10);
+            FcmWakeFilter.noteVibrationOwner(0x10);
+            expectTrue("V7 one-shot alert survives a silent update",
+                !FcmWakeFilter.shouldClearSoundOnUpdate(0) && !FcmWakeFilter.shouldClearVibrationOnUpdate(0));
+            expectTrue("V7 an updated record that loops itself is cleared",
+                FcmWakeFilter.shouldClearSoundOnUpdate(FcmWakeFilter.FLAG_INSISTENT)
+                && FcmWakeFilter.shouldClearVibrationOnUpdate(FcmWakeFilter.FLAG_INSISTENT));
+            FcmWakeFilter.noteSoundOwner(FcmWakeFilter.FLAG_INSISTENT | 0x10);
+            expectTrue("V7 looping ring stops on an update without FLAG_INSISTENT", FcmWakeFilter.shouldClearSoundOnUpdate(0));
+            expectTrue("V7 sound and vibration owners are independent", !FcmWakeFilter.shouldClearVibrationOnUpdate(0));
+            FcmWakeFilter.noteVibrationOwner(FcmWakeFilter.FLAG_INSISTENT);
+            expectTrue("V7 looping vibration stops on an update without FLAG_INSISTENT", FcmWakeFilter.shouldClearVibrationOnUpdate(0));
+            FcmWakeFilter.noteSoundOwner(0);
+            expectTrue("V7 the next one-shot sound replaces the looping owner", !FcmWakeFilter.shouldClearSoundOnUpdate(0));
+        } finally {
+            FcmWakeFilter.noteSoundOwner(0);
+            FcmWakeFilter.noteVibrationOwner(0);
+        }
 
         // V19 shouldExemptAlarm & 2c shouldThawBackgroundAction (battery-friendly: GMS/GSF + active wake grace only)
         installTestSnapshot(FcmWakeFilter.MODE_WHITELIST, Collections.singleton("com.example.chat"), Collections.emptySet(),
@@ -1385,10 +1428,10 @@ public class PatcherUnitTest {
                 new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
         String[] v4BypassNote = new String[1];
         Method patchedV4Bypass = DexUtils.patchCheckApplicationAutoStart(mockAlreadyBypassed, "BroadcastQueueModernStubImpl", v4BypassNote);
-        expectTrue("patchCheckApplicationAutoStart detects already-bypassed ROM (returns original method)",
-            patchedV4Bypass == mockAlreadyBypassed && v4BypassNote[0] != null && v4BypassNote[0].contains("already bypassed"));
+        expectTrue("patchCheckApplicationAutoStart reports NOT hooked when hook fields and IS_INTERNATIONAL_BUILD are absent",
+            patchedV4Bypass == mockAlreadyBypassed && v4BypassNote[0] != null && v4BypassNote[0].contains("NOT hooked"));
 
-        // 11. MEDIUM #7 & #8: Synthetic JAR tests for MIUI 14 hooks, V17/V18 guards + positive paths,
+        // 11. MEDIUM #7 & #8: Synthetic JAR tests for MIUI 14 hooks, V18 guards + positive paths,
         // writeDexWithSpill protection + 64K conservation, and writeOverflowDexes multi-DEX splitting
         File synDir = Files.createTempDirectory("xnf_syn_patch_").toFile();
         try {
@@ -1398,9 +1441,12 @@ public class PatcherUnitTest {
                 staticMethod("Lcom/android/server/am/FcmWakeFilter;", "clearGreezeCallee", Collections.emptyList(), "V", 1),
                 staticMethod("Lcom/android/server/am/FcmWakeFilter;", "checkGreezeAllowRequest", Collections.singletonList("Ljava/lang/String;"), "I", 2),
                 staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldAllowC2dmAutoStart", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "Z", 2),
-                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldAllowRunningCompatibility", Collections.singletonList("Landroid/content/ComponentName;"), "Z", 2),
                 staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldBypassFullScreenIntent", Collections.singletonList("Ljava/lang/String;"), "Z", 2),
-                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "checkGreezeBroadcastAllow", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "I", 2));
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "checkGreezeBroadcastAllow", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "I", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldThawBackgroundAction", Arrays.asList("Ljava/lang/String;", "Ljava/lang/String;"), "Z", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldShieldProcessFromFreeze", Arrays.asList("Ljava/lang/String;", "[Ljava/lang/String;"), "Z", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldShieldFromFreeze", Collections.singletonList("Ljava/lang/String;"), "Z", 2),
+                staticMethod("Lcom/android/server/am/FcmWakeFilter;", "shouldExemptAlarm", Collections.singletonList("Ljava/lang/String;"), "Z", 2));
             File fakePatcherJar = buildDexJar(new File(synDir, "fake_patcher.jar"), entry("classes.dex", stubFilter));
 
             // 11a. MIUI 14 isRestrictBackgroundAction with ownLocals==1 + try-block RETURN + THROW ->
@@ -1465,20 +1511,7 @@ public class PatcherUnitTest {
             PatchResult shadowRes = Miui14A13GlobalMiuiServicesPatcher.patchMiuiServicesJar(shadowedSrc, shadowedDst, synDir, fakePatcherJar);
             expectTrue("MIUI 14 rejects shadowed unpatched GreezeManagerService in classes.dex", !shadowRes.success);
 
-            // 11c. MEDIUM #7: V17/V18 guard (negative) tests + positive patching tests
-            Method v17Collide = new ImmutableMethod(
-                "Lcom/android/server/am/ActivityManagerServiceImpl;", "checkRunningCompatibility",
-                Arrays.asList(
-                    new ImmutableMethodParameter("Landroid/content/ComponentName;", Collections.emptySet(), null),
-                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
-                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
-                    new ImmutableMethodParameter("I", Collections.emptySet(), null)),
-                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
-                new ImmutableMethodImplementation(6, Arrays.asList(
-                    // p0=v1(this), p1=v2(ComponentName) -> targetReg==v2 collides with compReg!
-                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 2,
-                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
-                    new ImmutableInstruction11x(Opcode.RETURN, 2)), null, null));
+            // 11c. MEDIUM #7: V18 guard (negative) test + positive patching test
             // Code-unit offsets: SGET_BOOLEAN (21c) occupies [0, 2); RETURN_VOID (10x) sits at code address 2.
             Method v18InTry = new ImmutableMethod(
                 "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
@@ -1508,33 +1541,18 @@ public class PatcherUnitTest {
                 "Lcom/miui/server/greeze/GreezeManagerService;", "triggerGMSLimitAction",
                 Collections.emptyList(), "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
                 new ImmutableMethodImplementation(2, Collections.singletonList(new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
-            File v17v18Src = buildDexJar(new File(synDir, "v17v18_guard.jar"),
+            File v18GuardSrc = buildDexJar(new File(synDir, "v18_guard.jar"),
                 entry("classes.dex",
                     simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
                     simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
-                    simpleClass("Lcom/android/server/am/ActivityManagerServiceImpl;", v17Collide),
                     simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18InTry)));
-            File v17v18Dst = new File(synDir, "v17v18_guard_dst.jar");
-            PatchResult v17v18Res = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v17v18Src, v17v18Dst, synDir, fakePatcherJar);
-            expectTrue("V17 safely skips when targetReg == compReg", v17v18Res.success && !v17v18Res.v17_running_compat);
-            expectTrue("V18 safely skips when SGET_BOOLEAN is inside try block", v17v18Res.success && !v17v18Res.v18_fullscreen_intent);
-            expectTrue("V17/V18 guard output passes LinkageVerifier",
-                LinkageVerifier.verifyJarLinkage(v17v18Dst, FILTER_PREFIX, v17v18Src));
+            File v18GuardDst = new File(synDir, "v18_guard_dst.jar");
+            PatchResult v18GuardRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18GuardSrc, v18GuardDst, synDir, fakePatcherJar);
+            expectTrue("V18 safely skips when SGET_BOOLEAN is inside try block", v18GuardRes.success && !v18GuardRes.v18_fullscreen_intent);
+            expectTrue("V18 guard output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(v18GuardDst, FILTER_PREFIX, v18GuardSrc));
 
-            // 11c-pos. Positive V17 & V18 tests: safe targetReg != paramReg outside try -> hooks MUST succeed!
-            Method v17Safe = new ImmutableMethod(
-                "Lcom/android/server/am/ActivityManagerServiceImpl;", "checkRunningCompatibility",
-                Arrays.asList(
-                    new ImmutableMethodParameter("Landroid/content/ComponentName;", Collections.emptySet(), null),
-                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
-                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
-                    new ImmutableMethodParameter("I", Collections.emptySet(), null)),
-                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
-                new ImmutableMethodImplementation(6, Arrays.asList(
-                    // p0=v1(this), p1=v2(ComponentName); targetReg=v0 != compReg=v2
-                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
-                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
-                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            // 11c-pos. Positive V18 test: safe targetReg != paramReg outside try -> hook MUST succeed!
             Method v18Safe = new ImmutableMethod(
                 "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
                 Arrays.asList(
@@ -1546,23 +1564,18 @@ public class PatcherUnitTest {
                     new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
                         new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
                     new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
-            File v17v18PosSrc = buildDexJar(new File(synDir, "v17v18_pos.jar"),
+            File v18PosSrc = buildDexJar(new File(synDir, "v18_pos.jar"),
                 entry("classes.dex",
                     simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
                     simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
-                    simpleClass("Lcom/android/server/am/ActivityManagerServiceImpl;", v17Safe),
                     simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18Safe)));
-            File v17v18PosDst = new File(synDir, "v17v18_pos_dst.jar");
-            PatchResult v17v18PosRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v17v18PosSrc, v17v18PosDst, synDir, fakePatcherJar);
-            expectTrue("V17 positive patch succeeds", v17v18PosRes.success && v17v18PosRes.v17_running_compat);
-            expectTrue("V18 positive patch succeeds", v17v18PosRes.success && v17v18PosRes.v18_fullscreen_intent);
-            expectTrue("V17/V18 positive output passes LinkageVerifier",
-                LinkageVerifier.verifyJarLinkage(v17v18PosDst, FILTER_PREFIX, v17v18PosSrc));
-            expectInt("V17 positive injects shouldAllowRunningCompatibility", 1,
-                countMethodCallsInJar(v17v18PosDst, "Lcom/android/server/am/ActivityManagerServiceImpl;",
-                    "checkRunningCompatibility", "Lcom/android/server/am/FcmWakeFilter;", "shouldAllowRunningCompatibility"));
+            File v18PosDst = new File(synDir, "v18_pos_dst.jar");
+            PatchResult v18PosRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18PosSrc, v18PosDst, synDir, fakePatcherJar);
+            expectTrue("V18 positive patch succeeds", v18PosRes.success && v18PosRes.v18_fullscreen_intent);
+            expectTrue("V18 positive output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(v18PosDst, FILTER_PREFIX, v18PosSrc));
             expectInt("V18 positive injects shouldBypassFullScreenIntent", 1,
-                countMethodCallsInJar(v17v18PosDst, "Lcom/android/server/notification/NotificationManagerServiceImpl;",
+                countMethodCallsInJar(v18PosDst, "Lcom/android/server/notification/NotificationManagerServiceImpl;",
                     "checkFullScreenIntent", "Lcom/android/server/am/FcmWakeFilter;", "shouldBypassFullScreenIntent"));
 
             // 11c-2. Regression for real HyperOS 4.0/4.1 checkFullScreenIntent where D8 reuses pkgReg
@@ -1621,6 +1634,279 @@ public class PatcherUnitTest {
             PatchResult v18LoopRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18LoopSrc, v18LoopDst, synDir, fakePatcherJar);
             expectTrue("V18 skips site when backward loop clobbers pkgReg and jumps back to site",
                 v18LoopRes.success && !v18LoopRes.v18_fullscreen_intent);
+
+            // 11c-3. V18 exact single String parameter selection:
+            // (a) second String appended -> MUST skip
+            Method v18TwoStrings = new ImmutableMethod(
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(6, Arrays.asList(
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            File v18TwoStrSrc = buildDexJar(new File(synDir, "v18_twostr.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18TwoStrings)));
+            File v18TwoStrDst = new File(synDir, "v18_twostr_dst.jar");
+            PatchResult v18TwoStrRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18TwoStrSrc, v18TwoStrDst, synDir, fakePatcherJar);
+            expectTrue("V18 skips when signature has two String parameters",
+                v18TwoStrRes.success && !v18TwoStrRes.v18_fullscreen_intent);
+
+            // (b) single String in the middle (I, String, I)V -> MUST hook using the middle String register (v4)
+            // totalRegs=6, params=(this=v2, I=v3, String=v4, I=v5)
+            Method v18MidString = new ImmutableMethod(
+                "Lcom/android/server/notification/NotificationManagerServiceImpl;", "checkFullScreenIntent",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(6, Arrays.asList(
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            File v18MidStrSrc = buildDexJar(new File(synDir, "v18_midstr.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/notification/NotificationManagerServiceImpl;", v18MidString)));
+            File v18MidStrDst = new File(synDir, "v18_midstr_dst.jar");
+            PatchResult v18MidStrRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v18MidStrSrc, v18MidStrDst, synDir, fakePatcherJar);
+            expectTrue("V18 succeeds when single String parameter is in the middle",
+                v18MidStrRes.success && v18MidStrRes.v18_fullscreen_intent);
+            expectTrue("V18 middle-String output passes LinkageVerifier",
+                LinkageVerifier.verifyJarLinkage(v18MidStrDst, FILTER_PREFIX, v18MidStrSrc));
+            int v18MidMovedSrcReg = -1;
+            {
+                com.android.tools.smali.dexlib2.iface.MultiDexContainer<? extends DexBackedDexFile> mc =
+                    DexFileFactory.loadDexContainer(v18MidStrDst, null);
+                for (String en : mc.getDexEntryNames()) {
+                    for (ClassDef cd : mc.getEntry(en).getDexFile().getClasses()) {
+                        if (!"Lcom/android/server/notification/NotificationManagerServiceImpl;".equals(cd.getType())) continue;
+                        for (Method dm : cd.getMethods()) {
+                            if (!"checkFullScreenIntent".equals(dm.getName()) || dm.getImplementation() == null) continue;
+                            for (Instruction ins : dm.getImplementation().getInstructions()) {
+                                if (ins.getOpcode() == Opcode.MOVE_OBJECT_FROM16 && ins instanceof TwoRegisterInstruction) {
+                                    v18MidMovedSrcReg = ((TwoRegisterInstruction) ins).getRegisterB();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            expectInt("V18 middle-String hooks register v4 (middle String param)", 4, v18MidMovedSrcReg);
+
+            // 11c-4. Greeze side-hook visibility: all 4 present vs freezeProcess missing/renamed
+            ClassDef synRunningProc = new ImmutableClassDef(
+                "Lcom/miui/server/greeze/RunningProcess;", AccessFlags.PUBLIC.getValue(), "Ljava/lang/Object;",
+                Collections.emptyList(), null, Collections.emptySet(),
+                Arrays.asList(
+                    new ImmutableField("Lcom/miui/server/greeze/RunningProcess;", "processName", "Ljava/lang/String;",
+                        AccessFlags.PUBLIC.getValue(), null, Collections.emptySet(), Collections.emptySet()),
+                    new ImmutableField("Lcom/miui/server/greeze/RunningProcess;", "pkgList", "[Ljava/lang/String;",
+                        AccessFlags.PUBLIC.getValue(), null, Collections.emptySet(), Collections.emptySet())),
+                Collections.emptyList());
+            Method greezeGetPkg = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "getPackageNameFromUid",
+                Collections.singletonList(new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "Ljava/lang/String;", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(3, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)), null, null));
+            Method greezeIsUidFrozen = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "isUidFrozen",
+                Collections.singletonList(new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(3, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method greezeThawAsync = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "thawUidAsync",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(5, Collections.singletonList(
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            Method greezeRestrictBg = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "isRestrictBackgroundAction",
+                Arrays.asList(
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(10, Arrays.asList(
+                    new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 4, 8, 0, 0, 0,
+                        new ImmutableMethodReference("Lcom/miui/server/greeze/GreezeManagerService;", "isUidFrozen",
+                            Collections.singletonList("I"), "Z")),
+                    new ImmutableInstruction11x(Opcode.MOVE_RESULT, 0),
+                    new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 4, 4, 8, 8, 5, 0,
+                        new ImmutableMethodReference("Lcom/miui/server/greeze/GreezeManagerService;", "thawUidAsync",
+                            Arrays.asList("I", "I", "Ljava/lang/String;"), "V")),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method greezeFreezeProc = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "freezeProcess",
+                Arrays.asList(
+                    new ImmutableMethodParameter("Lcom/miui/server/greeze/RunningProcess;", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("J", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(8, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method greezeFreezeProcWrongSig = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "freezeProcess",
+                Collections.singletonList(new ImmutableMethodParameter("I", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(4, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 1),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method greezeGoogleFreeze = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService;", "isAllowByGoogleFreeze",
+                Arrays.asList(
+                    new ImmutableMethodParameter("I", Collections.emptySet(), null),
+                    new ImmutableMethodParameter("Ljava/lang/String;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(5, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            // GreezeManagerService$21.run()V with locals v0..v4 (v0,v1 dead everywhere), this=v5
+            Method greezeNotifyRun = new ImmutableMethod(
+                "Lcom/miui/server/greeze/GreezeManagerService$21;", "run",
+                Collections.emptyList(), "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(6, Arrays.asList(
+                    // code 0 (len 2): iget-object v2, v5, this$0
+                    new ImmutableInstruction22c(Opcode.IGET_OBJECT, 2, 5,
+                        new ImmutableFieldReference("Lcom/miui/server/greeze/GreezeManagerService$21;", "this$0",
+                            "Lcom/miui/server/greeze/GreezeManagerService;")),
+                    // code 2 (len 2): iget v3, v5, val$uid
+                    new ImmutableInstruction22c(Opcode.IGET, 3, 5,
+                        new ImmutableFieldReference("Lcom/miui/server/greeze/GreezeManagerService$21;", "val$uid", "I")),
+                    // code 4 (len 3): invoke-virtual {v2, v3}, AurogonImmobulusMode.isSystemOrMiuiImportantApp(I)Z
+                    new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 3, 0, 0, 0,
+                        new ImmutableMethodReference("Lcom/miui/server/greeze/AurogonImmobulusMode;",
+                            "isSystemOrMiuiImportantApp", Collections.singletonList("I"), "Z")),
+                    // code 7 (len 1): move-result v4
+                    new ImmutableInstruction11x(Opcode.MOVE_RESULT, 4),
+                    // code 8 (len 2): if-nez v4, +6 (target = code 14 = thawUid)
+                    new ImmutableInstruction21t(Opcode.IF_NEZ, 4, 6),
+                    // code 10 (len 3): invoke-virtual {v2, v3}, updateScreenOffLimitUid(I)V
+                    new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 3, 0, 0, 0,
+                        new ImmutableMethodReference("Lcom/miui/server/greeze/AurogonImmobulusMode;",
+                            "updateScreenOffLimitUid", Collections.singletonList("I"), "V")),
+                    // code 13 (len 1): return-void
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID),
+                    // code 14 (len 3): invoke-virtual {v2, v3}, GreezeManagerService.thawUid(I)V
+                    new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 2, 2, 3, 0, 0, 0,
+                        new ImmutableMethodReference("Lcom/miui/server/greeze/GreezeManagerService;",
+                            "thawUid", Collections.singletonList("I"), "V")),
+                    // code 17 (len 1): return-void
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            ClassDef synGreezeRunnable = simpleClass("Lcom/miui/server/greeze/GreezeManagerService$21;", greezeNotifyRun);
+
+            File greezeAllSrc = buildDexJar(new File(synDir, "greeze_all.jar"),
+                entry("classes.dex",
+                    synRunningProc,
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;",
+                        h3IsAllow, h3Trigger, greezeGetPkg, greezeIsUidFrozen, greezeThawAsync,
+                        greezeRestrictBg, greezeFreezeProc, greezeGoogleFreeze),
+                    synGreezeRunnable,
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart)));
+            File greezeAllDst = new File(synDir, "greeze_all_dst.jar");
+            PatchResult greezeAllRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(greezeAllSrc, greezeAllDst, synDir, fakePatcherJar);
+            expectTrue("Greeze all 4 side hooks succeed without 'not hooked' in v2_note",
+                greezeAllRes.success && greezeAllRes.v2_screenoff_thaw
+                    && !greezeAllRes.v2_note.contains("not hooked")
+                    && !greezeAllRes.v2_note.contains("not in this ROM")
+                    && greezeAllRes.v2_note.contains("isRestrictBackgroundAction")
+                    && greezeAllRes.v2_note.contains("freezeProcess")
+                    && greezeAllRes.v2_note.contains("isAllowByGoogleFreeze")
+                    && greezeAllRes.v2_note.contains("notifyExcuteServices"));
+
+            File greezeMissFpSrc = buildDexJar(new File(synDir, "greeze_miss_fp.jar"),
+                entry("classes.dex",
+                    synRunningProc,
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;",
+                        h3IsAllow, h3Trigger, greezeGetPkg, greezeIsUidFrozen, greezeThawAsync,
+                        greezeRestrictBg, greezeFreezeProcWrongSig, greezeGoogleFreeze),
+                    synGreezeRunnable,
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart)));
+            File greezeMissFpDst = new File(synDir, "greeze_miss_fp_dst.jar");
+            PatchResult greezeMissFpRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(greezeMissFpSrc, greezeMissFpDst, synDir, fakePatcherJar);
+            expectTrue("Greeze missing freezeProcess keeps V2 pass and reports 'not hooked: freezeProcess'",
+                greezeMissFpRes.success && greezeMissFpRes.v2_screenoff_thaw
+                    && greezeMissFpRes.v2_note.endsWith("; not hooked: freezeProcess"));
+
+            // 11c-5. V19 missing-hook visibility: init-only -> v19 false + note; one missing -> v19 true + not hooked
+            Method v19Init = new ImmutableMethod(
+                "Lcom/android/server/alarm/AlarmManagerServiceStubImpl;", "init",
+                Collections.emptyList(), "V", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(3, Arrays.asList(
+                    new ImmutableInstruction21c(Opcode.SGET_BOOLEAN, 0,
+                        new ImmutableFieldReference("Lmiui/os/Build;", "IS_INTERNATIONAL_BUILD", "Z")),
+                    new ImmutableInstruction10x(Opcode.RETURN_VOID)), null, null));
+            ImmutableFieldReference alarmSrcPkgField = new ImmutableFieldReference(
+                "Lcom/android/server/alarm/Alarm;", "sourcePackage", "Ljava/lang/String;");
+            Method v19Ssru = new ImmutableMethod(
+                "Lcom/android/server/alarm/AlarmManagerServiceStubImpl;", "isExemptFromSsru",
+                Collections.singletonList(new ImmutableMethodParameter("Lcom/android/server/alarm/Alarm;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(4, Arrays.asList(
+                    new ImmutableInstruction22c(Opcode.IGET_OBJECT, 0, 3, alarmSrcPkgField),
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method v19AllowedSend = new ImmutableMethod(
+                "Lcom/android/server/alarm/AlarmManagerServiceStubImpl;", "checkAlarmIsAllowedSend",
+                Collections.singletonList(new ImmutableMethodParameter("Lcom/android/server/alarm/Alarm;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(4, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+            Method v19Align = new ImmutableMethod(
+                "Lcom/android/server/alarm/AlarmManagerServiceStubImpl;", "alignAlarmLocked",
+                Collections.singletonList(new ImmutableMethodParameter("Lcom/android/server/alarm/Alarm;", Collections.emptySet(), null)),
+                "Z", AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(),
+                new ImmutableMethodImplementation(4, Arrays.asList(
+                    new ImmutableInstruction11n(Opcode.CONST_4, 0, 0),
+                    new ImmutableInstruction11x(Opcode.RETURN, 0)), null, null));
+
+            File v19InitOnlySrc = buildDexJar(new File(synDir, "v19_init_only.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;", v19Init)));
+            File v19InitOnlyDst = new File(synDir, "v19_init_only_dst.jar");
+            PatchResult v19InitOnlyRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v19InitOnlySrc, v19InitOnlyDst, synDir, fakePatcherJar);
+            expectTrue("V19 init-only sets v19_alarm_whitelist=false and reports init only + not hooked",
+                v19InitOnlyRes.success && !v19InitOnlyRes.v19_alarm_whitelist
+                    && v19InitOnlyRes.v19_note.startsWith("AlarmManagerServiceStubImpl (init only); not hooked:")
+                    && v19InitOnlyRes.v19_note.contains("isExemptFromSsru")
+                    && v19InitOnlyRes.v19_note.contains("adjustAlarmLocked"));
+            expectTrue("Greeze side hook targets the ROM does not have are listed without 'not hooked'",
+                v19InitOnlyRes.v2_note.endsWith("; not in this ROM: isRestrictBackgroundAction, freezeProcess, "
+                    + "isAllowByGoogleFreeze, notifyExcuteServices.run"));
+
+            File v19OneMissSrc = buildDexJar(new File(synDir, "v19_one_miss.jar"),
+                entry("classes.dex",
+                    simpleClass("Lcom/miui/server/greeze/GreezeManagerService;", h3IsAllow, h3Trigger),
+                    simpleClass("Lcom/android/server/am/BroadcastQueueModernStubImpl;", mockAutoStart),
+                    simpleClass("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;", v19Init, v19Ssru, v19AllowedSend, v19Align)));
+            File v19OneMissDst = new File(synDir, "v19_one_miss_dst.jar");
+            PatchResult v19OneMissRes = Hyperos3A16CnMiuiServicesPatcher.patchMiuiServicesJar(v19OneMissSrc, v19OneMissDst, synDir, fakePatcherJar);
+            expectTrue("V19 with one missing alarm hook keeps v19_alarm_whitelist=true and reports not hooked",
+                v19OneMissRes.success && v19OneMissRes.v19_alarm_whitelist
+                    && v19OneMissRes.v19_note.endsWith("; not hooked: adjustAlarmLocked"));
 
             // 11d. MEDIUM #11: DexUtils.writeDexWithSpill + DexUtils.writeOverflowDexes
             // Place KeepMe AT THE TAIL (index 70) right in the spill path so writeDexWithSpill MUST invoke
@@ -2087,6 +2373,39 @@ public class PatcherUnitTest {
                 LinkageVerifier.verifyJarLinkage(extRefJar, FILTER_PREFIX));
         } finally {
             deleteRecursively(tmpDir);
+        }
+    }
+
+    /** Runs the helper in its own JVM (it ends with halt) against the fake content tool from tests/stubs. */
+    private static void testContentBatch() throws Exception {
+        System.out.println("-- ContentBatch --");
+        String good = "call\ttwo  words | #\tgood\n";
+        expectTrue("ContentBatch answers every command with 1 or 0, leaks no tool output",
+            "1\n0\n0\n0\n0\n1\n0\n".equals(runContentBatch(
+                good + "call\tdead\ncall\tremote\ncall\tusage\ncall\tthrow\n" + good + "call two  words | # good\n")));
+        StringBuilder dead = new StringBuilder("call\tdead\ncall\tdead\n").append(good);
+        for (int i = 0; i < 20; i++) dead.append("call\tdead\n");
+        expectTrue("ContentBatch gives up after 6 failures in a row, a success restarts the count",
+            "0\n0\n1\n0\n0\n0\n0\n0\n0\n".equals(runContentBatch(dead.toString())));
+        expectTrue("ContentBatch without commands prints nothing", runContentBatch("").isEmpty());
+        expectTrue("ContentBatch accepts a last line without newline", "1\n".equals(runContentBatch(good.trim())));
+    }
+
+    private static String runContentBatch(String commands) throws Exception {
+        File in = File.createTempFile("xnf_batch", ".txt");
+        try {
+            Files.write(in.toPath(), commands.getBytes(StandardCharsets.UTF_8));
+            Process p = new ProcessBuilder(
+                    new File(System.getProperty("java.home"), "bin/java").getPath(),
+                    "-cp", System.getProperty("java.class.path"), "com.hyperos.fcm.patcher.ContentBatch")
+                .redirectInput(in).redirectErrorStream(true).start();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            for (int n; (n = p.getInputStream().read(buf)) > 0; ) out.write(buf, 0, n);
+            int rc = p.waitFor();
+            return (rc == 0 ? "" : "rc=" + rc + " ") + out.toString("UTF-8").replace("\r\n", "\n");
+        } finally {
+            in.delete();
         }
     }
 

@@ -314,7 +314,7 @@ public class PatcherIntegrationTest {
                 tr.details += "patch_report.json malformed or missing required envelope keys. ";
                 return tr;
             }
-            String[] allReportVectors = { "v1", "v2", "v3", "v4", "v5", "v7", "v8", "v9", "v14", "v17", "v18", "v19", "v20", "v21" };
+            String[] allReportVectors = { "v1", "v2", "v3", "v4", "v5", "v7", "v8", "v9", "v14", "v18", "v19", "v20", "v21" };
             for (String vk : allReportVectors) {
                 String st = extractVectorStatus(reportJson, vk);
                 if (st == null || (!"pass".equals(st) && !"skip".equals(st) && !"disabled".equals(st))) {
@@ -324,7 +324,7 @@ public class PatcherIntegrationTest {
                 }
             }
             String[] mandatoryPassVectors = isHyperos
-                ? new String[] { "v1", "v2", "v3", "v4", "v17", "v18", "v19" }
+                ? new String[] { "v1", "v2", "v3", "v4", "v18", "v19" }
                 : new String[] { "v1", "v2", "v4" };
             for (String vk : mandatoryPassVectors) {
                 String st = extractVectorStatus(reportJson, vk);
@@ -333,6 +333,12 @@ public class PatcherIntegrationTest {
                     tr.details += "patch_report.json expected " + vk + " status=pass, got '" + st + "'. ";
                     return tr;
                 }
+            }
+            // Side hooks are optional for users, but on a ROM we test against none of them may drop unnoticed.
+            if (reportJson.toLowerCase(java.util.Locale.ROOT).contains("not hooked")) {
+                tr.patchSuccess = false;
+                tr.details += "patch_report.json lists a hook that was not applied: " + reportJson + " ";
+                return tr;
             }
             if (isHyperos) {
                 String v8Status = extractVectorStatus(reportJson, "v8");
@@ -504,6 +510,16 @@ public class PatcherIntegrationTest {
 
     private static boolean callsFcmFilter(Method m, String... methodNames) {
         return countFcmFilterCalls(m, methodNames) > 0;
+    }
+
+    private static List<String> invokedMethodNames(Method m) {
+        List<String> names = new ArrayList<>();
+        for (Instruction ins : m.getImplementation().getInstructions()) {
+            if (ins instanceof ReferenceInstruction && ((ReferenceInstruction) ins).getReference() instanceof MethodReference) {
+                names.add(((MethodReference) ((ReferenceInstruction) ins).getReference()).getName());
+            }
+        }
+        return names;
     }
 
     private static int countFcmFilterCallsWithParamCount(Method m, String methodName, int paramCount, String firstParamType) {
@@ -797,7 +813,17 @@ public class PatcherIntegrationTest {
                         }
                     } else if ("buzzBeepBlinkLocked".equals(m.getName()) && m.getImplementation() != null) {
                         int totalV7 = countFcmFilterCalls(m, "shouldCancelEffectsOnUpdate");
-                        if (totalV7 >= 2) {
+                        int ownerCalls = 0;
+                        for (String ownerCall : new String[] {
+                                "shouldClearSoundOnUpdate", "shouldClearVibrationOnUpdate", "noteSoundOwner", "noteVibrationOwner" }) {
+                            if (countFcmFilterCalls(m, ownerCall) == 1) ownerCalls++;
+                        }
+                        if (ownerCalls == 4 && totalV7 == 0) {
+                            foundVector7 = true;
+                            v7Mode = "owner";
+                        } else if (ownerCalls > 0) {
+                            v7Mode = "half-owner"; // a gate without its note would never see the looping alert
+                        } else if (totalV7 >= 2) {
                             foundVector7 = true;
                             int insistent1Arg = countFcmFilterCallsWithParamCount(m, "shouldCancelEffectsOnUpdate", 1, "I");
                             int insistent2Arg = countFcmFilterCallsWithParamCount(m, "shouldCancelEffectsOnUpdate", 2, "Z");
@@ -875,7 +901,7 @@ public class PatcherIntegrationTest {
             }
             boolean foundVector2 = isHyperos ? foundV2Hyperos : (foundV2MiuiRestrict && foundV2MiuiNeedAllow);
 
-            // V9: AurogonFilterManager.filter(I, String, I)Z -> FcmWakeFilter.shouldShieldFromFreeze + mContinueReason write
+            // V9: AurogonFilterManager.filter(I, String, I)Z -> FcmWakeFilter.shouldShieldFromFreeze(pkg, policy) + mContinueReason write
             boolean hasAurogonFilter = false;
             boolean foundVector9 = false;
             ClassDef aurogon = patchedMiuiClasses.get("Lcom/miui/server/greeze/AurogonFilterManager;");
@@ -889,7 +915,8 @@ public class PatcherIntegrationTest {
                             && "I".equals(params.get(2).toString())
                             && m.getImplementation() != null) {
                         hasAurogonFilter = true;
-                        boolean callsShield = callsFcmFilter(m, "shouldShieldFromFreeze");
+                        boolean callsShield = countFcmFilterCalls(m, "shouldShieldFromFreeze") == 1
+                            && countFcmFilterCallsWithParamCount(m, "shouldShieldFromFreeze", 2, "Ljava/lang/String;") == 1;
                         boolean hasReasonWrite = false;
                         for (Instruction ins : m.getImplementation().getInstructions()) {
                             if (ins.getOpcode() == Opcode.IPUT && ins instanceof ReferenceInstruction) {
@@ -933,15 +960,13 @@ public class PatcherIntegrationTest {
                 }
             }
 
-            // V17: ActivityManagerServiceImpl.checkRunningCompatibility
-            boolean foundVector17 = false;
+            // V17 removed: ActivityManagerServiceImpl.checkRunningCompatibility must NOT call FcmWakeFilter
+            boolean runningCompatUntouched = true;
             ClassDef amsImpl = patchedMiuiClasses.get("Lcom/android/server/am/ActivityManagerServiceImpl;");
             if (amsImpl != null) {
                 for (Method m : amsImpl.getMethods()) {
-                    if ("checkRunningCompatibility".equals(m.getName())
-                            && !readsIsInternationalBuild(m)
-                            && callsFcmFilter(m, "shouldAllowRunningCompatibility")) {
-                        foundVector17 = true;
+                    if ("checkRunningCompatibility".equals(m.getName()) && callsFcmFilter(m)) {
+                        runningCompatUntouched = false;
                     }
                 }
             }
@@ -987,6 +1012,8 @@ public class PatcherIntegrationTest {
             ClassDef alarmStub = patchedMiuiClasses.get("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;");
             ClassDef stockAlarmStub = stockMiuiClasses.get("Lcom/android/server/alarm/AlarmManagerServiceStubImpl;");
             boolean stockHasAlarmPkgField = hasAlarmPackageField(stockAlarmStub != null ? stockAlarmStub : alarmStub);
+            // adjustAlarmLocked also releases an alarm it deferred earlier: the exemption belongs right before isScreenOn()
+            boolean v19DeferralOk = true;
             Set<String> v19HookNames = new HashSet<>(Arrays.asList(
                 "isExemptFromSsru", "checkAlarmIsAllowedSend", "alignAlarmLocked", "adjustAlarmLocked"));
             if (alarmStub != null) {
@@ -1008,12 +1035,19 @@ public class PatcherIntegrationTest {
                             if (callsFcmFilter(m, "shouldExemptAlarm")) {
                                 v19AlarmHooked.add(m.getName());
                             }
+                            if ("adjustAlarmLocked".equals(m.getName())) {
+                                List<String> calls = invokedMethodNames(m);
+                                int screen = calls.indexOf("isScreenOn");
+                                v19DeferralOk = screen < 0
+                                    || (screen > 0 && "shouldExemptAlarm".equals(calls.get(screen - 1)));
+                            }
                         }
                     }
                 }
             }
             boolean foundVector19 = (!hasV19InitTarget || foundV19Init)
                 && v19AlarmHooked.containsAll(v19AlarmTargets)
+                && v19DeferralOk
                 && (foundV19Init || !v19AlarmHooked.isEmpty());
 
             // V20: ProcessManagerService.isForceStopEnable(ProcessRecord, int)Z
@@ -1057,7 +1091,7 @@ public class PatcherIntegrationTest {
 
             boolean ok = foundVector1 && foundVector2 && foundVector4 && reportConsistent;
             if (isHyperos) {
-                ok = ok && foundVector3 && foundVector17 && foundVector18 && foundVector19 && v8Preserved && playSoundLeftStock && v14Ok;
+                ok = ok && foundVector3 && runningCompatUntouched && foundVector18 && foundVector19 && v8Preserved && playSoundLeftStock && v14Ok;
                 if (hasNotifAttention) {
                     ok = ok && foundVector5 && foundVector7;
                 }
@@ -1084,14 +1118,17 @@ public class PatcherIntegrationTest {
                 + ", V14_svc=" + (hasV14ServicesTarget ? String.valueOf(foundV14Services) : "n/a")
                 + ", V14_miui=" + (hasV14MiuiTarget ? String.valueOf(foundV14Miui) : "n/a")
                 + ", playSoundStock=" + playSoundLeftStock
-                + ", V17=" + foundVector17 + ", V18=" + foundVector18
-                + ", V19=" + foundVector19 + "(init=" + foundV19Init + ",alarms=" + v19AlarmHooked.size() + "/" + v19AlarmTargets.size() + ")"
+                + ", V18=" + foundVector18
+                + ", V19=" + foundVector19 + "(init=" + foundV19Init + ",alarms=" + v19AlarmHooked.size() + "/" + v19AlarmTargets.size() + ",deferral=" + v19DeferralOk + ")"
                 + ", V20=" + foundVector20
                 + ", V21=" + foundVector21 + (hasFoldPredicate ? "" : "(n/a)")
                 + ", isGmsApp=" + foundIsGmsAppStub
                 + ", reportOk=" + reportConsistent + "]";
             System.out.println("  -> Vectors: " + summary);
 
+            if (!runningCompatUntouched) {
+                tr.details += "ActivityManagerServiceImpl.checkRunningCompatibility unexpectedly calls FcmWakeFilter. ";
+            }
             if (!ok) {
                 tr.details += "Semantic invariants missing: " + summary + ". ";
             }

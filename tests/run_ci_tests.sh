@@ -92,6 +92,14 @@ if [ "$RUN_UNIT" -eq 1 ]; then
         exit 1
     fi
     echo ""
+    echo "[0/4] Executing boot & repatch AOT tests"
+    if ! bash "$DIR/tests/boot_repatch_test.sh"; then
+        echo "================================================="
+        echo " Boot & repatch AOT tests FAILED ✗"
+        echo "================================================="
+        exit 1
+    fi
+    echo ""
 fi
 
 # 1. Resolve Java / JDK Environment
@@ -341,7 +349,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 ### 🧪 XNotifyFix Patcher Verification: \`$TARGET_LABEL\`
 - **Result**: $([ "$TEST_STATUS" -eq 0 ] && echo "PASS ✓" || echo "FAIL ✗")
 - **Target Path**: \`$FIXTURES_DIR\`
-- **Verified**: V1 FCM Wake Filter (0x20), V2 Screen-OFF Greeze Thaw, V3 GMS Quick-Freeze, V4 AutoStart Bypass, V5 Group/Rate-Limit Mute Filter, V7 Anti-Mute Update, V8 Non-Regression, V9 Aurogon Shield, V14 PlaySound Bypass, V17-V19 RunningCompat/FSI/Alarm, V20 Keep Notifications On Clean, isGmsApp, 4-byte DEX alignment, and Stock-Aware Multi-DEX Linkage Integrity.
+- **Verified**: V1 FCM Wake Filter (0x20), V2 Screen-OFF Greeze Thaw, V3 GMS Quick-Freeze, V4 AutoStart Bypass, V5 Group/Rate-Limit Mute Filter, V7 Anti-Mute Update, V8 Non-Regression, V9 Aurogon Shield, V14 PlaySound Bypass, V18 FullScreenIntent, V19 Alarm, V20 Keep Notifications On Clean, isGmsApp, 4-byte DEX alignment, and Stock-Aware Multi-DEX Linkage Integrity.
 EOF
 fi
 

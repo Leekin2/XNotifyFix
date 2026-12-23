@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.6.9 (versionCode: 25)
+### Changes
+- Apps go back to sleep about 15 seconds after a notification instead of staying awake
+- Fixed a ringtone that could keep playing after the app silenced it
+- Notification permissions you turned off are no longer turned back on
+- Lighter startup, more reliable after system updates
+- Saving in the WebUI and uninstalling are more reliable
+
+Flash over your current version and reboot.
+
+### Türkçe
+- Uygulamalar bildirimden sonra uyanık kalmıyor, yaklaşık 15 saniyede tekrar uyuyor
+- Uygulama sustursa da çalmaya devam edebilen zil sesi düzeltildi
+- Kapattığınız bildirim izinleri artık kendiliğinden açılmıyor
+- Açılış hafifledi, sistem güncellemelerinden sonra daha sağlam
+- WebUI'da kaydetme ve modülü kaldırma daha sağlam
+
+Mevcut sürümün üzerine kurup telefonu yeniden başlatın.
+
 ## v1.6.8 (versionCode: 24)
 ### Fixed
 - Empty app list in the WebUI

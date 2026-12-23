@@ -281,7 +281,7 @@ public class Hyperos3A16CnServicesPatcher {
                                     methods.add(m);
                                 }
                             } else if (m.getName().equals("buzzBeepBlinkLocked") && m.getImplementation() != null) {
-                                if (methodCallsFcmWakeFilter(m, "shouldCancelEffectsOnUpdate")) {
+                                if (methodCallsFcmWakeFilter(m, "shouldCancelEffectsOnUpdate", "shouldClearSoundOnUpdate")) {
                                     System.out.println("    -> [PASS] buzzBeepBlinkLocked already hooked with FcmWakeFilter (idempotent skip)");
                                     methods.add(m);
                                     result.v7_anti_mute_update = true;
@@ -410,6 +410,18 @@ public class Hyperos3A16CnServicesPatcher {
                                         && DexUtils.isRegisterUnmodifiedBefore(mut, recordReg, gateSoundIdx)
                                         && DexUtils.isRegisterUnmodifiedBefore(mut, recordReg, gateVibIdx);
 
+                                    // The gates see only the updated record; remember at the "this.m*NotificationKey = key"
+                                    // sites whether the alert that is actually playing loops.
+                                    boolean trackOwner = canCheckInsistent
+                                        && findAlertOwnerSite(m, mut, "mSoundNotificationKey", recordReg) >= 0
+                                        && findAlertOwnerSite(m, mut, "mVibrateNotificationKey", recordReg) >= 0;
+                                    ImmutableMethodReference soundGateRef = trackOwner ? new ImmutableMethodReference(
+                                        "Lcom/android/server/am/FcmWakeFilter;", "shouldClearSoundOnUpdate",
+                                        Collections.singletonList("I"), "Z") : wrapFlagsRef;
+                                    ImmutableMethodReference vibGateRef = trackOwner ? new ImmutableMethodReference(
+                                        "Lcom/android/server/am/FcmWakeFilter;", "shouldClearVibrationOnUpdate",
+                                        Collections.singletonList("I"), "Z") : wrapFlagsRef;
+
                                     boolean hookedV7 = false;
                                     boolean usedInsistentSafeGate = false;
 
@@ -438,11 +450,17 @@ public class Hyperos3A16CnServicesPatcher {
                                             for (int gi = 0; gi < 2; gi++) {
                                                 int gCur = gateIndices[gi];
                                                 int gReg = gateRegs[gi];
+                                                ImmutableMethodReference gRef = gateIndices[gi] == gateSoundIdx ? soundGateRef : vibGateRef;
                                                 mut.addInstruction(gCur++, new BuilderInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, recordReg, 1, getFlagsRef));
                                                 mut.addInstruction(gCur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, gReg));
-                                                mut.addInstruction(gCur++, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, gReg, 1, wrapFlagsRef));
+                                                mut.addInstruction(gCur++, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, gReg, 1, gRef));
                                                 mut.addInstruction(gCur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, gReg));
                                                 mut.addInstruction(gCur++, new BuilderInstruction21t(Opcode.IF_EQZ, gReg, gateLabels[gi]));
+                                            }
+                                            if (trackOwner) {
+                                                injectAlertOwnerNote(m, mut, "mSoundNotificationKey", "noteSoundOwner", recordReg, getFlagsRef);
+                                                injectAlertOwnerNote(m, mut, "mVibrateNotificationKey", "noteVibrationOwner", recordReg, getFlagsRef);
+                                                System.out.println("    -> Injecting looping-alert owner notes at mSoundNotificationKey/mVibrateNotificationKey");
                                             }
                                             usedInsistentSafeGate = true;
                                         } else {
@@ -712,6 +730,58 @@ public class Hyperos3A16CnServicesPatcher {
             pIdx++;
         }
         return -1;
+    }
+
+    /**
+     * Finds the single {@code if-eqz rPlayed, :skip; iput-object key, this, keyField} pair in buzzBeepBlinkLocked,
+     * i.e. the point where the current record takes over the sound / vibration channel. rPlayed is proven true on
+     * the fall-through path, so it can be borrowed as scratch and restored with a literal 1.
+     * Returns the iput index, or -1 when the shape is not exactly that.
+     */
+    private static int findAlertOwnerSite(Method m, MutableMethodImplementation mut, String keyField, int recordReg) {
+        List<BuilderInstruction> insns = mut.getInstructions();
+        int site = -1;
+        for (int i = 1; i < insns.size(); i++) {
+            BuilderInstruction ins = insns.get(i);
+            if (ins.getOpcode() != Opcode.IPUT_OBJECT) continue;
+            Reference ref = ((ReferenceInstruction) ins).getReference();
+            if (ref instanceof FieldReference && keyField.equals(((FieldReference) ref).getName())) {
+                if (site != -1) return -1;
+                site = i;
+            }
+        }
+        if (site < 1 || recordReg < 0 || !insns.get(site).getLocation().getLabels().isEmpty()
+                || !(insns.get(site - 1) instanceof BuilderInstruction21t)) {
+            return -1;
+        }
+        BuilderInstruction21t guard = (BuilderInstruction21t) insns.get(site - 1);
+        int played = guard.getRegisterA();
+        TwoRegisterInstruction put = (TwoRegisterInstruction) insns.get(site);
+        if (guard.getOpcode() != Opcode.IF_EQZ || guard.getTarget().getLocation().getIndex() == site
+                || played == recordReg || played == put.getRegisterA() || played == put.getRegisterB()
+                || DexUtils.isInsideTryBlock(mut, site)
+                || !DexUtils.isRegisterUnmodifiedBefore(mut, recordReg, site)
+                || !isProvenBooleanRegister(m, mut.getRegisterCount(), insns, buildPredecessors(insns),
+                        collectCatchHandlers(mut, insns.size()), site - 1, played, 0)) {
+            return -1;
+        }
+        return site;
+    }
+
+    private static void injectAlertOwnerNote(Method m, MutableMethodImplementation mut, String keyField, String noteMethod,
+                                             int recordReg, MethodReference getFlagsRef) {
+        int cur = findAlertOwnerSite(m, mut, keyField, recordReg);
+        if (cur < 0) {
+            throw new IllegalStateException("alert owner site for " + keyField + " vanished while hooking buzzBeepBlinkLocked");
+        }
+        int played = ((OneRegisterInstruction) mut.getInstructions().get(cur - 1)).getRegisterA();
+        mut.addInstruction(cur++, new BuilderInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, recordReg, 1, getFlagsRef));
+        mut.addInstruction(cur++, new BuilderInstruction11x(Opcode.MOVE_RESULT, played));
+        mut.addInstruction(cur++, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, played, 1, new ImmutableMethodReference(
+            "Lcom/android/server/am/FcmWakeFilter;", noteMethod, Collections.singletonList("I"), "V")));
+        mut.addInstruction(cur, played < 16
+            ? new BuilderInstruction11n(Opcode.CONST_4, played, 1)
+            : new BuilderInstruction21s(Opcode.CONST_16, played, 1));
     }
 
     private static MethodReference findRecordGetFlagsRef(List<BuilderInstruction> insns) {

@@ -11,6 +11,23 @@ if [ -z "$MODDIR" ] || [ "$MODDIR" = "." ] || [ "$MODDIR" = "$0" ] || [ ! -d "$M
 fi
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 
+# Clears the boot-loop guard counter (post-fs-data.sh) and the transient
+# delegation marker (keeping any sticky .metamodule_bypass intact). The count
+# stays in boot_unproven for one more minute: when system_server dies right
+# behind the home screen, the next post-fs-data.sh still counts this boot.
+_boot_reached() {
+  rm -f "$MODDIR/boot_unproven" "$MODDIR/.delegated_metamodule" 2>/dev/null
+  _br_pid="$(pidof system_server 2>/dev/null)"
+  if [ -n "$_br_pid" ] && mv -f "$MODDIR/boot_attempts" "$MODDIR/boot_unproven" 2>/dev/null; then
+    touch "$MODDIR/boot_unproven"
+    ( exec </dev/null >/dev/null 2>&1
+      sleep 60
+      [ "$(pidof system_server)" = "$_br_pid" ] && rm -f "$MODDIR/boot_unproven" ) &
+  fi
+  rm -f "$MODDIR/boot_attempts" 2>/dev/null
+  command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+}
+
 # Wait for Android boot completion (bounded at 300s so the script never hangs forever)
 _boot_wait=0
 until [ "$(getprop sys.boot_completed)" = "1" ] || [ "$_boot_wait" -ge 150 ]; do
@@ -22,16 +39,12 @@ if [ "$(getprop sys.boot_completed)" != "1" ]; then
   # already be alive even if sys.boot_completed lagged past 300s. Clear boot_attempts
   # if pm responds so the boot-loop guard does not false-disable the module.
   if pm path android >/dev/null 2>&1; then
-    rm -f "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule" 2>/dev/null
-    command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+    _boot_reached
   else
     exit 0
   fi
 else
-  # Boot reached the home screen: clear the boot-loop guard counter (post-fs-data.sh)
-  # and transient delegation marker (keeping any sticky .metamodule_bypass intact).
-  rm -f "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule" 2>/dev/null
-  command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
+  _boot_reached
 fi
 
 # Wait briefly for PackageManager, SettingsProvider & AppOps binder readiness (bounded at 10s)
@@ -73,6 +86,20 @@ if [ ! -f "$MODDIR/repatch_pending" ] && command -v is_stock_jar >/dev/null 2>&1
     fi
 fi
 
+# post-fs-data.sh lets a boot pass when only the 5th fingerprint field (XMS
+# version, a persistent property) is not readable yet. It is readable now: on a
+# real change ask for a strict check, so the next boot is stock and re-patches.
+if [ ! -f "$MODDIR/repatch_pending" ] && [ ! -f "$MODDIR/.fp_strict" ] && \
+   command -v get_rom_fingerprint >/dev/null 2>&1; then
+    _xms_old="$(tr -d '\000\r\n' < "$MODDIR/rom.fingerprint" 2>/dev/null)"
+    _xms_new="$(get_rom_fingerprint)"
+    if [ "$_xms_old" != "$_xms_new" ] && [ -n "${_xms_new##*\|}" ] && \
+       [ "${_xms_old%\|*}" = "${_xms_new%\|*}" ]; then
+        touch "$MODDIR/.fp_strict"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] XMS version changed (${_xms_old##*\|} -> ${_xms_new##*\|}): next boot is stock and re-patches" >> "$MODDIR/repatch.log"
+    fi
+fi
+
 # ==============================================================================
 # 0. Post-OTA Re-Patch
 # ==============================================================================
@@ -82,6 +109,15 @@ fi
 # failure the device simply stays stock and the state remains visible in the WebUI.
 if [ -f "$MODDIR/repatch_pending" ] && [ -f "$MODDIR/repatch.sh" ]; then
     ( sleep 20; sh "$MODDIR/repatch.sh" run ) </dev/null >/dev/null 2>&1 &
+fi
+
+# Patched framework served, but system_server runs it uncompiled: have the
+# compiled code built once for the next boot (repatch.sh limits the attempts).
+if [ "${_live_srv:-}" = patched ] && [ "${_live_mi:-}" = patched ] && \
+   command -v system_server_aot_count >/dev/null 2>&1; then
+    case "$(system_server_aot_count)" in
+        0|1) ( sleep 90; sh "$MODDIR/repatch.sh" aot ) </dev/null >/dev/null 2>&1 & ;;
+    esac
 fi
 
 # ==============================================================================
@@ -122,18 +158,14 @@ _copy_clean_conf() {
     _ccc_dst="$2"
     [ -n "$_ccc_src" ] && [ -n "$_ccc_dst" ] || return 1
     [ -f "$_ccc_src" ] && [ -r "$_ccc_src" ] || return 1
-    _ccc_mid="${_ccc_dst}.tr"
-    rm -f "$_ccc_mid" "$_ccc_dst" 2>/dev/null
-    if ! tr -d '\000\r' < "$_ccc_src" > "$_ccc_mid" 2>/dev/null; then
-        rm -f "$_ccc_mid" 2>/dev/null
-        return 1
+    rm -f "$_ccc_dst" 2>/dev/null
+    # Not awk: the BusyBox one returns 0 on a full disk.
+    if tr -d '\000\r' < "$_ccc_src" > "$_ccc_dst" 2>/dev/null; then
+        [ -z "$(tail -c 1 "$_ccc_dst" 2>/dev/null)" ] && return 0
+        { printf '\n' >> "$_ccc_dst"; } 2>/dev/null && return 0
     fi
-    if ! awk '{ print }' "$_ccc_mid" > "$_ccc_dst" 2>/dev/null; then
-        rm -f "$_ccc_mid" "$_ccc_dst" 2>/dev/null
-        return 1
-    fi
-    rm -f "$_ccc_mid" 2>/dev/null
-    return 0
+    rm -f "$_ccc_dst" 2>/dev/null
+    return 1
 }
 
 # Dynamically resolve Google Play Services UID(s) across User 0 and active extra
@@ -207,13 +239,13 @@ _read_gms_appop_safe() {
         _rgas_mode=$(read_appop_mode com.google.android.gms "$_rgas_op" "$_rgas_u")
     fi
     case "$_rgas_mode" in
-        allow|ignore|deny|foreground|default)
+        allow|ignore|deny|foreground|default|ask)
             printf '%s\n' "$_rgas_mode"
             return 0
             ;;
         unknown)
             # Accept "unknown" only when appops genuinely printed a package record
-            # for this op (e.g. MIUI MODE_ASK), never on unready/error responses.
+            # for this op, never on unready/error responses.
             if printf '%s\n' "$_rgas_raw" | awk -v op="$_rgas_op" '
                 {
                     line = $0
@@ -330,7 +362,7 @@ if [ -f "$STOCK_CONF" ] && [ -r "$STOCK_CONF" ]; then
                     rm -f "$_sc_tmp" 2>/dev/null
                 fi
             else
-                rm -f "$_sc_tmp" "${_sc_tmp}.tr" 2>/dev/null
+                rm -f "$_sc_tmp" 2>/dev/null
             fi
         fi
         [ "$_sc_locked" -eq 1 ] && release_file_lock "${STOCK_CONF}.lock"
@@ -359,14 +391,14 @@ else
             _stock_backup_ready=1
         else
             STOCK_TMP="$MODDIR/stock_settings.conf.tmp.${_svc_pid}"
-            rm -f "$STOCK_TMP" "${STOCK_TMP}.tr" 2>/dev/null
+            rm -f "$STOCK_TMP" 2>/dev/null
             _stock_backup_ok=1
             if [ -f "$STOCK_CONF" ]; then
                 if ! _copy_clean_conf "$STOCK_CONF" "$STOCK_TMP"; then
                     _stock_backup_ok=0
                 fi
             else
-                if ! { : > "$STOCK_TMP"; } 2>/dev/null; then
+                if ! { true > "$STOCK_TMP"; } 2>/dev/null; then
                     _stock_backup_ok=0
                 fi
             fi
@@ -409,7 +441,7 @@ else
                     rm -f "$STOCK_TMP" 2>/dev/null
                 fi
             else
-                rm -f "$STOCK_TMP" "${STOCK_TMP}.tr" 2>/dev/null
+                rm -f "$STOCK_TMP" 2>/dev/null
             fi
         fi
     fi
@@ -475,7 +507,7 @@ if [ -n "$GMS_UIDS" ] && [ "$_stock_backup_ready" -eq 1 ] && _gms_backups_missin
     fi
     if [ "$_gms_lock_ok" -eq 1 ] && _gms_backups_missing; then
         _gms_tmp="$MODDIR/stock_settings.conf.gms.${_svc_pid}"
-        rm -f "$_gms_tmp" "${_gms_tmp}.tr" 2>/dev/null
+        rm -f "$_gms_tmp" 2>/dev/null
         if _copy_clean_conf "$STOCK_CONF" "$_gms_tmp" && _append_missing_gms_backups "$_gms_tmp"; then
             if [ "${_GMS_ADDED:-0}" -eq 1 ]; then
                 chmod 0600 "$_gms_tmp" 2>/dev/null || true
@@ -489,7 +521,7 @@ if [ -n "$GMS_UIDS" ] && [ "$_stock_backup_ready" -eq 1 ] && _gms_backups_missin
                 rm -f "$_gms_tmp" 2>/dev/null
             fi
         else
-            rm -f "$_gms_tmp" "${_gms_tmp}.tr" 2>/dev/null
+            rm -f "$_gms_tmp" 2>/dev/null
         fi
     fi
     [ "$_gms_locked" -eq 1 ] && release_file_lock "${STOCK_CONF}.lock"
@@ -509,10 +541,10 @@ if [ -n "$GMS_UIDS" ]; then
             for _op in $GMS_APPOPS; do
                 [ -z "$_op" ] && continue
                 if [ "$_u" = "0" ]; then
-                    grep -Eq "^gms_appop:${_op}=(allow|ignore|deny|foreground|default|unknown)$" "$STOCK_CONF" 2>/dev/null || continue
+                    grep -Eq "^gms_appop:${_op}=(allow|ignore|deny|foreground|default|ask|unknown)$" "$STOCK_CONF" 2>/dev/null || continue
                     cmd appops set com.google.android.gms "$_op" allow 2>/dev/null
                 else
-                    grep -Eq "^gms_appop:${_u}:${_op}=(allow|ignore|deny|foreground|default|unknown)$" "$STOCK_CONF" 2>/dev/null || continue
+                    grep -Eq "^gms_appop:${_u}:${_op}=(allow|ignore|deny|foreground|default|ask|unknown)$" "$STOCK_CONF" 2>/dev/null || continue
                     cmd appops set --user "$_u" com.google.android.gms "$_op" allow 2>/dev/null
                 fi
             done

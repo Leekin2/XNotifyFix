@@ -54,8 +54,8 @@ A **patcher** and **KernelSU WebUI controller** for Xiaomi HyperOS China ROMs th
     - **Wearable Off-Body Mute**: Prevents notification silencing when watches/wearables are off-body.
     - **1-Tap Master Toggle**: "Eliminate Sound Silencing" enables all 6 protections simultaneously; "Restore Defaults" reverts all 6 back to stock.
   - **Notification Channel Sync**:
-    - Batch syncs sound, vibration, lock screen visibility, and floating banners across all target app notification channels, with both incremental **Sync Channels Now** and **Force Re-Sync**.
-    - **Auto-Sync on Boot**: Automatically re-applies channel permissions after device reboots.
+    - Batch syncs sound, vibration, lock screen visibility, and floating banners across all target app notification channels. **Sync Channels Now** fills in what was never set and leaves permissions you turned off alone; **Force Re-Sync** turns everything on again.
+    - **Auto-Sync on Boot**: Gives newly installed apps and channels the same permissions after a reboot. Channel permissions stay as they are when the module is removed.
   - **GMS Global Parity**:
     - **PowerKeeper GMS Firewall**: Live toggle + "Apply on Boot" switch to disarm Netd `CHAIN_GMS_WALL` / DNS blocker (`com.google.android.gms` set to `noRestrict`, `com.android.vending` kept on `miuiAuto`).
     - **15s Post-Wake Freeze Grace (`WAKE_GRACE`)**: Zero-timer, zero-wakelock 15-second shield right after an allowed push so apps finish displaying notifications before Greezer re-freezes them (0 idle battery drain).
@@ -115,7 +115,7 @@ Many modern messaging and social apps (e.g. Telegram, WhatsApp, Discord, Slack) 
 
 - **Automatic guard**: if two boots in a row never reach the home screen with the patched framework, the next boot starts stock and the module disables itself (see `repatch.log`).
 
-- **Hardware Volume Key**: Force restart $\rightarrow$ hold **Volume Down (-)** until lock screen to enter Safe Mode (disables all modules).
+- **Hardware Volume Key**: Force restart, then as soon as the first logo appears (before the boot animation) press and release **Volume Down (-)** repeatedly, more than three times; do not hold it (KernelSU, SukiSU, APatch). On Magisk hold **Volume Down (-)** instead. The phone starts with all modules disabled.
 - **Custom Recovery (TWRP / OrangeFox)**: Run `touch /data/adb/modules/fcm_notification_fix/disable` in Recovery Terminal.
 
 ---

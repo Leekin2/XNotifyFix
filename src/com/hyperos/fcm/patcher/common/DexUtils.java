@@ -902,9 +902,9 @@ public class DexUtils {
 
         if (hasC2dmAutoStartBypass(mut)) {
             if (noteOut != null && noteOut.length > 0) {
-                noteOut[0] = classLabel + ".checkApplicationAutoStart (already bypassed by ROM)";
+                noteOut[0] = classLabel + ".checkApplicationAutoStart (NOT hooked; ROM no longer reads IS_INTERNATIONAL_BUILD)";
             }
-            System.out.println("    -> [PASS] C2DM auto-start gate is already open in this ROM (no IS_INTERNATIONAL_BUILD read)");
+            System.err.println("    -> [WARNING] " + classLabel + ".checkApplicationAutoStart was NOT hooked (hook targets missing and ROM no longer reads IS_INTERNATIONAL_BUILD)");
             return m;
         }
         return null;

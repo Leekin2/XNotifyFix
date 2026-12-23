@@ -70,24 +70,29 @@ is_valid_pkg_name() {
 }
 
 # Copies a config file to a temp file while stripping F2FS NUL bytes and ensuring
-# a trailing newline, checking both tr and awk exit statuses without a pipeline
-# (POSIX sh has no pipefail, so a piped tr failure would mask errors and wipe
-# the target file with 0 bytes).
+# a trailing newline. No pipeline (POSIX sh has no pipefail) and no awk (BusyBox
+# awk returns 0 on a full disk): either would let a truncated copy pass as good
+# and replace the stock backup.
 _clean_copy_conf_to_tmp() {
     _ccc_src="$1"
     _ccc_dst="$2"
     [ -r "$_ccc_src" ] || return 1
-    _ccc_raw="${_ccc_dst}.raw"
-    if ! tr -d '\000' < "$_ccc_src" > "$_ccc_raw" 2>/dev/null; then
-        rm -f "$_ccc_raw" 2>/dev/null
-        return 1
+    if tr -d '\000' < "$_ccc_src" > "$_ccc_dst" 2>/dev/null; then
+        [ -z "$(tail -c 1 "$_ccc_dst" 2>/dev/null)" ] && return 0
+        { printf '\n' >> "$_ccc_dst"; } 2>/dev/null && return 0
     fi
-    if ! awk '{ print }' "$_ccc_raw" > "$_ccc_dst" 2>/dev/null; then
-        rm -f "$_ccc_raw" "$_ccc_dst" 2>/dev/null
-        return 1
-    fi
-    rm -f "$_ccc_raw" 2>/dev/null
-    return 0
+    rm -f "$_ccc_dst" 2>/dev/null
+    return 1
+}
+
+# _filter_to_file <dst> <command...>: writes the command's output to <dst> and
+# fails when either side fails. cat does the writing because BusyBox awk returns 0
+# on a full disk; fd 3 carries the filter's own failure past the pipe.
+_filter_to_file() {
+    _ftf_dst="$1"
+    shift
+    _ftf_err="$({ { "$@" || echo 1 >&3; } | cat > "$_ftf_dst" || echo 1 >&3; } 3>&1 2>/dev/null)"
+    [ -z "$_ftf_err" ]
 }
 
 # Returns 0 when the file has no embedded NUL bytes.
@@ -230,6 +235,65 @@ _pk_users_for_pkg() {
     fi
 }
 
+# Exact key comparison, not a regex: keys hold package names full of dots.
+stock_conf_has() {
+    [ -f "$1" ] && awk -F= -v key="$2" '
+        $1 == key { found = 1; exit } END { exit found ? 0 : 1 }
+    ' "$1" 2>/dev/null
+}
+
+# Records "<key>=<value>" in the stock backup. The first value stays: later calls
+# would only see what the module itself has written.
+stock_conf_add_once() {
+    _sca_conf="$1"
+    stock_conf_has "$_sca_conf" "$2" && return 0
+    acquire_file_lock "${_sca_conf}.lock" 30 || return 1
+    if stock_conf_has "$_sca_conf" "$2"; then
+        release_file_lock "${_sca_conf}.lock"
+        return 0
+    fi
+    _resolve_self_pid
+    _sca_tmp="${_sca_conf}.tmp.${_SELF_PID}"
+    rm -f "$_sca_tmp" 2>/dev/null
+    _sca_rc=0
+    if [ -f "$_sca_conf" ]; then
+        _clean_copy_conf_to_tmp "$_sca_conf" "$_sca_tmp" || _sca_rc=1
+    fi
+    if [ "$_sca_rc" -eq 0 ] && { printf '%s=%s\n' "$2" "$3" >> "$_sca_tmp"; } 2>/dev/null; then
+        chmod 0600 "$_sca_tmp" 2>/dev/null || true
+        _aot_sync "$_sca_tmp"
+        mv -f "$_sca_tmp" "$_sca_conf" 2>/dev/null || _sca_rc=1
+        _aot_sync "$(dirname "$_sca_conf")"
+    else
+        _sca_rc=1
+    fi
+    rm -f "$_sca_tmp" 2>/dev/null
+    release_file_lock "${_sca_conf}.lock"
+    return "$_sca_rc"
+}
+
+# Drops the record with key $2 from the stock backup, or every record whose key
+# starts with $2 when $3 is "prefix". The backup stays as it is on any error.
+stock_conf_drop() {
+    _scd_conf="$1"
+    acquire_file_lock "${_scd_conf}.lock" 30 || return 1
+    _resolve_self_pid
+    _scd_tmp="${_scd_conf}.tmp.${_SELF_PID}"
+    _scd_rc=1
+    if _clean_copy_conf_to_tmp "$_scd_conf" "${_scd_tmp}.clean" && \
+       _filter_to_file "$_scd_tmp" awk -F= -v key="$2" -v how="${3:-}" '
+           $1 == key || (how == "prefix" && index($1, key) == 1) { next } { print }
+       ' "${_scd_tmp}.clean"; then
+        chmod 0600 "$_scd_tmp" 2>/dev/null || true
+        _aot_sync "$_scd_tmp"
+        mv -f "$_scd_tmp" "$_scd_conf" 2>/dev/null && _scd_rc=0
+        _aot_sync "$(dirname "$_scd_conf")"
+    fi
+    rm -f "$_scd_tmp" "${_scd_tmp}.clean" 2>/dev/null
+    release_file_lock "${_scd_conf}.lock"
+    return "$_scd_rc"
+}
+
 # Returns 0 if stock_settings.conf already contains every required PowerKeeper key.
 _pk_backup_is_complete() {
     _pbc_conf="$1"
@@ -337,22 +401,22 @@ ensure_powerkeeper_backup() {
 
     _resolve_self_pid
     _pk_tmp="${_pk_target_conf}.tmp.${_SELF_PID}"
-    rm -f "$_pk_tmp" "${_pk_tmp}.raw" 2>/dev/null
+    rm -f "$_pk_tmp" 2>/dev/null
     if [ -f "$_pk_target_conf" ]; then
         if ! _clean_copy_conf_to_tmp "$_pk_target_conf" "$_pk_tmp"; then
-            rm -f "$_pk_tmp" "${_pk_tmp}.raw" 2>/dev/null
+            rm -f "$_pk_tmp" 2>/dev/null
             release_file_lock "$_pk_lock"
             return 1
         fi
     else
-        if ! { : > "$_pk_tmp"; } 2>/dev/null; then
+        if ! { true > "$_pk_tmp"; } 2>/dev/null; then
             release_file_lock "$_pk_lock"
             return 1
         fi
     fi
 
     if ! backup_powerkeeper_state "$_pk_tmp"; then
-        rm -f "$_pk_tmp" "${_pk_tmp}.raw" 2>/dev/null
+        rm -f "$_pk_tmp" 2>/dev/null
         release_file_lock "$_pk_lock"
         return 1
     fi
@@ -393,7 +457,7 @@ disarm_powerkeeper_gms() {
       --where "name='gms_control'" 2>&1) || _dpk_probe_rc=$?
     _dpk_has_gms=""
     if content_op_ok "$_dpk_probe_rc" "$_dpk_probe_out"; then
-        _dpk_has_gms=$(printf '%s\n' "$_dpk_probe_out" | LC_ALL=C grep -io 'value=' | head -n1)
+        _dpk_has_gms=$(printf '%s\n' "$_dpk_probe_out" | LC_ALL=C grep -io 'value=[a-z0-9]*' | head -n1 | LC_ALL=C tr '[:upper:]' '[:lower:]')
     fi
     if [ "${ROM_REGION:-}" != "cn" ] && [ -z "$_dpk_has_gms" ]; then
         return 0
@@ -407,26 +471,31 @@ disarm_powerkeeper_gms() {
         return 1
     fi
 
+    # Only what differs is written: each `content` command is a Java process of
+    # its own (about a second of CPU), and three passes run on every boot.
     _dpk_status=0
-    _dpk_rc=0
-    _dpk_out=$(content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
-      --method PUT_misc --arg gms_control --extra value:s:false 2>&1) || _dpk_rc=$?
-    content_op_ok "$_dpk_rc" "$_dpk_out" 'Result:' || _dpk_status=1
+    if [ "$_dpk_has_gms" != "value=false" ]; then
+        _dpk_rc=0
+        _dpk_out=$(content call --uri content://com.miui.powerkeeper.configure/SimpleSettings/misc \
+          --method PUT_misc --arg gms_control --extra value:s:false 2>&1) || _dpk_rc=$?
+        content_op_ok "$_dpk_rc" "$_dpk_out" 'Result:' || _dpk_status=1
+    fi
 
+    _dpk_q_rc=0
+    _dpk_rows=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
+      --where "pkgName='com.google.android.gms' OR pkgName='com.android.vending'" 2>&1) || _dpk_q_rc=$?
     # GMS needs noRestrict for uninterrupted FCM socket; Play Store uses miuiAuto
     # to avoid background connection loops on China networks.
-    for _dpk_pair in "com.google.android.gms:noRestrict" "com.android.vending:miuiAuto"; do
+    _dpk_pairs="com.google.android.gms:noRestrict com.android.vending:miuiAuto"
+    content_op_ok "$_dpk_q_rc" "$_dpk_rows" '(Row:|No result found)' || { _dpk_status=1; _dpk_pairs=""; }
+    for _dpk_pair in $_dpk_pairs; do
         _dpk_pkg="${_dpk_pair%%:*}"
         _dpk_bg="${_dpk_pair#*:}"
         for _dpk_uid in $(_pk_users_for_pkg "$_dpk_pkg"); do
-            _dpk_q_rc=0
-            _dpk_row=$(content query --uri content://com.miui.powerkeeper.configure/userTable \
-              --where "pkgName='${_dpk_pkg}' AND userId=${_dpk_uid}" 2>&1) || _dpk_q_rc=$?
-            if ! content_op_ok "$_dpk_q_rc" "$_dpk_row" '(Row:|No result found)'; then
-                _dpk_status=1
-                continue
-            fi
-            if printf '%s\n' "$_dpk_row" | grep -Fq "pkgName=${_dpk_pkg}"; then
+            _dpk_row=$(printf '%s\n' "$_dpk_rows" | tr -d '\r' | sed 's/$/,/' |
+                grep -F " pkgName=${_dpk_pkg}," | grep -F " userId=${_dpk_uid},")
+            if [ -n "$_dpk_row" ]; then
+                printf '%s\n' "$_dpk_row" | grep -Fvq " bgControl=${_dpk_bg}," || continue
                 _dpk_u_rc=0
                 _dpk_u_out=$(content update --uri content://com.miui.powerkeeper.configure/userTable \
                   --bind "bgControl:s:${_dpk_bg}" --where "pkgName='${_dpk_pkg}' AND userId=${_dpk_uid}" 2>&1) || _dpk_u_rc=$?
@@ -552,7 +621,7 @@ restore_powerkeeper_state() {
 FSI_APPOPS="USE_FULL_SCREEN_INTENT 10020 10021"
 
 # Resolve the current mode of one AppOps operation for one package. Prints one of
-# allow|ignore|deny|foreground|default, or "unknown" when the op cannot be read -
+# allow|ignore|deny|foreground|default|ask, or "unknown" when the op cannot be read -
 # callers treat "unknown" as "restore to default" rather than guessing a mode.
 # Classify one "<something>: <mode>" line from `cmd appops get` output. Prints
 # the mode, or nothing when the line carries none - an empty result is what the
@@ -563,6 +632,7 @@ appop_line_mode() {
         *": ignore"*)     echo "ignore" ;;
         *": deny"*)       echo "deny" ;;
         *": foreground"*) echo "foreground" ;;
+        *": ask"*)        echo "ask" ;;
         *": default"*)    echo "default" ;;
         *)                echo "" ;;
     esac
@@ -680,7 +750,7 @@ saved_fsi_appop_mode() {
         ' "$_sf_conf" 2>/dev/null | tr -d '\r')
     fi
     case "$_sf_mode" in
-        allow|ignore|deny|foreground|default) echo "$_sf_mode" ;;
+        allow|ignore|deny|foreground|default|ask) echo "$_sf_mode" ;;
         *) echo "default" ;;
     esac
 }
@@ -723,17 +793,17 @@ backup_fsi_appops() {
     acquire_file_lock "$_bf_lock" 30 || return 1
     _resolve_self_pid
     _bf_tmp="${_bf_conf}.tmp.${_SELF_PID}"
-    rm -f "$_bf_tmp" "${_bf_tmp}.raw" 2>/dev/null
+    rm -f "$_bf_tmp" 2>/dev/null
     _bf_had_nul=0
     if [ -f "$_bf_conf" ]; then
         _file_has_no_nul "$_bf_conf" || _bf_had_nul=1
         if ! _clean_copy_conf_to_tmp "$_bf_conf" "$_bf_tmp"; then
-            rm -f "$_bf_tmp" "${_bf_tmp}.raw" 2>/dev/null
+            rm -f "$_bf_tmp" 2>/dev/null
             release_file_lock "$_bf_lock"
             return 1
         fi
     else
-        if ! { : > "$_bf_tmp"; } 2>/dev/null; then
+        if ! { true > "$_bf_tmp"; } 2>/dev/null; then
             rm -f "$_bf_tmp" 2>/dev/null
             release_file_lock "$_bf_lock"
             return 1
@@ -747,12 +817,12 @@ backup_fsi_appops() {
             $1 == key { found = 1; exit } END { exit found ? 0 : 1 }
         ' "$_bf_tmp" 2>/dev/null && continue
         if ! _bf_mode=$(read_appop_mode "$_bf_key_pkg" "$_bf_op"); then
-            rm -f "$_bf_tmp" "${_bf_tmp}.raw" 2>/dev/null
+            rm -f "$_bf_tmp" 2>/dev/null
             release_file_lock "$_bf_lock"
             return 1
         fi
         if ! printf 'fsi_appop:%s:%s=%s\n' "$_bf_key_pkg" "$_bf_op" "$_bf_mode" >> "$_bf_tmp" 2>/dev/null; then
-            rm -f "$_bf_tmp" "${_bf_tmp}.raw" 2>/dev/null
+            rm -f "$_bf_tmp" 2>/dev/null
             release_file_lock "$_bf_lock"
             return 1
         fi
@@ -760,7 +830,7 @@ backup_fsi_appops() {
     done
 
     if [ "$_bf_changed" -eq 0 ] && [ "$_bf_had_nul" -eq 0 ] && [ -f "$_bf_conf" ]; then
-        rm -f "$_bf_tmp" "${_bf_tmp}.raw" 2>/dev/null
+        rm -f "$_bf_tmp" 2>/dev/null
         release_file_lock "$_bf_lock"
         return 0
     fi
@@ -787,35 +857,7 @@ forget_fsi_appops() {
         return 1
     fi
     [ -f "$_ff_conf" ] || return 0
-    _ff_lock="${_ff_conf}.lock"
-    acquire_file_lock "$_ff_lock" 30 || return 1
-
-    _resolve_self_pid
-    _ff_tmp="${_ff_conf}.tmp.${_SELF_PID}"
-    _ff_clean="${_ff_tmp}.clean"
-    _ff_rc=0
-    # Drop this package's records by exact key prefix without a POSIX pipeline
-    # so tr read failures never mask errors and overwrite the backup with 0 bytes.
-    if [ -r "$_ff_conf" ] && \
-       tr -d '\000' < "$_ff_conf" > "$_ff_clean" 2>/dev/null && \
-       awk -F= -v pfx="fsi_appop:${_ff_pkg}:" '
-           index($1, pfx) == 1 { next } { print }
-       ' "$_ff_clean" > "$_ff_tmp" 2>/dev/null; then
-        chmod 0600 "$_ff_tmp" 2>/dev/null || true
-        _aot_sync "$_ff_tmp"
-        if mv -f "$_ff_tmp" "$_ff_conf" 2>/dev/null; then
-            _aot_sync "$(dirname "$_ff_conf")"
-        else
-            rm -f "$_ff_tmp" 2>/dev/null
-            _ff_rc=1
-        fi
-    else
-        rm -f "$_ff_tmp" 2>/dev/null
-        _ff_rc=1
-    fi
-    rm -f "$_ff_clean" 2>/dev/null
-    release_file_lock "$_ff_lock"
-    return "$_ff_rc"
+    stock_conf_drop "$_ff_conf" "fsi_appop:${_ff_pkg}:" prefix
 }
 
 # Grant the FSI ops, recording what they were beforehand.
@@ -958,57 +1000,12 @@ backup_unfold_user_fold() {
     _buf_conf="$1"
     [ -n "$_buf_conf" ] || return 1
     command -v settings >/dev/null 2>&1 || return 1
-    _buf_lock="${_buf_conf}.lock"
-    acquire_file_lock "$_buf_lock" 30 || return 1
-
-    if [ -f "$_buf_conf" ] && grep -q '^unfold_user_fold=' "$_buf_conf" 2>/dev/null; then
-        release_file_lock "$_buf_lock"
-        return 0
-    fi
-
     _buf_rc=0
     _buf_val=$(settings get global user_fold 2>/dev/null) || _buf_rc=$?
-    if [ "$_buf_rc" -ne 0 ]; then
-        release_file_lock "$_buf_lock"
-        return 1
-    fi
+    [ "$_buf_rc" -eq 0 ] || return 1
     _buf_val=$(printf '%s' "$_buf_val" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    if [ -z "$_buf_val" ] || [ "$_buf_val" = "null" ] || [ "$_buf_val" = "NULL" ]; then
-        _buf_val="NULL"
-    fi
-
-    _resolve_self_pid
-    _buf_tmp="${_buf_conf}.tmp.${_SELF_PID}"
-    rm -f "$_buf_tmp" "${_buf_tmp}.raw" 2>/dev/null
-    if [ -f "$_buf_conf" ]; then
-        if ! _clean_copy_conf_to_tmp "$_buf_conf" "$_buf_tmp"; then
-            rm -f "$_buf_tmp" "${_buf_tmp}.raw" 2>/dev/null
-            release_file_lock "$_buf_lock"
-            return 1
-        fi
-    else
-        if ! { : > "$_buf_tmp"; } 2>/dev/null; then
-            release_file_lock "$_buf_lock"
-            return 1
-        fi
-    fi
-
-    if ! printf 'unfold_user_fold=%s\n' "$_buf_val" >> "$_buf_tmp" 2>/dev/null; then
-        rm -f "$_buf_tmp" 2>/dev/null
-        release_file_lock "$_buf_lock"
-        return 1
-    fi
-    chmod 0600 "$_buf_tmp" 2>/dev/null || true
-    _aot_sync "$_buf_tmp"
-    _buf_mv_rc=0
-    mv -f "$_buf_tmp" "$_buf_conf" 2>/dev/null || _buf_mv_rc=1
-    if [ "$_buf_mv_rc" -eq 0 ]; then
-        _aot_sync "$(dirname "$_buf_conf")"
-    else
-        rm -f "$_buf_tmp" 2>/dev/null
-    fi
-    release_file_lock "$_buf_lock"
-    return "$_buf_mv_rc"
+    case "$_buf_val" in ""|null) _buf_val="NULL" ;; esac
+    stock_conf_add_once "$_buf_conf" unfold_user_fold "$_buf_val"
 }
 
 restore_unfold_user_fold() {
@@ -1030,29 +1027,7 @@ restore_unfold_user_fold() {
     # (or uninstall restore-on-boot) can still put the stock value back.
     [ "$_ruf_ok" -eq 1 ] || return 1
 
-    if [ "$_ruf_keep" != "keep" ]; then
-        _ruf_lock="${_ruf_conf}.lock"
-        if acquire_file_lock "$_ruf_lock" 30; then
-            _resolve_self_pid
-            _ruf_tmp="${_ruf_conf}.tmp.${_SELF_PID}"
-            _ruf_clean="${_ruf_tmp}.clean"
-            if [ -r "$_ruf_conf" ] && \
-               tr -d '\000' < "$_ruf_conf" > "$_ruf_clean" 2>/dev/null && \
-               awk -F= '$1 == "unfold_user_fold" { next } { print }' "$_ruf_clean" > "$_ruf_tmp" 2>/dev/null; then
-                chmod 0600 "$_ruf_tmp" 2>/dev/null || true
-                _aot_sync "$_ruf_tmp"
-                if mv -f "$_ruf_tmp" "$_ruf_conf" 2>/dev/null; then
-                    _aot_sync "$(dirname "$_ruf_conf")"
-                else
-                    rm -f "$_ruf_tmp" 2>/dev/null
-                fi
-            else
-                rm -f "$_ruf_tmp" 2>/dev/null
-            fi
-            rm -f "$_ruf_clean" 2>/dev/null
-            release_file_lock "$_ruf_lock"
-        fi
-    fi
+    [ "$_ruf_keep" = "keep" ] || stock_conf_drop "$_ruf_conf" unfold_user_fold
     return 0
 }
 
@@ -1060,60 +1035,9 @@ backup_unfold_pkg_importance() {
     _bup_conf="$1"
     _bup_pkg="$2"
     [ -n "$_bup_conf" ] && is_valid_pkg_name "$_bup_pkg" || return 1
-    _bup_lock="${_bup_conf}.lock"
-    acquire_file_lock "$_bup_lock" 30 || return 1
-
-    if [ -f "$_bup_conf" ] && awk -F= -v key="unfold_imp:${_bup_pkg}" '
-        $1 == key { found = 1; exit } END { exit found ? 0 : 1 }
-    ' "$_bup_conf" 2>/dev/null; then
-        release_file_lock "$_bup_lock"
-        return 0
-    fi
-
-    if ! _bup_val=$(read_pkg_fold_importance "$_bup_pkg"); then
-        release_file_lock "$_bup_lock"
-        return 1
-    fi
-    case "$_bup_val" in
-        -1|0|1) ;;
-        *)
-            release_file_lock "$_bup_lock"
-            return 1
-            ;;
-    esac
-
-    _resolve_self_pid
-    _bup_tmp="${_bup_conf}.tmp.${_SELF_PID}"
-    rm -f "$_bup_tmp" "${_bup_tmp}.raw" 2>/dev/null
-    if [ -f "$_bup_conf" ]; then
-        if ! _clean_copy_conf_to_tmp "$_bup_conf" "$_bup_tmp"; then
-            rm -f "$_bup_tmp" "${_bup_tmp}.raw" 2>/dev/null
-            release_file_lock "$_bup_lock"
-            return 1
-        fi
-    else
-        if ! { : > "$_bup_tmp"; } 2>/dev/null; then
-            release_file_lock "$_bup_lock"
-            return 1
-        fi
-    fi
-
-    if ! printf 'unfold_imp:%s=%s\n' "$_bup_pkg" "$_bup_val" >> "$_bup_tmp" 2>/dev/null; then
-        rm -f "$_bup_tmp" 2>/dev/null
-        release_file_lock "$_bup_lock"
-        return 1
-    fi
-    chmod 0600 "$_bup_tmp" 2>/dev/null || true
-    _aot_sync "$_bup_tmp"
-    _bup_mv_rc=0
-    mv -f "$_bup_tmp" "$_bup_conf" 2>/dev/null || _bup_mv_rc=1
-    if [ "$_bup_mv_rc" -eq 0 ]; then
-        _aot_sync "$(dirname "$_bup_conf")"
-    else
-        rm -f "$_bup_tmp" 2>/dev/null
-    fi
-    release_file_lock "$_bup_lock"
-    return "$_bup_mv_rc"
+    stock_conf_has "$_bup_conf" "unfold_imp:${_bup_pkg}" && return 0
+    _bup_val=$(read_pkg_fold_importance "$_bup_pkg") || return 1
+    stock_conf_add_once "$_bup_conf" "unfold_imp:${_bup_pkg}" "$_bup_val"
 }
 
 restore_unfold_pkg_importance() {
@@ -1140,29 +1064,7 @@ restore_unfold_pkg_importance() {
     fi
 
     if [ "$_rup_keep" != "keep" ] && [ -n "$_rup_conf" ] && [ -f "$_rup_conf" ]; then
-        _rup_lock="${_rup_conf}.lock"
-        if acquire_file_lock "$_rup_lock" 30; then
-            _resolve_self_pid
-            _rup_tmp="${_rup_conf}.tmp.${_SELF_PID}"
-            _rup_clean="${_rup_tmp}.clean"
-            if [ -r "$_rup_conf" ] && \
-               tr -d '\000' < "$_rup_conf" > "$_rup_clean" 2>/dev/null && \
-               awk -F= -v key="unfold_imp:${_rup_pkg}" '
-                   $1 == key { next } { print }
-               ' "$_rup_clean" > "$_rup_tmp" 2>/dev/null; then
-                chmod 0600 "$_rup_tmp" 2>/dev/null || true
-                _aot_sync "$_rup_tmp"
-                if mv -f "$_rup_tmp" "$_rup_conf" 2>/dev/null; then
-                    _aot_sync "$(dirname "$_rup_conf")"
-                else
-                    rm -f "$_rup_tmp" 2>/dev/null
-                fi
-            else
-                rm -f "$_rup_tmp" 2>/dev/null
-            fi
-            rm -f "$_rup_clean" 2>/dev/null
-            release_file_lock "$_rup_lock"
-        fi
+        stock_conf_drop "$_rup_conf" "unfold_imp:${_rup_pkg}"
     fi
     return 0
 }
@@ -1893,9 +1795,11 @@ resolve_isa() {
 # at install time with --compiler-filter=verify --abort-on-hard-verifier-error, where the
 # answer is still useful: the install can simply refuse.
 #
-# Unresolved references to classes outside the jar are soft failures and do not abort,
-# so no class-loader context is needed here; type confusion of the kind a mis-resolved
-# parameter register produces is a hard failure, which is exactly what we want to catch.
+# Type confusion of the kind a mis-resolved parameter register produces is a hard failure,
+# which is exactly what we want to catch - but only when ART can resolve the types: an
+# unresolved class is a soft failure and passes. miui-services.jar works on types that live
+# in services.jar (Alarm, BroadcastRecord, ProcessRecord, NotificationRecord), so it is
+# verified with the patched services.jar as its class-loader context.
 #
 # Returns 0 when both jars verify, 2 when the device has no dex2oat at all - nothing can
 # be asserted there, and the install proceeds as it did before this check existed - and 1
@@ -1971,13 +1875,20 @@ verify_patched_jars() {
             --oat-file="$_vp_tmp/check_${_vp_idx}.oat" \
             --compiler-filter=verify \
             --abort-on-hard-verifier-error \
+            --runtime-arg -Xuse-stderr-logger \
             --runtime-arg -Xmx512m
+        if [ "$_vp_idx" = 2 ]; then
+            _vp_clc="$_vp_s1"
+            [ -f /system/framework/com.android.location.provider.jar ] &&
+                _vp_clc="/system/framework/com.android.location.provider.jar:$_vp_clc"
+            set -- "$@" --class-loader-context="PCL[$_vp_clc]"
+        fi
         [ -n "$_vp_variant" ] && set -- "$@" --instruction-set-variant="$_vp_variant"
         [ -n "$_vp_features" ] && set -- "$@" --instruction-set-features="$_vp_features"
 
         _vp_is_verifier_reject() {
             LC_ALL=C grep -viE '(--compiler-filter=verify|--abort-on-hard-verifier-error|--oat-file=)' "$1" 2>/dev/null \
-                | LC_ALL=C grep -qiE '(hard[[:space:]_-]+verif|verification[[:space:]]+failed|verifier[[:space:]]+(error|reject|fail)|rejected[[:space:]]+class|bad[[:space:]]+class|failed[[:space:]]+to[[:space:]]+verify|verifyerror)'
+                | LC_ALL=C grep -qiE '(hard[[:space:]_-]+verif|verification[[:space:]]+(failed|error)|verifier[[:space:]]+(error|reject|fail)|rejected[[:space:]]+class|bad[[:space:]]+class|failed[[:space:]]+to[[:space:]]+verify|verifyerror)'
         }
 
         _vp_ok=0
@@ -2002,7 +1913,8 @@ verify_patched_jars() {
 
         if [ "$_vp_ok" -ne 1 ]; then
             VERIFY_FAILED_JAR="$_vp_dst"
-            VERIFY_FAILED_REASON="$(LC_ALL=C grep -viE '(--compiler-filter=verify|--abort-on-hard-verifier-error|--oat-file=)' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null \
+            # "Verification of <method> took <n>ms" is only a notice about a slow device.
+            VERIFY_FAILED_REASON="$(LC_ALL=C grep -viE '(--compiler-filter=verify|--abort-on-hard-verifier-error|--oat-file=|verification of .* took )' "$_vp_tmp/log_${_vp_idx}" 2>/dev/null \
                 | LC_ALL=C grep -m1 -iE 'hard|verif|reject|failure|cannot|error' 2>/dev/null)"
             [ -z "$VERIFY_FAILED_REASON" ] && VERIFY_FAILED_REASON="$(tail -n 1 "$_vp_tmp/log_${_vp_idx}" 2>/dev/null)"
             return 1
@@ -2023,6 +1935,7 @@ DALVIK_CACHE_ROOT="${DALVIK_CACHE_ROOT:-/data/dalvik-cache}"
 SYSTEM_OAT_ROOT_PREFIX="${SYSTEM_OAT_ROOT_PREFIX:-}"
 AOT_CACHE_MANIFEST=".manifest"
 AOT_SYS_MAP=".sysmap"
+AOT_MIN_FREE_KB="${AOT_MIN_FREE_KB:-307200}"
 
 # Maps a live framework/APEX JAR path to its system-trusted OAT base path (without
 # .odex/.vdex/.art suffix), matching ART's LocationIsTrusted() and SELinux
@@ -2151,7 +2064,7 @@ archive_aot_cache() {
     [ "$AOT_ARCHIVE_EXPECTED" -gt 0 ] || return 1
     rm -rf "$_ac_root/$_ac_isa".tmp.* 2>/dev/null
     mkdir -p "$_ac_tmp" 2>/dev/null || return 1
-    : > "$_ac_tmp/$AOT_CACHE_MANIFEST.part" 2>/dev/null || { rm -rf "$_ac_tmp"; return 1; }
+    true > "$_ac_tmp/$AOT_CACHE_MANIFEST.part" 2>/dev/null || { rm -rf "$_ac_tmp"; return 1; }
     for _ac_f in "$@"; do
         [ -s "$_ac_f" ] || continue
         _ac_name="${_ac_f##*/}"
@@ -2292,6 +2205,9 @@ restore_aot_cache() {
             "$_rc_chcon" u:object_r:dalvikcache_data_file:s0 "$_rc_tgt" 2>/dev/null || true
             continue
         fi
+        # With "force" the target belongs to the previous build: drop it first, so a
+        # full disk leaves a missing artifact (ART falls back to JIT), never a mix.
+        [ "$_rc_force" = "force" ] && rm -f "$_rc_tgt" 2>/dev/null
         # Always copy atomically with fsync before rename (separate inode, never hardlink).
         if cp -f "$_rc_src" "$_rc_tgt.tmp.$$" 2>/dev/null && [ -s "$_rc_tgt.tmp.$$" ]; then
             chmod 0644 "$_rc_tgt.tmp.$$" 2>/dev/null || true
@@ -2316,6 +2232,36 @@ restore_aot_cache() {
     fi
     echo "$_rc_n"
     return 0
+}
+
+# Prints how many of services.jar and miui-services.jar system_server runs as
+# compiled code (0-2), or nothing when its maps cannot be read.
+# Strictly require executable mapping ($2 ~ /x/, i.e. r-xp), read pathname
+# from $6 (ignoring trailing "(deleted)"), and anchor on @ or / so unrelated
+# apex jars like service-adservices.jar never match.
+system_server_aot_count() {
+    _sac_maps="${DIAG_SS_MAPS:-}"
+    if [ -z "$_sac_maps" ]; then
+        _sac_pid="$(pidof system_server 2>/dev/null || true)"
+        _sac_pid="${_sac_pid%% *}"
+        [ -n "$_sac_pid" ] && _sac_maps="/proc/$_sac_pid/maps"
+    fi
+    [ -n "$_sac_maps" ] && [ -r "$_sac_maps" ] || return 0
+    awk '
+        $2 ~ /x/ && NF >= 6 {
+            path = $6
+            if (path ~ /(@|\/)miui-services\.jar@classes\.(dex|odex|oat)$/ || path ~ /\/miui-services\.(odex|oat)$/) {
+                seen["miui-services"] = 1
+            } else if (path ~ /(@|\/)services\.jar@classes\.(dex|odex|oat)$/ || path ~ /\/services\.(odex|oat)$/) {
+                seen["services"] = 1
+            }
+        }
+        END {
+            c = 0
+            for (k in seen) c++
+            print c
+        }
+    ' "$_sac_maps" 2>/dev/null | tr -cd '0-9'
 }
 
 # forget_aot_cache <cache_dir> <isa>
@@ -2441,11 +2387,11 @@ stage_system_aot_overlay() {
         [ -n "$_so_row" ] || continue
         # Pure POSIX slicing avoids here-doc temp files under Android mksh.
         _so_rest="$_so_row"
-        _so_on="${_so_rest%%|*}"; _so_rest="${_so_rest#*|}"
-        _so_ot="${_so_rest%%|*}"; _so_rest="${_so_rest#*|}"
-        _so_vn="${_so_rest%%|*}"; _so_rest="${_so_rest#*|}"
-        _so_vt="${_so_rest%%|*}"; _so_rest="${_so_rest#*|}"
-        _so_an="${_so_rest%%|*}"; _so_at="${_so_rest#*|}"
+        _so_on="${_so_rest%%\|*}"; _so_rest="${_so_rest#*\|}"
+        _so_ot="${_so_rest%%\|*}"; _so_rest="${_so_rest#*\|}"
+        _so_vn="${_so_rest%%\|*}"; _so_rest="${_so_rest#*\|}"
+        _so_vt="${_so_rest%%\|*}"; _so_rest="${_so_rest#*\|}"
+        _so_an="${_so_rest%%\|*}"; _so_at="${_so_rest#*\|}"
 
         # Half-pair protection: both .odex and .vdex must exist and be non-empty
         [ -s "$_so_cdir/$_so_on" ] && [ -s "$_so_cdir/$_so_vn" ] || continue
@@ -2536,7 +2482,8 @@ $_so_moddir/product"
 # in a temporary staging directory under cache_dir and archived without
 # touching live /data/dalvik-cache; post-fs-data.sh deploys them on next boot.
 # Returns 0 when the compile itself succeeded; AOT_ARCHIVE_WARNING is non-empty
-# if a live archive is incomplete; AOT_COMPILE_ERROR holds the last error on failure.
+# if a live archive is incomplete; AOT_COMPILE_ERROR holds the last error on failure
+# (return 3: not tried because of low storage).
 compile_aot_cache() {
     _staged_services="$1"
     _target_services="$2"
@@ -2605,6 +2552,15 @@ compile_aot_cache() {
             AOT_COMPILE_ERROR="archive-only mode requires cache_dir"
             export AOT_COMPILE_ERROR
             return 1
+        fi
+        # The compiled files take about 175 MB. Without room for them the module
+        # runs uncompiled instead of filling the storage; repatch.sh aot builds
+        # them on a later boot.
+        _aot_free_kb="$(df -Pk "${_cache_dir%/*}" 2>/dev/null | awk 'NR>1 {print $(NF-2)}' | tail -n 1 | tr -cd '0-9')"
+        if [ -n "$_aot_free_kb" ] && [ "$_aot_free_kb" -lt "$AOT_MIN_FREE_KB" ]; then
+            AOT_COMPILE_ERROR="low storage: $((_aot_free_kb / 1024)) MB free, $((AOT_MIN_FREE_KB / 1024)) MB needed"
+            export AOT_COMPILE_ERROR
+            return 3
         fi
         _out_dir="$_cache_dir/.build.$$"
         rm -rf "$_out_dir" 2>/dev/null
@@ -3266,6 +3222,12 @@ execute_patcher_engine() {
         _epe_zyg="${_epe_zyg%% *}"
         [ -n "$_epe_zyg" ] && [ -r "/proc/$_epe_zyg/environ" ] && _epe_bcp="$(cat "/proc/$_epe_zyg/environ" 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
         [ -z "$_epe_bcp" ] && [ -r /proc/1/environ ] && _epe_bcp="$(cat /proc/1/environ 2>/dev/null | tr '\0' '\n' | grep '^BOOTCLASSPATH=' | cut -d= -f2-)"
+        # ART looks up its boot image by this one; without it the patcher runs
+        # without any precompiled framework code.
+        if [ -z "${DEX2OATBOOTCLASSPATH:-}" ]; then
+            _epe_d2o="$(cat "/proc/${_epe_zyg:-1}/environ" 2>/dev/null | tr '\0' '\n' | grep '^DEX2OATBOOTCLASSPATH=' | cut -d= -f2-)"
+            [ -n "$_epe_d2o" ] && export DEX2OATBOOTCLASSPATH="$_epe_d2o"
+        fi
     fi
 
     # 1. Prefer dalvikvm
@@ -3401,6 +3363,8 @@ notif_scan() {
     else
         dumpsys package "${_ns_only:-packages}" > "$_ns_dump" 2>/dev/null || _ns_ds_rc=$?
     fi
+    # dumpsys gives up by itself after 10s: partial output, a notice at the end, rc 0.
+    tail -n 4 "$_ns_dump" 2>/dev/null | grep -q 'DUMP TIMEOUT' && _ns_ds_rc=1
     if [ "$_ns_ds_rc" -ne 0 ]; then
         rm -f "$_ns_list" "$_ns_dump" 2>/dev/null
         return 1
@@ -3449,7 +3413,7 @@ notif_scan_all() {
     fi
     [ -z "$_nsa_list" ] && _nsa_list="${TMPDIR:-/data/local/tmp}/xnf_pkgs_all.$$.$(date +%s 2>/dev/null || echo 0)"
     [ -z "$_nsa_dump" ] && _nsa_dump="${TMPDIR:-/data/local/tmp}/xnf_pkgs_all_dump.$$.$(date +%s 2>/dev/null || echo 0)"
-    : > "$_nsa_list" 2>/dev/null || { rm -f "$_nsa_list" "$_nsa_dump" 2>/dev/null; return 1; }
+    true > "$_nsa_list" 2>/dev/null || { rm -f "$_nsa_list" "$_nsa_dump" 2>/dev/null; return 1; }
     _nsa_pm_ok=0
     for _nsa_u in $(list_active_users); do
         case "$_nsa_u" in ""|*[!0-9]*) continue ;; esac
@@ -3481,6 +3445,7 @@ notif_scan_all() {
     else
         dumpsys package packages > "$_nsa_dump" 2>/dev/null || _nsa_ds_rc=$?
     fi
+    tail -n 4 "$_nsa_dump" 2>/dev/null | grep -q 'DUMP TIMEOUT' && _nsa_ds_rc=1
     if [ "$_nsa_ds_rc" -ne 0 ]; then
         rm -f "$_nsa_list" "$_nsa_dump" 2>/dev/null
         return 1
@@ -3617,42 +3582,14 @@ collect_diagnostics() {
     _cd_conflicts="$(framework_jar_conflicts 2>/dev/null | tr -d '\r\n' || true)"
 
     # 3. ART AOT speed vs JIT status from system_server /proc/<pid>/maps
-    # Strictly require executable mapping ($2 ~ /x/, i.e. r-xp), read pathname
-    # from $6 (ignoring trailing "(deleted)"), and anchor on @ or / so unrelated
-    # apex jars like service-adservices.jar never match.
     _cd_aot_status="unknown"
-    _cd_aot_count=0
-    _cd_maps="${DIAG_SS_MAPS:-}"
-    if [ -z "$_cd_maps" ]; then
-        _cd_sspid="$(pidof system_server 2>/dev/null || true)"
-        _cd_sspid="${_cd_sspid%% *}"
-        [ -n "$_cd_sspid" ] && _cd_maps="/proc/$_cd_sspid/maps"
-    fi
-    if [ -n "$_cd_maps" ] && [ -r "$_cd_maps" ]; then
-        _cd_aot_count=$(awk '
-            $2 ~ /x/ && NF >= 6 {
-                path = $6
-                if (path ~ /(@|\/)miui-services\.jar@classes\.(dex|odex|oat)$/ || path ~ /\/miui-services\.(odex|oat)$/) {
-                    seen["miui-services"] = 1
-                } else if (path ~ /(@|\/)services\.jar@classes\.(dex|odex|oat)$/ || path ~ /\/services\.(odex|oat)$/) {
-                    seen["services"] = 1
-                }
-            }
-            END {
-                c = 0
-                for (k in seen) c++
-                print c
-            }
-        ' "$_cd_maps" 2>/dev/null | tr -cd '0-9' || true)
-        _cd_aot_count="${_cd_aot_count:-0}"
-        if [ "$_cd_aot_count" -ge 2 ]; then
-            _cd_aot_status="aot"
-        elif [ "$_cd_aot_count" -eq 1 ]; then
-            _cd_aot_status="partial"
-        else
-            _cd_aot_status="jit"
-        fi
-    fi
+    _cd_aot_count="$(system_server_aot_count)"
+    case "$_cd_aot_count" in
+        '') _cd_aot_count=0 ;;
+        0)  _cd_aot_status="jit" ;;
+        1)  _cd_aot_status="partial" ;;
+        *)  _cd_aot_status="aot" ;;
+    esac
 
     # 4. GMS Greezer freezer status (MUST run BEFORE dumpsys activity service
     #    GcmService so Binder DUMP_TRANSACTION never thaws frozen GMS first!)
@@ -3908,7 +3845,7 @@ ${_cd_su}"
                         for (i = 1; i <= n_uids; i++) {
                             u = uid_arr[i]
                             if (u == "") continue
-                            if (l ~ ("uid[=:[[:space:]]]+" u "([^0-9]|$)") || (sec != "" && match(l, "(^|[^0-9])" u "([^0-9]|$)"))) {
+                            if (l ~ ("uid[=:[:space:]]+" u "([^0-9]|$)") || (sec != "" && match(l, "(^|[^0-9])" u "([^0-9]|$)"))) {
                                 matched = 1
                                 break
                             }
@@ -3961,9 +3898,9 @@ ${_cd_su}"
     # 5. GMS MCS push socket connection state (runs AFTER Greezer checks so
     #    Binder DUMP_TRANSACTION cannot cause an observer-effect thaw).
     _cd_mcs="unknown"
-    _cd_gcm_dump="$(_cd_run_to 8 dumpsys activity service com.google.android.gms/.gcm.GcmService 2>/dev/null || true)"
+    _cd_gcm_dump="$(_cd_run_to 8 dumpsys activity service com.google.android.gms/.gcm.GcmService 2>/dev/null | LC_ALL=C grep -iE 'conn|\(nothing\)' || true)"
     if [ -z "$_cd_gcm_dump" ] || printf '%s\n' "$_cd_gcm_dump" | LC_ALL=C grep -Eq '^[[:space:]]*\(nothing\)[[:space:]]*$'; then
-        _cd_gcm_fb="$(_cd_run_to 8 dumpsys gcm 2>/dev/null || true)"
+        _cd_gcm_fb="$(_cd_run_to 8 dumpsys gcm 2>/dev/null | LC_ALL=C grep -iE 'conn|\(nothing\)' || true)"
         [ -n "$_cd_gcm_fb" ] && _cd_gcm_dump="$_cd_gcm_fb"
     fi
     if [ -n "$_cd_gcm_dump" ]; then
@@ -4199,10 +4136,10 @@ notif_update_description() {
     _nd_tmp="${_nd_prop}.tmp.${_SELF_PID}"
     _nd_clean="${_nd_tmp}.clean"
     # Passed through the environment: awk -v would turn backslashes into escapes.
-    if [ -r "$_nd_prop" ] && \
-       tr -d '\000' < "$_nd_prop" > "$_nd_clean" 2>/dev/null && \
-       XNF_DESC="$_nd_new" awk '/^description=/ && !done { print "description=" ENVIRON["XNF_DESC"]; done = 1; next } { print }' \
-           "$_nd_clean" > "$_nd_tmp" && [ -s "$_nd_tmp" ]; then
+    if _clean_copy_conf_to_tmp "$_nd_prop" "$_nd_clean" && \
+       _filter_to_file "$_nd_tmp" env XNF_DESC="$_nd_new" awk '
+           /^description=/ && !done { print "description=" ENVIRON["XNF_DESC"]; done = 1; next } { print }
+       ' "$_nd_clean" && [ -s "$_nd_tmp" ]; then
         chmod 0644 "$_nd_tmp" 2>/dev/null || true
         _aot_sync "$_nd_tmp"
         if mv -f "$_nd_tmp" "$_nd_prop" 2>/dev/null; then

@@ -35,9 +35,6 @@ public class PatchResult {
     public boolean v14_playsound_unthrottle = false;
     public String v14_note = "";
 
-    public boolean v17_running_compat = false;
-    public String v17_note = "";
-
     public boolean v18_fullscreen_intent = false;
     public String v18_note = "";
 

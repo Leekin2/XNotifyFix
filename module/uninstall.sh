@@ -70,18 +70,14 @@ _u_copy_clean_conf() {
     _ucc_dst="$2"
     [ -n "$_ucc_src" ] && [ -n "$_ucc_dst" ] || return 1
     [ -f "$_ucc_src" ] && [ -r "$_ucc_src" ] || return 1
-    _ucc_mid="${_ucc_dst}.tr"
-    rm -f "$_ucc_mid" "$_ucc_dst" 2>/dev/null || true
-    if ! tr -d '\000\r' < "$_ucc_src" > "$_ucc_mid" 2>/dev/null; then
-        rm -f "$_ucc_mid" 2>/dev/null || true
-        return 1
+    rm -f "$_ucc_dst" 2>/dev/null || true
+    # Not awk: the BusyBox one returns 0 on a full disk.
+    if tr -d '\000\r' < "$_ucc_src" > "$_ucc_dst" 2>/dev/null; then
+        [ -z "$(tail -c 1 "$_ucc_dst" 2>/dev/null)" ] && return 0
+        { printf '\n' >> "$_ucc_dst"; } 2>/dev/null && return 0
     fi
-    if ! awk '{ print }' "$_ucc_mid" > "$_ucc_dst" 2>/dev/null; then
-        rm -f "$_ucc_mid" "$_ucc_dst" 2>/dev/null || true
-        return 1
-    fi
-    rm -f "$_ucc_mid" 2>/dev/null || true
-    return 0
+    rm -f "$_ucc_dst" 2>/dev/null || true
+    return 1
 }
 
 # ==============================================================================
@@ -289,7 +285,7 @@ if [ "$_MODDIR_VALID" -eq 1 ] && [ -f "$MODDIR/stock_settings.conf" ]; then
     if _u_copy_clean_conf "$MODDIR/stock_settings.conf" "$_STOCK_CLEAN"; then
         _STOCK_SRC="$_STOCK_CLEAN"
     else
-        rm -f "$_STOCK_CLEAN" "${_STOCK_CLEAN}.tr" 2>/dev/null || true
+        rm -f "$_STOCK_CLEAN" 2>/dev/null || true
         _STOCK_CLEAN=""
         _STOCK_SRC="$MODDIR/stock_settings.conf"
     fi
@@ -366,14 +362,16 @@ if [ -s "/data/system/fcm_sound_backup.json" ] && [ -r "/data/system/fcm_sound_b
         rm -f "$_SND_TMP" "$RESTORE_SOUND_BACKUP" 2>/dev/null || true
         _u_sync "$(dirname "$RESTORE_SOUND_BACKUP")"
     fi
-else
+elif [ ! -f "$RESTORE_SCRIPT" ]; then
+    # With the restore script in place this is a second run after a power cut: keep
+    # what the first run staged, its sources are already gone.
     rm -f "$RESTORE_SOUND_BACKUP" 2>/dev/null || true
     _u_sync "$(dirname "$RESTORE_SOUND_BACKUP")"
 fi
 
 # Atomically stage RESTORE_CONF (NUL/CR-clean, guaranteed trailing newline).
 _RC_TMP="${RESTORE_CONF}.tmp.$$"
-rm -f "$_RC_TMP" "${_RC_TMP}.tr" 2>/dev/null || true
+rm -f "$_RC_TMP" 2>/dev/null || true
 _rc_staged=0
 if [ -n "$_STOCK_CLEAN" ] && [ -f "$_STOCK_CLEAN" ]; then
     cp -f "$_STOCK_CLEAN" "$_RC_TMP" 2>/dev/null && _rc_staged=1
@@ -387,7 +385,7 @@ elif [ -n "$_STOCK_SRC" ] && [ -f "$_STOCK_SRC" ]; then
 fi
 if [ -n "$FSI_UNINSTALL_PKGS" ]; then
     if [ "$_rc_staged" -eq 0 ]; then
-        if { : > "$_RC_TMP"; } 2>/dev/null; then
+        if { true > "$_RC_TMP"; } 2>/dev/null; then
             _rc_staged=1
         fi
     fi
@@ -405,7 +403,7 @@ if [ "$_rc_staged" -eq 1 ]; then
     else
         rm -f "$_RC_TMP" 2>/dev/null || true
     fi
-else
+elif [ ! -f "$RESTORE_SCRIPT" ]; then
     rm -f "$_RC_TMP" "$RESTORE_CONF" 2>/dev/null || true
     _u_sync "$(dirname "$RESTORE_CONF")"
 fi
@@ -506,6 +504,7 @@ rm -f /data/system/fcm_synced_channels.txt 2>/dev/null
 rm -f /data/system/fcm_synced_channels.txt.tmp.* 2>/dev/null
 rm -rf /data/system/fcm_synced_channels.txt.lock* 2>/dev/null
 rm -rf /data/system/fcm_sync.lock* 2>/dev/null
+rm -f /data/system/fcm_unfold.retry 2>/dev/null
 rm -f /data/system/fcm_sync_stats.tmp.* 2>/dev/null
 rm -f /data/system/fcm_sync_ok.tmp.* 2>/dev/null
 rm -rf /data/local/tmp/fcm_* 2>/dev/null
@@ -519,10 +518,10 @@ rm -f /data/local/tmp/xnf_pkgs* 2>/dev/null
 if [ "$_MODDIR_VALID" -eq 1 ]; then
     rm -rf "$MODDIR/repatch_pending" "$MODDIR/repatch_running" "$MODDIR/repatch_failed" "$MODDIR/repatch_reboot" \
         "$MODDIR/wipe_cache_once" "$MODDIR/replace_cache_once" "$MODDIR/.defaults_applied" "$MODDIR/.gms_aot_compiled" "$MODDIR/skip_mount" \
-        "$MODDIR/boot_attempts" "$MODDIR/.repatch.lock" "$MODDIR/repatch.log" \
+        "$MODDIR/boot_attempts" "$MODDIR/boot_unproven" "$MODDIR/.fp_strict" "$MODDIR/.repatch.lock" "$MODDIR/repatch.log" \
         "$MODDIR"/framework_staging_* "$MODDIR"/framework.old.* "$MODDIR"/stock.tmp.* "$MODDIR"/stock.old.* \
         "$MODDIR/patch_report.json" "$MODDIR"/patch_report.json.tmp.* \
-        "$MODDIR/stock_settings.conf" "$MODDIR"/stock_settings.conf.tmp.* "$MODDIR"/stock_settings.conf.clean.* "$MODDIR"/*.lock* 2>/dev/null || true
+        "$MODDIR"/stock_settings.conf.tmp.* "$MODDIR"/stock_settings.conf.clean.* "$MODDIR"/*.lock* 2>/dev/null || true
 fi
 
 exit 0

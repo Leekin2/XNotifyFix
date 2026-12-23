@@ -17,9 +17,15 @@ _moddir_canon="$(cd "$MODDIR" 2>/dev/null && pwd)"
 # purge_legacy_dalvik_cache are available for recovery and wipe_cache_once.
 [ -f "$MODDIR/common.sh" ] && . "$MODDIR/common.sh"
 
+# Size from the inode: BusyBox "wc -c" reads the whole file, and this script
+# runs while zygote is still waiting for it.
+_fsize() {
+    stat -Lc %s "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null
+}
+
 _jar_is_valid_size() {
     [ -f "$1" ] || return 1
-    _jvs_sz="$(wc -c < "$1" 2>/dev/null | tr -cd '0-9')"
+    _jvs_sz="$(_fsize "$1" 2>/dev/null | tr -cd '0-9')"
     [ "${_jvs_sz:-0}" -gt 1000000 ]
 }
 
@@ -178,6 +184,7 @@ fi
 
 rm -rf "$MODDIR"/framework_staging_* "$MODDIR"/framework.broken.* "$MODDIR"/stock.tmp.* "$MODDIR"/stock.broken.* "$MODDIR"/cache/.build.* \
        /data/local/tmp/fcm_repatch_* /data/local/tmp/fcm_patch_stage_* /data/local/tmp/fcm_verify.* /data/local/tmp/xnf_pkgs* \
+       /data/local/tmp/fcm_sync_work.* /data/system/fcm_*.lock /data/system/fcm_*.lock.* \
        /data/system/fcm_sync_*.tmp.* /data/system/fcm_stats.json /data/system/fcm_stats.json.tmp* 2>/dev/null
 # Only prune backup .old.* directories when the primary directory is valid (or
 # already recovered), so a failed mv never loses the last intact backup.
@@ -225,7 +232,7 @@ deploy_aot_cache() {
 }
 
 record_boot_attempt() {
-    _atomic_write_file "$MODDIR/boot_attempts" "$((_attempts + 1))" || true
+    _atomic_write_file "$MODDIR/boot_attempts" "$((_attempts + 1))"
 }
 
 # Boot-loop guard. service.sh deletes boot_attempts once sys.boot_completed=1, so
@@ -235,6 +242,18 @@ record_boot_attempt() {
 # so a phone is never stuck in a loop waiting for the user to find Safe Mode.
 # Note: the counter is only incremented further below, right before we actually
 # mount or delegate the patched framework (never on OTA mismatch or missing jars).
+# boot_unproven means the previous boot did reach the home screen but service.sh
+# never saw system_server survive its first minute there. That alone may be a
+# quick manual reboot; a system_server crash recorded since then makes it a
+# failed boot.
+if [ -f "$MODDIR/boot_unproven" ]; then
+    if [ ! -f "$MODDIR/boot_attempts" ] && \
+       [ -n "$(find /data/system/dropbox -type f \( -name 'system_server_crash@*' -o -name 'system_server_native_crash@*' -o -name 'system_server_watchdog@*' \) -newer "$MODDIR/boot_unproven" 2>/dev/null | head -n 1)" ]; then
+        mv -f "$MODDIR/boot_unproven" "$MODDIR/boot_attempts" 2>/dev/null
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] system_server crashed within a minute of the previous boot: counted as a failed boot" >> "$MODDIR/repatch.log"
+    fi
+    rm -f "$MODDIR/boot_unproven" 2>/dev/null
+fi
 _attempts=""
 [ -r "$MODDIR/boot_attempts" ] && _attempts=$(tr -d '\000' 2>/dev/null < "$MODDIR/boot_attempts" | tr -cd '0-9')
 _attempts=${_attempts:-0}
@@ -284,13 +303,14 @@ fi
 # When fields 1..4 are identical and non-empty while field 5 is empty solely
 # because persistent properties are not loaded yet, allow boot and let
 # post-boot service.sh/repatch.sh verify the full 5-field signature.
-if [ "$MATCH_OK" -ne 1 ] && [ "$(getprop ro.persistent_properties.ready 2>/dev/null)" != "true" ]; then
+# service.sh leaves .fp_strict when that check found another XMS version.
+if [ "$MATCH_OK" -ne 1 ] && [ ! -f "$MODDIR/.fp_strict" ] && [ "$(getprop ro.persistent_properties.ready 2>/dev/null)" != "true" ]; then
     case "$STORED_FP" in
         *"|"*"|"*"|"*"|"*)
             case "$CURRENT_FP" in
                 *"|"*"|"*"|"*"|")
-                    _s_base="${STORED_FP%|*}"
-                    _c_base="${CURRENT_FP%|*}"
+                    _s_base="${STORED_FP%\|*}"
+                    _c_base="${CURRENT_FP%\|*}"
                     _s_bnp="$(printf '%s' "$_s_base" | tr -d '|')"
                     if [ -n "$_s_bnp" ] && [ "$_s_base" = "$_c_base" ]; then
                         MATCH_OK=1
@@ -376,7 +396,7 @@ mount_stealth_jar() {
     _name="$3"
     [ -f "$_src" ] || return 1
     [ -e "$_dst" ] || return 1
-    _sz=$(wc -c < "$_src" 2>/dev/null || echo 0)
+    _sz=$(_fsize "$_src" 2>/dev/null || echo 0)
     [ "$_sz" -gt 1000000 ] || return 1
 
     TMP_DIR="/dev/.fcm_stage_${$}_${_name}"
@@ -393,7 +413,7 @@ mount_stealth_jar() {
         return 1
     fi
 
-    _staged_sz=$(wc -c < "$_staged" 2>/dev/null || echo 0)
+    _staged_sz=$(_fsize "$_staged" 2>/dev/null || echo 0)
     if [ "$_staged_sz" -ne "$_sz" ]; then
         umount -l "$TMP_DIR" 2>/dev/null || true
         rm -rf "$TMP_DIR" 2>/dev/null
@@ -521,7 +541,7 @@ fi
 if ! _jar_is_valid_size "$SERVICES_SRC" || ! _jar_is_valid_size "$MIUI_SRC"; then
     cleanup_staged_system_dir
     cleanup_aot_leftovers
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: framework source JAR truncated/corrupt (services=$(wc -c < "$SERVICES_SRC" 2>/dev/null || echo 0) bytes, miui=$(wc -c < "$MIUI_SRC" 2>/dev/null || echo 0) bytes)" >> "$MODDIR/repatch.log"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: framework source JAR truncated/corrupt (services=$(_fsize "$SERVICES_SRC" 2>/dev/null || echo 0) bytes, miui=$(_fsize "$MIUI_SRC" 2>/dev/null || echo 0) bytes)" >> "$MODDIR/repatch.log"
     exit 0
 fi
 
@@ -709,11 +729,17 @@ if metamodule_will_mount "$MODDIR" && mountify_maps_cleanly "$SERVICES_DST" "$MI
         if [ -n "${METAMODULE_SIG:-}" ]; then
             _atomic_write_file "$MODDIR/.delegated_metamodule" "$METAMODULE_SIG" || true
         fi
-        record_boot_attempt
+        # No counter means no boot-loop guard: stay on stock instead.
+        if ! record_boot_attempt; then
+            rm -f "$MODDIR/.delegated_metamodule" 2>/dev/null
+            cleanup_staged_system_dir
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: boot counter not writable (disk full or read-only); booting stock" >> "$MODDIR/repatch.log"
+            exit 0
+        fi
         rm -f "$MODDIR/skip_mount" 2>/dev/null
         command -v _aot_sync >/dev/null 2>&1 && _aot_sync "$MODDIR"
         if [ ! -f "$MODDIR/skip_mount" ]; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] framework mount delegated to metamodule ${METAMODULE_ID:-?} (skip_mount cleared): $_srv_rel $(wc -c < "$_srv_stage" 2>/dev/null) bytes, $_miui_rel $(wc -c < "$_miui_stage" 2>/dev/null) bytes" >> "$MODDIR/repatch.log"
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] framework mount delegated to metamodule ${METAMODULE_ID:-?} (skip_mount cleared): $_srv_rel $(_fsize "$_srv_stage" 2>/dev/null) bytes, $_miui_rel $(_fsize "$_miui_stage" 2>/dev/null) bytes" >> "$MODDIR/repatch.log"
             exit 0
         fi
         # skip_mount could not be cleared: revert delegation markers and fall back to stealth
@@ -857,7 +883,7 @@ mount_stealth_system_aot() {
     _msa_bytes=0
     for _msa_af in "$_msa_cdir"/*; do
         [ -f "$_msa_af" ] || continue
-        _msa_fsz="$(wc -c < "$_msa_af" 2>/dev/null | tr -cd '0-9')"
+        _msa_fsz="$(_fsize "$_msa_af" 2>/dev/null | tr -cd '0-9')"
         _msa_bytes=$((_msa_bytes + ${_msa_fsz:-0}))
     done
     if [ "$_msa_bytes" -gt 0 ]; then
@@ -891,11 +917,11 @@ mount_stealth_system_aot() {
         IFS="$_msa_old_ifs"
         [ -n "$_msa_row" ] || continue
         _msa_rest="$_msa_row"
-        _on="${_msa_rest%%|*}"; _msa_rest="${_msa_rest#*|}"
-        _ot="${_msa_rest%%|*}"; _msa_rest="${_msa_rest#*|}"
-        _vn="${_msa_rest%%|*}"; _msa_rest="${_msa_rest#*|}"
-        _vt="${_msa_rest%%|*}"; _msa_rest="${_msa_rest#*|}"
-        _an="${_msa_rest%%|*}"; _at="${_msa_rest#*|}"
+        _on="${_msa_rest%%\|*}"; _msa_rest="${_msa_rest#*\|}"
+        _ot="${_msa_rest%%\|*}"; _msa_rest="${_msa_rest#*\|}"
+        _vn="${_msa_rest%%\|*}"; _msa_rest="${_msa_rest#*\|}"
+        _vt="${_msa_rest%%\|*}"; _msa_rest="${_msa_rest#*\|}"
+        _an="${_msa_rest%%\|*}"; _at="${_msa_rest#*\|}"
 
         if [ "$_msa_core_only" -eq 1 ]; then
             case "$_ot" in
@@ -927,14 +953,14 @@ mount_stealth_system_aot() {
         # Stage copy + size check + 0644/0:0/system_file
         _st_o="$_msa_tmp/$_on"
         _st_v="$_msa_tmp/$_vn"
-        _sz_o=$(wc -c < "$_msa_cdir/$_on" 2>/dev/null || echo 0)
-        _sz_v=$(wc -c < "$_msa_cdir/$_vn" 2>/dev/null || echo 0)
+        _sz_o=$(_fsize "$_msa_cdir/$_on" 2>/dev/null || echo 0)
+        _sz_v=$(_fsize "$_msa_cdir/$_vn" 2>/dev/null || echo 0)
         if ! cp -f "$_msa_cdir/$_on" "$_st_o" 2>/dev/null || ! cp -f "$_msa_cdir/$_vn" "$_st_v" 2>/dev/null; then
             rm -f "$_st_o" "$_st_v" 2>/dev/null
             continue
         fi
-        if [ "$(wc -c < "$_st_o" 2>/dev/null || echo 0)" -ne "$_sz_o" ] || \
-           [ "$(wc -c < "$_st_v" 2>/dev/null || echo 0)" -ne "$_sz_v" ]; then
+        if [ "$(_fsize "$_st_o" 2>/dev/null || echo 0)" -ne "$_sz_o" ] || \
+           [ "$(_fsize "$_st_v" 2>/dev/null || echo 0)" -ne "$_sz_v" ]; then
             rm -f "$_st_o" "$_st_v" 2>/dev/null
             continue
         fi
@@ -949,9 +975,9 @@ mount_stealth_system_aot() {
         _st_a=""
         if [ "$_use_art" -eq 1 ]; then
             _st_a="$_msa_tmp/$_an"
-            _sz_a=$(wc -c < "$_msa_cdir/$_an" 2>/dev/null || echo 0)
+            _sz_a=$(_fsize "$_msa_cdir/$_an" 2>/dev/null || echo 0)
             if cp -f "$_msa_cdir/$_an" "$_st_a" 2>/dev/null && \
-               [ "$(wc -c < "$_st_a" 2>/dev/null || echo 0)" -eq "$_sz_a" ]; then
+               [ "$(_fsize "$_st_a" 2>/dev/null || echo 0)" -eq "$_sz_a" ]; then
                 chmod 0644 "$_st_a" 2>/dev/null || true
                 chown 0:0 "$_st_a" 2>/dev/null || true
                 "$_CHCON_BIN" u:object_r:system_file:s0 "$_st_a" 2>/dev/null || _use_art=0
@@ -1044,7 +1070,11 @@ else
     exit 0
 fi
 
-record_boot_attempt
+if ! record_boot_attempt; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: boot counter not writable (disk full or read-only); booting stock" >> "$MODDIR/repatch.log"
+    rollback_mounts
+    exit 0
+fi
 _isa="$(resolve_isa 2>/dev/null)"
 if [ -n "$_isa" ] && mount_stealth_system_aot "$MODDIR" "$_isa"; then
     if [ "$STEALTH_AOT_CORE_OK" -eq 1 ]; then
@@ -1061,4 +1091,4 @@ fi
 
 _ok_srv=no; grep -aqm1 FcmWakeFilter "$SERVICES_DST" 2>/dev/null && _ok_srv=yes
 _ok_miui=no; grep -aqm1 FcmWakeFilter "$MIUI_DST" 2>/dev/null && _ok_miui=yes
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth mount done: $SERVICES_DST ($(wc -c < "$SERVICES_SRC" 2>/dev/null) bytes, patched=$_ok_srv), $MIUI_DST ($(wc -c < "$MIUI_SRC" 2>/dev/null) bytes, patched=$_ok_miui)" >> "$MODDIR/repatch.log"
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] stealth mount done: $SERVICES_DST ($(_fsize "$SERVICES_SRC" 2>/dev/null) bytes, patched=$_ok_srv), $MIUI_DST ($(_fsize "$MIUI_SRC" 2>/dev/null) bytes, patched=$_ok_miui)" >> "$MODDIR/repatch.log"

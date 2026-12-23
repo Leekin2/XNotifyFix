@@ -63,9 +63,16 @@ case "${1:-}" in
   ro.vendor.miui.region) echo "" ;;
   ro.miui.region) echo "${TEST_REGION:-cn}" ;;
   ro.product.mod_device) echo "" ;;
+  persist.sys.miui.prestart) cat "${TEST_PRESTART_STATE:-/dev/null}" 2>/dev/null ;;
   ro.build.fingerprint) echo "Xiaomi/zorn/zorn:16/AQ3A/OS3.0.307.0.WOKCNXM:user/release-keys" ;;
   *) echo "" ;;
 esac
+STUB
+
+cat > "$WORK/bin/setprop" <<'STUB'
+#!/usr/bin/env bash
+[ "${1:-}" = persist.sys.miui.prestart ] && [ -n "${TEST_PRESTART_STATE:-}" ] || exit 1
+printf '%s\n' "${2:-}" > "$TEST_PRESTART_STATE"
 STUB
 
 cat > "$WORK/bin/fsync" <<'STUB'
@@ -186,6 +193,9 @@ EOF
         android.permission.POST_NOTIFICATIONS: granted=$(_perm_val 0 com.my-app.chat false), flags=[ ]
 EOF
   fi
+  # What dumpsys itself appends (exit code 0) when the service needs longer than 10s
+  [ "${TEST_DUMP_TIMEOUT:-0}" = "1" ] && printf "\n*** SERVICE 'package' DUMP TIMEOUT (10000ms) EXPIRED ***\n\n"
+  exit 0
 elif [ "${1:-}" = "activity" ] && [ "${2:-}" = "service" ]; then
   cat <<'EOF'
   Connected: true (mcs.android.com:5228)
@@ -207,6 +217,11 @@ cat > "$WORK/bin/settings" <<'STUB'
 #!/usr/bin/env bash
 [ -n "${TEST_SETTINGS_LOG:-}" ] && printf '%s\n' "$*" >> "$TEST_SETTINGS_LOG"
 act="${1:-}"; ns="${2:-}"; key="${3:-}"; val="${4:-}"
+# The command hands its stdin to system_server, which may not read files below /data/adb
+if [ -n "${RESTORE_CONF:-}" ] && [ /dev/stdin -ef "$RESTORE_CONF" ]; then
+  echo "cmd: Failure calling service settings: Failed transaction (2147483646)" >&2
+  exit 2
+fi
 if [ "$act" = "get" ] && [ "${TEST_SETTINGS_FAIL_GET:-0}" = "1" ]; then
   if [ "$key" != "device_provisioned" ]; then
     exit 1
@@ -239,6 +254,7 @@ STUB
 cat > "$WORK/bin/content" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_CONTENT_LOG"
+[ -n "${TEST_MARK_LOG:-}" ] && [ -e "$TMPDIR/fcm_unfold.retry" ] && echo marked >> "$TEST_MARK_LOG"
 if [ "${TEST_CONTENT_EXIT0_ERR:-0}" = "1" ]; then
   echo "Error while accessing provider:java.lang.IllegalStateException: Could not find provider" >&2
   exit 0
@@ -651,6 +667,8 @@ check "list_active_users returns 0 and 999" "$(printf '0\n999')" "$(list_active_
 SCAN_ALL_OUT="$(notif_scan_all)"
 check "notif_scan_all includes User 0 and Dual Apps 999:pkg" \
     "$(printf '999:com.example.chat off\ncom.example.chat on\ncom.example.silent off')" "$SCAN_ALL_OUT"
+check "a dump cut short by dumpsys is an error, not a shorter app list" "1 1" \
+    "$(export TEST_DUMP_TIMEOUT=1; notif_scan_all; printf '%s ' "$?"; notif_scan; printf '%s' "$?")"
 
 : > "$TEST_PM_LOG"
 check "notif_set accepts 999:pkg syntax" 0 "$(notif_set 999:com.example.chat on; echo $?)"
@@ -1159,6 +1177,119 @@ SYNC_CACHED_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"forc
 check "exec run_channel_sync force=false skips already-cached channels (synced=0)" 0 \
     "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["total"]==2 and d["synced"]==0' "$SYNC_CACHED_JSON" 2>/dev/null; echo $?)"
 
+# run_channel_sync batch path: single app_process invocation via ContentBatch protocol
+mkdir -p "$WORK/batch_bin" "$WORK/spec_bin" "$EXEC_MOD/tools"
+cat > "$WORK/batch_bin/app_process" <<'STUB'
+#!/usr/bin/env bash
+printf '1\n' >> "$TEST_APP_PROCESS_LOG"
+_tab=$(printf '\t')
+_oifs="$IFS"
+_fail=0
+while IFS= read -r _line || [ -n "$_line" ]; do
+  [ -n "$_line" ] || continue
+  set -f
+  IFS="$_tab"
+  set -- $_line
+  IFS="$_oifs"
+  set +f
+  _out=$(content "$@" 2>&1)
+  _rc=$?
+  if [ "$_rc" -eq 0 ] && printf '%s\n' "$_out" | grep -Fq 'Result:' && ! printf '%s\n' "$_out" | grep -Eqi 'Exception|Error while accessing provider'; then
+    _fail=0
+    printf '1\n'
+  else
+    _fail=$((_fail + 1))
+    printf '0\n'
+    [ "$_fail" -ge 6 ] && break
+  fi
+done
+STUB
+chmod 0755 "$WORK/batch_bin/app_process"
+printf 'fake-content-jar\n' > "$WORK/fake_content.jar"
+printf 'fake-patcher-jar\n' > "$EXEC_MOD/tools/patcher.jar"
+TEST_APP_PROCESS_LOG="$WORK/app_process.log"
+
+reset_cgi_state
+: > "$TEST_APP_PROCESS_LOG"
+printf 'MODE=WHITELIST\ncom.example.chat\n' > "$WORK/data/fcm_wake.conf"
+SYNC_BATCH_JSON="$(PATH="$WORK/batch_bin:$PATH" CONTENT_JAR="$WORK/fake_content.jar" TEST_APP_PROCESS_LOG="$TEST_APP_PROCESS_LOG" sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
+SYNC_BATCH_RC=$?
+check "exec run_channel_sync batch path exits 0" 0 "$SYNC_BATCH_RC"
+check "exec run_channel_sync batch path syncs total=2, synced=2" 0 \
+    "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["total"]==2 and d["synced"]==2' "$SYNC_BATCH_JSON" 2>/dev/null; echo $?)"
+check "exec run_channel_sync batch path starts app_process once" 1 \
+    "$(wc -l < "$TEST_APP_PROCESS_LOG" | tr -cd '0-9')"
+check "exec run_channel_sync batch path recorded app entry in cache" 1 \
+    "$(grep -Fqx 'com.example.chat' "$WORK/data/fcm_synced_channels.txt" && echo 1 || echo 0)"
+check "exec run_channel_sync batch path recorded channel entry in cache" 1 \
+    "$(grep -Fqx 'com.example.chat:msg_default' "$WORK/data/fcm_synced_channels.txt" && echo 1 || echo 0)"
+
+# run_channel_sync special channel ID (space, single quote, *, $HOME, \, :) on both paths
+cat > "$WORK/spec_bin/dumpsys" <<'STUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = "notification" ]; then
+  cat <<'EOF'
+  AppSettings: com.example.chat (10001)
+    NotificationChannel{mId='sp 'q' * $HOME \ a:b', mName=Test, mImportance=4}
+EOF
+  exit 0
+fi
+exit 0
+STUB
+chmod 0755 "$WORK/spec_bin/dumpsys"
+SPECIAL_CH_ARG='channel_id:s:sp '\''q'\'' * $HOME \ a:b'
+
+reset_cgi_state
+printf 'MODE=WHITELIST\ncom.example.chat\n' > "$WORK/data/fcm_wake.conf"
+SYNC_SPEC_FB="$(PATH="$WORK/spec_bin:$PATH" CONTENT_JAR="$WORK/no_such.jar" sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
+check "run_channel_sync fallback preserves special channel ID in content args" 1 \
+    "$(grep -Fq -- "$SPECIAL_CH_ARG" "$TEST_CONTENT_LOG" && echo 1 || echo 0)"
+check "run_channel_sync fallback caches special channel ID verbatim" 1 \
+    "$(grep -Fqx -- 'com.example.chat:sp '\''q'\'' * $HOME \ a:b' "$WORK/data/fcm_synced_channels.txt" && echo 1 || echo 0)"
+
+reset_cgi_state
+: > "$TEST_APP_PROCESS_LOG"
+printf 'MODE=WHITELIST\ncom.example.chat\n' > "$WORK/data/fcm_wake.conf"
+SYNC_SPEC_BT="$(PATH="$WORK/batch_bin:$WORK/spec_bin:$PATH" CONTENT_JAR="$WORK/fake_content.jar" TEST_APP_PROCESS_LOG="$TEST_APP_PROCESS_LOG" sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
+check "run_channel_sync batch path preserves special channel ID in content args" 1 \
+    "$(grep -Fq -- "$SPECIAL_CH_ARG" "$TEST_CONTENT_LOG" && echo 1 || echo 0)"
+check "run_channel_sync batch path caches special channel ID verbatim" 1 \
+    "$(grep -Fqx -- 'com.example.chat:sp '\''q'\'' * $HOME \ a:b' "$WORK/data/fcm_synced_channels.txt" && echo 1 || echo 0)"
+
+# run_channel_sync dead provider (all calls fail): status=error, empty cache, <=6 calls
+reset_cgi_state
+printf 'MODE=WHITELIST\ncom.example.chat\n' > "$WORK/data/fcm_wake.conf"
+SYNC_DEAD_JSON="$(TEST_CONTENT_EXIT0_ERR=1 CONTENT_JAR="$WORK/no_such.jar" sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":true}')"
+SYNC_DEAD_RC=$?
+SYNC_DEAD_CALLS="$(wc -l < "$TEST_CONTENT_LOG" | tr -cd '0-9')"
+check "run_channel_sync dead provider exits non-zero" 1 "$SYNC_DEAD_RC"
+check "run_channel_sync dead provider returns status=error" 0 \
+    "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="error"' "$SYNC_DEAD_JSON" 2>/dev/null; echo $?)"
+check "run_channel_sync dead provider writes nothing to cache" 0 \
+    "$([ -s "$WORK/data/fcm_synced_channels.txt" ] && echo 1 || echo 0)"
+check "run_channel_sync dead provider stops within 6 calls" 1 \
+    "$([ "${SYNC_DEAD_CALLS:-99}" -gt 0 ] && [ "${SYNC_DEAD_CALLS:-99}" -le 6 ] && echo 1 || echo 0)"
+
+# run_channel_sync with every permission switched off is a skip, not an unreadable channel list
+reset_cgi_state
+printf '{"auto_sync_boot":true,"sync_sound":false,"sync_vibration":false,"sync_lockscreen":false,"sync_float":false}\n' > "$WORK/data/fcm_channel_sync.json"
+SYNC_OFF_JSON="$(sh "$EXEC_MOD/webroot/cgi-bin/exec" run_channel_sync '{"force":false}')"
+check "run_channel_sync with all permissions off reports skipped" "0 0" \
+    "$? $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["skipped"] is True' "$SYNC_OFF_JSON" 2>/dev/null; echo $?)"
+
+rm -f "$EXEC_MOD/tools/patcher.jar"
+rmdir "$EXEC_MOD/tools" 2>/dev/null || true
+
+# set_prestart records the value from before the first change, and only that one
+reset_cgi_state
+export TEST_PRESTART_STATE="$WORK/prestart.prop"
+printf 'true\n' > "$TEST_PRESTART_STATE"
+sh "$EXEC_MOD/webroot/cgi-bin/exec" set_prestart '{"prestart":false}' >/dev/null
+sh "$EXEC_MOD/webroot/cgi-bin/exec" set_prestart '{"prestart":true}' >/dev/null
+sh "$EXEC_MOD/webroot/cgi-bin/exec" set_prestart '{"prestart":false}' >/dev/null
+check "set_prestart backs up the original value exactly once" "false prop:persist.sys.miui.prestart=true" \
+    "$(cat "$TEST_PRESTART_STATE") $(grep '^prop:' "$EXEC_MOD/stock_settings.conf")"
+
 # ── 7c. Stability regressions (#116): stdin 250+ pkgs, PK uppercase, hyphenated pkg, test_push U0, setFold restore ─
 reset_cgi_state
 BIG_PAYLOAD="$(python3 -c 'import json; pkgs=[f"com.bulk.app{i}" for i in range(255)]; print(json.dumps({"mode": "WHITELIST", "packages": pkgs, "unfold_mode": "SELECTED", "unfold_packages": ["com.unfold.one", "com.unfold.two"]}))')"
@@ -1171,6 +1302,22 @@ check "exec save_config persisted all 255 bulk packages" 255 "$(grep -Ec '^com\.
 UNFOLD_REM="$(printf '%s' '{"mode":"WHITELIST","packages":["com.bulk.app0"],"unfold_mode":"SELECTED","unfold_packages":["com.unfold.one"]}' | sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config)"
 check "exec save_config removing unfold pkg returns ok" 0 "$(python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="ok"' "$UNFOLD_REM" 2>/dev/null; echo $?)"
 check "exec save_config restores setFoldImportance foldImportance:i:0 for removed pkg" 1 "$(grep -F 'setFoldImportance' "$TEST_CONTENT_LOG" | grep -F 'com.unfold.two' | grep -Fq 'foldImportance:i:0' && echo 1 || echo 0)"
+
+# The retry marker is up from the first change until all are made, so a save that is cut
+# short (reboot, power loss) is completed by the next save of the same list.
+_same_list() {
+    printf '%s' '{"mode":"WHITELIST","packages":["com.bulk.app0"],"unfold_mode":"SELECTED","unfold_packages":["com.unfold.one"]}' | \
+        TEST_UNFOLD_PROVIDER=1 TEST_FOLD_IMPORTANCE=0 sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config >/dev/null 2>&1
+    printf '%s %s' "$(grep -Fc 'setFoldImportance' "$TEST_CONTENT_LOG")" "$([ -e "$WORK/data/fcm_unfold.retry" ] && echo marked || echo clean)"
+}
+: > "$TEST_CONTENT_LOG"
+check "the next save completes one that failed while SystemUI did not answer" "1 clean" "$(_same_list)"
+: > "$TEST_CONTENT_LOG"
+check "saving an unchanged unfold list touches nothing" "0 clean" "$(_same_list)"
+: > "$WORK/data/fcm_unfold.retry"
+: > "$WORK/mark.log"
+check "saving it again after an unfinished save completes it" "1 clean" "$(TEST_MARK_LOG="$WORK/mark.log"; export TEST_MARK_LOG; _same_list)"
+check "the marker is up while the packages are being changed" marked "$(sort -u "$WORK/mark.log")"
 
 # Uninstalled unfold_packages entry is filtered out via pm path & reported in warning
 UNFOLD_MISS="$(TEST_PM_MISSING_PKG="com.uninstalled.app" sh "$EXEC_MOD/webroot/cgi-bin/exec" save_config '{"mode":"WHITELIST","packages":["com.example.chat"],"unfold_mode":"SELECTED","unfold_packages":["com.example.chat","com.uninstalled.app"]}')"
@@ -1377,6 +1524,24 @@ PK_ERR_CONF="$WORK/data/pk_exit0_err.conf"
 printf 'powerkeeper_gms_control=true\npowerkeeper_user:com.google.android.gms:exists=0\npowerkeeper_user:com.android.vending:exists=0\n' > "$PK_ERR_CONF"
 ROM_REGION=cn TEST_CONTENT_EXIT0_ERR=1 disarm_powerkeeper_gms "$PK_ERR_CONF" require-backup
 check "disarm_powerkeeper_gms returns 1 on exit-0 provider exception (CN ROM)" 1 "$?"
+# Boot passes write only what differs (each content command is a Java process of its own)
+pk_writes() { grep -Ec '^(update|insert|call) ' "$TEST_CONTENT_LOG"; }
+PK_ROWS_OK='Row: 0 _id=1, userId=0, pkgName=com.android.vending, lastConfigured=1, bgControl=miuiAuto, bgLocation=NULL
+Row: 1 _id=2, userId=0, pkgName=com.google.android.gms, lastConfigured=1, bgControl=noRestrict, bgLocation=NULL'
+printf 'false' > "$TEST_PK_GMS_STATE"
+: > "$TEST_CONTENT_LOG"
+ROM_REGION=cn TEST_PK_USER_ROW="$PK_ROWS_OK" disarm_powerkeeper_gms "$PK_ERR_CONF"
+check "disarm_powerkeeper_gms leaves an already disarmed PowerKeeper alone" "0 0" "$? $(pk_writes)"
+: > "$TEST_CONTENT_LOG"
+ROM_REGION=cn TEST_PK_USER_ROW="$(printf '%s\n' "$PK_ROWS_OK" | sed 's/noRestrict/miuiAuto/')" disarm_powerkeeper_gms "$PK_ERR_CONF"
+check "disarm_powerkeeper_gms rewrites only the row that was changed back" "0 1 1" \
+    "$? $(pk_writes) $(grep -c "^update .*bgControl:s:noRestrict.*pkgName='com.google.android.gms' AND userId=0" "$TEST_CONTENT_LOG")"
+printf 'true' > "$TEST_PK_GMS_STATE"
+: > "$TEST_CONTENT_LOG"
+ROM_REGION=cn disarm_powerkeeper_gms "$PK_ERR_CONF"
+check "disarm_powerkeeper_gms sets gms_control and inserts both missing rows" "0 3 2 false" \
+    "$? $(pk_writes) $(grep -c '^insert ' "$TEST_CONTENT_LOG") $(cat "$TEST_PK_GMS_STATE")"
+rm -f "$TEST_PK_GMS_STATE"
 TEST_CONTENT_EXIT0_ERR=1 restore_powerkeeper_state "$PK_ERR_CONF"
 check "restore_powerkeeper_state returns 1 on exit-0 provider exception" 1 "$?"
 TEST_CONTENT_EXIT0_ERR=1 set_pkg_fold_importance "com.example.chat" 1
@@ -1414,6 +1579,18 @@ printf 'unfold_user_fold=1\n' > "$UNFOLD_ERR_CONF"
 TEST_SETTINGS_FAIL_PUT=1 restore_unfold_user_fold "$UNFOLD_ERR_CONF"
 check "restore_unfold_user_fold returns 1 when settings put fails" 1 "$?"
 check "restore_unfold_user_fold preserves unfold_user_fold backup on failure" 1 "$(grep -Fqx 'unfold_user_fold=1' "$UNFOLD_ERR_CONF" && echo 1 || echo 0)"
+
+# Backup edits: exact keys only, last line without LF kept, nothing lost on a write error
+printf 'unfold_imp:com.a=1\nunfold_imp:com.a.b=1\nfsi_appop:com.a:10020=deny\nlast=1' > "$UNFOLD_ERR_CONF"
+stock_conf_drop "$UNFOLD_ERR_CONF" unfold_imp:com.a
+check "stock_conf_drop removes the exact key and keeps every other line" \
+    "$(printf 'unfold_imp:com.a.b=1\nfsi_appop:com.a:10020=deny\nlast=1')" "$(cat "$UNFOLD_ERR_CONF")"
+check "_filter_to_file writes the filter output" "0 last=1" \
+    "$(_filter_to_file "$WORK/filter.out" grep '^last' "$UNFOLD_ERR_CONF"; printf '%s ' "$?"; cat "$WORK/filter.out")"
+check "_filter_to_file reports a failing filter" 1 "$(_filter_to_file "$WORK/filter.out" awk '{ print; exit 3 }' "$UNFOLD_ERR_CONF"; echo $?)"
+if [ -c /dev/full ]; then
+    check "_filter_to_file reports a full disk" 1 "$(_filter_to_file /dev/full awk '{ print }' "$UNFOLD_ERR_CONF"; echo $?)"
+fi
 
 FSI_ERR_CONF="$WORK/data/fsi_err.conf"
 printf 'keep=1\0\0\n' > "$FSI_ERR_CONF"
@@ -1602,8 +1779,49 @@ printf 'unfold_imp:com.example.chat=1\npowerkeeper_gms_control=true\npowerkeeper
 check "restore-on-boot.sh preserves Unfold RESTORE_FAILED=1 even when PowerKeeper succeeds" 1 "$?"
 check "restore-on-boot.sh keeps RESTORE_CONF when Unfold fails" 1 "$([ -f "$ROB_CONF" ] && echo 1 || echo 0)"
 
+# 6c2. The 9 lock screen / AOD settings come back; rows of Dual Apps users too
+rm -f "$ROB_ATT"
+: > "$TEST_SETTINGS_DB"
+: > "$TEST_CONTENT_LOG"
+settings put secure notification_animation_style module_value
+settings put system wake_up_for_notification 1
+settings put secure lock_screen_allow_private_notifications 1
+printf 'secure:notification_animation_style=none\nsystem:wake_up_for_notification=null\nsecure:lock_screen_allow_private_notifications=0\npowerkeeper_gms_control=true\npowerkeeper_user:com.google.android.gms:exists=1\npowerkeeper_user:com.google.android.gms:bg_control=miuiAuto\npowerkeeper_user:999:com.google.android.gms:exists=1\npowerkeeper_user:999:com.google.android.gms:bg_control=restrictBg\n' > "$ROB_CONF"
+: > "$ROB_SCR"
+(
+    export TEST_PK_USER_ROW="Row: 0 _id=1, userId=0, pkgName=com.google.android.gms, bgControl=noRestrict"
+    export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+    export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+    export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+    export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+    sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+)
+check "restore-on-boot.sh restores the captured lock screen settings" "0 none null 0" \
+    "$? $(settings get secure notification_animation_style) $(settings get system wake_up_for_notification) $(settings get secure lock_screen_allow_private_notifications)"
+check "restore-on-boot.sh restores the PowerKeeper rows of user 0 and of Dual Apps user 999" "1 1" \
+    "$(grep -c "^update .*bgControl:s:miuiAuto.*userId=0" "$TEST_CONTENT_LOG") $(grep -c "^update .*bgControl:s:restrictBg.*userId=999" "$TEST_CONTENT_LOG")"
+
+# 6c3. The app pre-launch property comes back, an unset one as empty
+for _ps_old in true ""; do
+    rm -f "$ROB_ATT"
+    printf 'false\n' > "$TEST_PRESTART_STATE"
+    printf 'prop:persist.sys.miui.prestart=%s\n' "$_ps_old" > "$ROB_CONF"
+    : > "$ROB_SCR"
+    (
+        export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
+        export MODULE_DIR="$ROB_DIR/no_mod" MODULE_UPDATE_DIR="$ROB_DIR/no_mod_upd"
+        export XNF_RESTORE_SETTLE_SLEEP=0 XNF_SVC_WAIT_TRIES=1 XNF_SVC_WAIT_SLEEP=0
+        export XNF_CE_FAST_TRIES=1 XNF_CE_FAST_SLEEP=0 XNF_CE_SLOW_TRIES=0 XNF_CE_SLOW_SLEEP=0 XNF_RETRY_SLEEP=0
+        sh "$DIR/module/restore-on-boot.sh" >/dev/null 2>&1
+    )
+    check "restore-on-boot.sh puts prestart back to '$_ps_old'" "0 $_ps_old" "$? $(cat "$TEST_PRESTART_STATE")"
+done
+unset TEST_PRESTART_STATE
+
 # 6d. Direct Boot locked CE exits 0 without burning RESTORE_ATTEMPTS budget
 rm -f "$ROB_ATT"
+printf 'powerkeeper_gms_control=true\n' > "$ROB_CONF"
+: > "$ROB_SCR"
 (
     export TEST_CE_AVAILABLE="false"
     export RESTORE_CONF="$ROB_CONF" RESTORE_SOUND_BACKUP="$ROB_SND" RESTORE_ATTEMPTS="$ROB_ATT" RESTORE_SCRIPT="$ROB_SCR"
@@ -2008,6 +2226,34 @@ check "uninstall.sh preserves separate unfold_user_fold=-3 line when stock_setti
     "$(grep -Fqx 'unfold_user_fold=-3' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
 check "uninstall.sh appends fsi_pkg:com.example.voip on its own line (no line merge)" 1 \
     "$(grep -Fqx 'fsi_pkg:com.example.voip' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf" && echo 1 || echo 0)"
+
+# A power cut between uninstall.sh and the removal of the module makes it run again
+printf '{"rnm_mute":"5000"}\n' > "$UNIN_NL_DS/fcm_sound_backup.json"
+sh "$UNIN_NL_MOD/uninstall.sh" >/dev/null 2>&1
+sh "$UNIN_NL_MOD/uninstall.sh" >/dev/null 2>&1
+rm -f "$UNIN_NL_MOD/stock_settings.conf"
+sh "$UNIN_NL_MOD/uninstall.sh" >/dev/null 2>&1
+check "uninstall.sh run again keeps the staged settings and sound backups" "1 1" \
+    "$(grep -Fxc 'unfold_user_fold=-3' "$UNIN_NL_ADB/fcm_notification_fix_restore.conf") $(grep -c rnm_mute "$UNIN_NL_ADB/fcm_notification_fix_sound_backup.json")"
+
+# customize.sh over an unfinished uninstall takes its backups over; an existing backup stays
+adopt_pending() (
+    MODPATH="$1"
+    ui_print() { :; }
+    eval "$(sed -n '/^_pend=/,/^# Initialize default FCM/p' "$DIR/module/customize.sh" |
+        sed -e "s|/data/system|$UNIN_NL_DS|g" -e "s|/data/adb|$UNIN_NL_ADB|g")"
+)
+ADOPT_MOD="$WORK/adopt_mod"
+mkdir -p "$ADOPT_MOD"
+printf 'secure:notification_animation_style=none\nfsi_appop:com.example.voip:10020=ignore\nfsi_pkg:com.example.voip\n' > "$UNIN_NL_ADB/fcm_notification_fix_restore.conf"
+rm -f "$UNIN_NL_DS/fcm_sound_backup.json"
+adopt_pending "$ADOPT_MOD"
+check "customize.sh takes over the backup of an unfinished uninstall" "secure:notification_animation_style=none fsi_appop:com.example.voip:10020=ignore 1" \
+    "$(tr '\n' ' ' < "$ADOPT_MOD/stock_settings.conf")$(grep -c rnm_mute "$UNIN_NL_DS/fcm_sound_backup.json")"
+printf 'secure:notification_animation_style=carried\n' > "$ADOPT_MOD/stock_settings.conf"
+adopt_pending "$ADOPT_MOD"
+check "customize.sh keeps a backup carried over from the installed module" "secure:notification_animation_style=carried" \
+    "$(cat "$ADOPT_MOD/stock_settings.conf")"
 : > "$TEST_SETTINGS_DB"
 : > "$TEST_SETTINGS_LOG"
 
@@ -2458,6 +2704,9 @@ for shf in "$DIR"/module/*.sh "$DIR"/module/webroot/cgi-bin/exec "$DIR"/module/t
     fi
 done
 check "all device scripts pass POSIX sh -n / dash -n syntax check" "" "${POSIX_SYNTAX_ERR# }"
+# mksh and ash end the whole script when a redirection of ":" fails (full disk); "true" just returns 1
+check "no device script creates files with ': > file'" "" \
+    "$(grep -nE '(^|[^A-Za-z0-9_$"]): *(2>/dev/null)? *>' "$DIR"/module/*.sh "$DIR/module/webroot/cgi-bin/exec")"
 
 CRLF_ERR="$(python3 - "$DIR" <<'PY'
 import glob, os, sys
@@ -2500,6 +2749,18 @@ if [ -n "$NODE_BIN" ]; then
             check "module/webroot/app.js passes $NODE_BIN --check" 0 "$("$NODE_BIN" --check "$APP_JS_PATH" 2>/dev/null; echo $?)"
             ;;
     esac
+    # The draft is rebuilt on the live lists (a cached snapshot may be older than the
+    # device), and package search works with the letters of a Turkish keyboard.
+    UI_LOGIC="$("$NODE_BIN" -e '
+        const src = require("fs").readFileSync(0, "utf8");
+        const code = n => src.match(new RegExp("    function " + n + "\\([\\s\\S]*?\\n    \\}\\n"))[0];
+        const rebaseSet = new Function(code("rebaseSet") + "return rebaseSet;")();
+        const box = { getElementById: () => ({ value: " \u0130nst\u0131gram" }) };
+        const searchQuery = new Function("document", code("searchQuery") + "return searchQuery;")(box);
+        const next = rebaseSet(new Set(["kept", "added"]), new Set(["kept", "removed"]), new Set(["kept", "removed", "device"]));
+        console.log([...next].sort().join(",") + " " + searchQuery("x"));
+    ' < "$DIR/module/webroot/app.js" 2>&1)"
+    check "WebUI draft is replayed on the live lists, search accepts Turkish letters" "added,device,kept instigram" "$UI_LOGIC"
 elif [ "${CI:-}" = "true" ]; then
     check "node installed in CI for module/webroot/app.js syntax check" "installed" "missing"
 else

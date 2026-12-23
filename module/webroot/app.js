@@ -305,6 +305,8 @@
     let romStatusReqId = 0;
 
     async function refreshRomStatus(isManual) {
+        // Give manual Refresh a way to recover after a load_status failure.
+        if (isManual && statusLoadFailed && !statusLoad) loadStatus();
         const reqId = ++romStatusReqId;
         showRomSkeleton(!!isManual);
         const res = await execAction('repatch_status');
@@ -460,6 +462,7 @@
     let soundStateEpoch = 0;
     let channelSyncEpoch = 0;
     let wakeGraceEpoch = 0;
+    let pkEpoch = 0;
 
     function setButtonBusy(btn, busy, busyKey, idleKey) {
         if (!btn) return;
@@ -1009,6 +1012,7 @@
         pkGmsSavePending = true;
         if (pkGmsBusy) return;
         pkGmsBusy = true;
+        pkEpoch++;
 
         // Show spinner and dim badge immediately
         if (spinPk) spinPk.style.display = 'inline-block';
@@ -1053,6 +1057,7 @@
             showToast(t('parity.toast.error'));
         } finally {
             pkGmsBusy = false;
+            pkEpoch++;
             if (spinPk) spinPk.style.display = 'none';
             if (badgePk) badgePk.style.opacity = '1';
             updatePkGmsOwnUI();
@@ -1076,6 +1081,7 @@
         pkBootSavePending = true;
         if (pkBootBusy) return;
         pkBootBusy = true;
+        pkEpoch++;
 
         if (spinPkBoot) spinPkBoot.style.display = 'inline-block';
         if (lblSwitchPkBoot) lblSwitchPkBoot.style.opacity = '0.6';
@@ -1122,6 +1128,7 @@
             showToast(t('parity.toast.bootError'));
         } finally {
             pkBootBusy = false;
+            pkEpoch++;
             if (spinPkBoot) spinPkBoot.style.display = 'none';
             updatePkBootOwnUI();
         }
@@ -1737,6 +1744,19 @@
         return false;
     }
 
+    // Re-apply draft additions/removals onto the latest saved set so device
+    // changes made since cache hydration survive a save.
+    function rebaseSet(draft, base, saved) {
+        const next = new Set(saved);
+        for (const v of draft) {
+            if (!base.has(v)) next.add(v);
+        }
+        for (const v of base) {
+            if (!draft.has(v)) next.delete(v);
+        }
+        return next;
+    }
+
     function checkDraftChanges() {
         let isDirty = false;
         if (currentMode !== savedMode) {
@@ -1973,6 +1993,11 @@
             }
             if (cache.rom_state) {
                 romState = cache.rom_state;
+                // The snapshot may be older than the last reboot: never offer
+                // Reboot or Re-patch from it, wait for the live state.
+                if (['reboot', 'running', 'pending', 'failed'].includes(romState.state)) {
+                    romState = Object.assign({}, romState, { state: 'checking' });
+                }
                 romLoadAttempted = true;
             }
             if (cache.gms_parity) {
@@ -2009,6 +2034,8 @@
     let sentinelObserver = null;
 
     let statusReqId = 0;
+    let liveStatusSeen = false;
+    let statusLoad = null;
 
     function renderStatusLoadErrorInList() {
         const listEl = document.getElementById('appList');
@@ -2016,13 +2043,23 @@
         listEl.innerHTML = `<div style="text-align: center; color: var(--accent-rose-text); padding: 16px; font-size: 0.75rem;">${escapeHtml(t('bridge.fail'))}<br><small>${escapeHtml(lastStatusLoadError)}</small></div>`;
     }
 
-    async function loadStatus(opts) {
+    function loadStatus(opts) {
+        const p = loadStatusImpl(opts);
+        statusLoad = p;
+        p.finally(() => {
+            if (statusLoad === p) statusLoad = null;
+        });
+        return p;
+    }
+
+    async function loadStatusImpl(opts) {
         const forceReplaceDraft = !!(opts && opts.forceReplaceDraft);
         const reqId = ++statusReqId;
         // Live (non-draft) cards the user may write while this request is out.
         const soundEpochAtStart = soundStateEpoch;
         const channelEpochAtStart = channelSyncEpoch;
         const graceEpochAtStart = wakeGraceEpoch;
+        const pkEpochAtStart = pkEpoch;
         try {
             const res = await execAction('load_status');
             if (reqId !== statusReqId) return;
@@ -2032,6 +2069,7 @@
 
             const data = res.data;
             hasStatusData = true;
+            liveStatusSeen = true;
             statusLoadFailed = false;
             lastStatusLoadError = '';
             hasSoundFixData = true;
@@ -2050,11 +2088,13 @@
                 dirtyFields.mode = (currentMode !== savedMode);
             }
 
+            const prevSavedApps = savedApps;
             savedApps = new Set(data.packages || []);
             if (!keepDraftField('packages')) {
                 selectedApps = new Set(savedApps);
                 dirtyFields.packages = false;
             } else {
+                selectedApps = rebaseSet(selectedApps, prevSavedApps, savedApps);
                 dirtyFields.packages = setsDiffer(selectedApps, savedApps);
             }
 
@@ -2067,6 +2107,7 @@
             const soundStale = soundStateEpoch !== soundEpochAtStart || isSoundCardWriting();
             const channelStale = channelSyncEpoch !== channelEpochAtStart || channelSyncSaveInProgress;
             const graceStale = wakeGraceEpoch !== graceEpochAtStart || wakeGraceSaveInProgress;
+            const pkStale = pkEpoch !== pkEpochAtStart || pkGmsBusy || pkBootBusy;
             if (data.alert_fix && !soundStale) {
                 updateAlertFixUI(data.alert_fix, true);
             } else {
@@ -2084,14 +2125,23 @@
                 updateChannelSyncUI();
             }
             if (data.gms_parity) {
-                updateGmsParityUI(data.gms_parity);
+                if (pkStale) {
+                    const parityCopy = Object.assign({}, data.gms_parity);
+                    delete parityCopy.powerkeeper_gms_control;
+                    delete parityCopy.boot_apply;
+                    updateGmsParityUI(parityCopy);
+                } else {
+                    updateGmsParityUI(data.gms_parity);
+                }
             }
             if (Array.isArray(data.fsi_packages)) {
+                const prevSavedFsi = savedFsiApps;
                 savedFsiApps = new Set(data.fsi_packages);
                 if (!keepDraftField('fsi')) {
                     fsiApps = new Set(data.fsi_packages);
                     dirtyFields.fsi = false;
                 } else {
+                    fsiApps = rebaseSet(fsiApps, prevSavedFsi, savedFsiApps);
                     dirtyFields.fsi = setsDiffer(fsiApps, savedFsiApps);
                 }
                 for (const pkg of fsiApps) {
@@ -2111,11 +2161,13 @@
                 }
             }
             if (Array.isArray(data.keep_packages)) {
+                const prevSavedKeep = savedKeepApps;
                 savedKeepApps = new Set(data.keep_packages);
                 if (!keepDraftField('keepApps')) {
                     keepApps = new Set(data.keep_packages);
                     dirtyFields.keepApps = false;
                 } else {
+                    keepApps = rebaseSet(keepApps, prevSavedKeep, savedKeepApps);
                     dirtyFields.keepApps = setsDiffer(keepApps, savedKeepApps);
                 }
             }
@@ -2132,11 +2184,13 @@
                 }
             }
             if (Array.isArray(data.unfold_packages)) {
+                const prevSavedUnfold = savedUnfoldApps;
                 savedUnfoldApps = new Set(data.unfold_packages);
                 if (!keepDraftField('unfoldApps')) {
                     unfoldApps = new Set(data.unfold_packages);
                     dirtyFields.unfoldApps = false;
                 } else {
+                    unfoldApps = rebaseSet(unfoldApps, prevSavedUnfold, savedUnfoldApps);
                     dirtyFields.unfoldApps = setsDiffer(unfoldApps, savedUnfoldApps);
                 }
             }
@@ -2177,6 +2231,7 @@
             console.error('Failed to load status:', e);
             isLoadingApps = false;
             hasStatusData = false;
+            liveStatusSeen = false;
             statusLoadFailed = true;
             hasSoundFixData = false;
             hasChannelSyncData = false;
@@ -2402,6 +2457,7 @@
         const btnAll = document.getElementById('btnModeAll');
         const btnWhite = document.getElementById('btnModeWhitelist');
         const btnBlack = document.getElementById('btnModeBlacklist');
+        const btnRec = document.getElementById('btnRecommended');
         const badge = document.getElementById('modeBadge');
         const desc = document.getElementById('modeDescription');
         const listTitle = document.getElementById('listTitle');
@@ -2410,6 +2466,7 @@
             if (btnAll) { btnAll.className = 'mode-btn'; btnAll.setAttribute('aria-pressed', 'false'); }
             if (btnWhite) { btnWhite.className = 'mode-btn'; btnWhite.setAttribute('aria-pressed', 'false'); }
             if (btnBlack) { btnBlack.className = 'mode-btn'; btnBlack.setAttribute('aria-pressed', 'false'); }
+            if (btnRec) btnRec.style.display = '';
             if (listTitle) listTitle.textContent = t('list.title.all');
             if (statusLoadFailed) {
                 if (badge) {
@@ -2438,6 +2495,7 @@
         btnAll.setAttribute('aria-pressed', currentMode === 'ALL' ? 'true' : 'false');
         btnWhite.setAttribute('aria-pressed', currentMode === 'WHITELIST' ? 'true' : 'false');
         btnBlack.setAttribute('aria-pressed', currentMode === 'BLACKLIST' ? 'true' : 'false');
+        if (btnRec) btnRec.style.display = currentMode === 'BLACKLIST' ? 'none' : '';
 
         if (currentMode === 'ALL') {
             badge.textContent = t('badge.all');
@@ -2539,6 +2597,13 @@
         }
     }
 
+    // Package names are ASCII. Turkish keyboards type İ and ı, which never match:
+    // 'İ'.toLowerCase() is "i" plus a combining dot.
+    function searchQuery(id) {
+        const el = document.getElementById(id);
+        return ((el && el.value) || '').replace(/[\u0130\u0131]/g, 'i').toLowerCase().trim();
+    }
+
     function onSearchInput() {
         if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
         searchDebounceTimer = setTimeout(() => {
@@ -2547,7 +2612,7 @@
     }
 
     function filterApps() {
-        const search = (document.getElementById('searchInput').value || '').toLowerCase().trim();
+        const search = searchQuery('searchInput');
 
         if (isLoadingApps && installedApps.length === 0) {
             return;
@@ -3286,8 +3351,7 @@
             source = new Set([...(notifOff || []), ...(notifOn || [])]);
         }
 
-        const searchEl = document.getElementById('notifSearchInput');
-        const q = (searchEl ? searchEl.value : '').toLowerCase().trim();
+        const q = searchQuery('notifSearchInput');
         notifFilteredEntries = [...source]
             .filter(entry => {
                 if (!q) return true;
@@ -3521,7 +3585,7 @@
     }
 
     function selectRecommended() {
-        if (!hasStatusData) return;
+        if (!hasStatusData || currentMode === 'BLACKLIST') return;
         let count = 0;
         installedApps.forEach(pkg => {
             if (isCriticalApp(pkg)) {
@@ -3537,7 +3601,16 @@
 
     function selectAll(val) {
         if (!hasStatusData) return;
-        if (val) {
+        if (viewFilter !== 'ALL' || searchQuery('searchInput')) {
+            // Only affect rows matching the active search/filter so hidden selections stay intact.
+            // The search box is debounced, so refresh the match list first.
+            filterApps();
+            if (val) {
+                filteredApps.forEach(pkg => selectedApps.add(pkg));
+            } else {
+                filteredApps.forEach(pkg => selectedApps.delete(pkg));
+            }
+        } else if (val) {
             installedApps.forEach(pkg => selectedApps.add(pkg));
         } else {
             selectedApps.clear();
@@ -3785,20 +3858,21 @@
                 } else {
                     showToast(t('profile.toast.imported'));
                 }
+                setSaveBarVisible(false);
             } else {
                 showToast(joinErr(t('alert.saveFail'), (res && res.data && res.data.message) || (res && res.stderr) || t('err.unknown')));
             }
         } catch (e) {
             showToast(joinErr(t('alert.saveError'), e.message));
+        }
+        // A failed import may have written some of its settings already: show those
+        // too, but keep unsaved edits. Save and Discard stay locked until the reload
+        // is done, or the old draft could overwrite the imported profile.
+        try {
+            await loadStatus({ forceReplaceDraft: importSucceeded });
         } finally {
             importProfileInProgress = false;
-            if (applyBtn && (!document.getElementById('ioModal').classList.contains('show') || isSameSession())) {
-                applyBtn.disabled = false;
-            }
-        }
-        if (importSucceeded) {
-            // Reload all live settings cleanly without holding the modal button locked.
-            await loadStatus({ forceReplaceDraft: true });
+            if (applyBtn) applyBtn.disabled = false;
         }
     }
 
@@ -4298,6 +4372,18 @@
         }
         let needReloadForUnfold = false;
         try {
+            if (!liveStatusSeen) {
+                // Wait for live device state before building the payload so
+                // hydrated cache data cannot overwrite newer device settings.
+                if (statusLoad) {
+                    while (!liveStatusSeen && statusLoad) {
+                        await statusLoad;
+                    }
+                } else {
+                    await loadStatus();
+                }
+                if (!liveStatusSeen || !hasStatusData || !currentMode) return;
+            }
             const payload = {
                 mode: currentMode,
                 packages: Array.from(selectedApps),

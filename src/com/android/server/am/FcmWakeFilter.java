@@ -440,6 +440,32 @@ public class FcmWakeFilter {
         return shouldCancelEffectsOnUpdate(true, notifFlags);
     }
 
+    // Whether the alert currently owning the sound / vibration channel loops (FLAG_INSISTENT). At the clear
+    // gates only the UPDATED record is visible, and an app that silences its own ring usually drops the flag
+    // in that very update, so the looping state has to be remembered from the moment the alert started.
+    private static volatile boolean sSoundOwnerInsistent = false;
+    private static volatile boolean sVibrationOwnerInsistent = false;
+
+    /** Hooked in buzzBeepBlinkLocked right before mSoundNotificationKey is assigned (sound started). */
+    public static void noteSoundOwner(int notifFlags) {
+        sSoundOwnerInsistent = (notifFlags & FLAG_INSISTENT) != 0;
+    }
+
+    /** Hooked in buzzBeepBlinkLocked right before mVibrateNotificationKey is assigned (vibration started). */
+    public static void noteVibrationOwner(int notifFlags) {
+        sVibrationOwnerInsistent = (notifFlags & FLAG_INSISTENT) != 0;
+    }
+
+    /** clearSoundLocked gate: a looping ring must stop on a silent update even if that update lost FLAG_INSISTENT. */
+    public static boolean shouldClearSoundOnUpdate(int notifFlags) {
+        return sSoundOwnerInsistent || shouldCancelEffectsOnUpdate(true, notifFlags);
+    }
+
+    /** clearVibrateLocked gate, see {@link #shouldClearSoundOnUpdate(int)}. */
+    public static boolean shouldClearVibrationOnUpdate(int notifFlags) {
+        return sVibrationOwnerInsistent || shouldCancelEffectsOnUpdate(true, notifFlags);
+    }
+
     /**
      * Wraps the result of NotificationUsageStats.isAlertRateLimited(pkg) inside
      * NotificationAttentionHelper.shouldMuteNotificationLocked(...). Returns the stock
@@ -575,8 +601,8 @@ public class FcmWakeFilter {
     }
 
     /**
-     * Hooked in AurogonFilterManager.filter(int uid, String pkgName, int reason) (Vector 9)
-     * and GreezeManagerService.freezeProcess / isAllowByGoogleFreeze.
+     * Hooked in GreezeManagerService.freezeProcess / isAllowByGoogleFreeze; Vector 9 (AurogonFilterManager.filter)
+     * goes through the policy-aware overload below.
      * Always shields GMS/GSF and optionally shields recently C2DM-woken apps for 15 seconds
      * (WAKE_GRACE=1, default on) so they can finish fetching message payloads before Greeze/Aurogon
      * freezes them again. Zero timers, zero wakelocks.
@@ -604,6 +630,28 @@ public class FcmWakeFilter {
         } catch (Throwable ignored) {
             return isGmsPackage(pkg);
         }
+    }
+
+    /**
+     * Policy-aware variant hooked in AurogonFilterManager.filter(int uid, String pkgName, int policy).
+     *
+     * PolicyMaker.checkFilterWhitelist() opens every delayed re-freeze attempt with a NO_RESTRICT query
+     * (policy has bit 64 but neither AUDIO 2 nor DOWNLOAD 4) and turns "false" into CANNOT_FREEZE, after
+     * which ActionExecute.handleDelayedFreeze() schedules nothing: the attempt that lands ~5 s after a push
+     * was dropped for good and the woken app stayed unfrozen until the next screen-off.
+     * Only GMS/GSF is reported there. An app in its wake grace falls through to the next filter query of
+     * the same attempt (32 / 33554436) or to freezeUids(), where "false" means "retry in 5 s", so the stock
+     * scheduler itself re-freezes the app right after the grace window. No timers of our own.
+     */
+    public static boolean shouldShieldFromFreeze(String pkg, int policy) {
+        if ((policy & 64) != 0 && (policy & (2 | 4)) == 0) {
+            try {
+                return pkg != null && mayBeGmsProcess(pkg) && isGmsPackage(basePackage(pkg));
+            } catch (Throwable ignored) {
+                return isGmsPackage(pkg);
+            }
+        }
+        return shouldShieldFromFreeze(pkg);
     }
 
     /**
@@ -809,19 +857,6 @@ public class FcmWakeFilter {
             }
             sWakeGraceUntil.put(base, Long.valueOf(deadline));
             advanceMaxWakeGrace(deadline);
-        }
-    }
-
-    /**
-     * Hooked in ActivityManagerServiceImpl.checkRunningCompatibility(ComponentName, ...)
-     * Returns true if the component's package is permitted cross-app start/bind.
-     */
-    public static boolean shouldAllowRunningCompatibility(ComponentName comp) {
-        if (comp == null) return false;
-        try {
-            return isPackageAllowed(comp.getPackageName());
-        } catch (Throwable ignored) {
-            return false;
         }
     }
 

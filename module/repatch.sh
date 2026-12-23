@@ -15,7 +15,9 @@
 # automatically by service.sh when a re-patch is pending, and manually from the
 # WebUI button.
 #
-# Usage: repatch.sh status | run
+# Usage: repatch.sh status | run | aot
+#   aot  compiles the already patched framework again when system_server runs it
+#        uncompiled (called once after boot by service.sh)
 # ==============================================================================
 
 MODDIR="${0%/*}"
@@ -115,12 +117,14 @@ _repatch_lock_is_stale() {
             if ! kill -0 "$_rls_pid" 2>/dev/null; then
                 return 0
             fi
-            # Live PID: check cmdline for legacy pre-boot_id PID reuse; otherwise
-            # it is a live repatch process (do NOT expire on NTP clock jumps).
-            if [ -z "$_rls_lbid" ] && [ -r "/proc/$_rls_pid/cmdline" ]; then
+            # Live PID: only a repatch process keeps the lock, the PID may belong
+            # to something else by now (do NOT expire on NTP clock jumps). Locks
+            # without boot_id come from old versions: any shell counts there.
+            if [ -r "/proc/$_rls_pid/cmdline" ]; then
                 _rls_cmd="$(cat "/proc/$_rls_pid/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
                 case "$_rls_cmd" in
-                    *repatch*|*sh*|*ash*|*mksh*|*bash*) return 1 ;;
+                    *repatch*) return 1 ;;
+                    *sh*) [ -z "$_rls_lbid" ] && return 1; return 0 ;;
                     ?*) return 0 ;;
                 esac
             fi
@@ -248,7 +252,7 @@ cmd_status() {
     fi
     CONFLICTS="$(framework_jar_conflicts 2>/dev/null)"
 
-    if [ -f "$FLAG_RUNNING" ] || [ -d "$LOCK_DIR" ]; then
+    if [ -f "$FLAG_RUNNING" ] || { [ -d "$LOCK_DIR" ] && [ ! -f "$LOCK_DIR/aot" ]; }; then
         STATE=running
     elif [ -f "$FLAG_FAILED" ]; then
         STATE=failed
@@ -274,11 +278,13 @@ cmd_status() {
     printf '%s\n' "last=$LAST"
 }
 
-cmd_run() {
+# Takes the lock and installs the cleanup traps. After printing the result line,
+# returns 2 when another run holds the lock and 1 when it cannot be written.
+_repatch_begin() {
     clear_stale_running
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         echo "RESULT=BUSY"
-        return 0
+        return 2
     fi
     _run_bid="$(_rp_boot_id)"
     [ -n "$_run_bid" ] && printf '%s\n' "$_run_bid" > "$LOCK_DIR/boot_id" 2>/dev/null || true
@@ -287,7 +293,6 @@ cmd_run() {
         echo "RESULT=FAIL"
         return 1
     fi
-    printf '%s\n' "$$" > "$FLAG_RUNNING" 2>/dev/null || true
 
     STAGE_DIR=""
     PUB_DIR=""
@@ -317,6 +322,66 @@ cmd_run() {
     trap _repatch_cleanup EXIT
     trap _repatch_on_int INT
     trap _repatch_on_term TERM
+    trap _repatch_on_term HUP
+}
+
+# Labels a freshly built archive like the framework jars.
+_label_aot_archive() {
+    for _aot_f in "$MODDIR"/cache/*/*; do
+        [ -f "$_aot_f" ] || continue
+        case "${_aot_f##*/}" in .*) continue ;; esac
+        chmod 0644 "$_aot_f" 2>/dev/null || true
+        chown 0:0 "$_aot_f" 2>/dev/null || true
+        "$_CHCON_BIN" u:object_r:system_file:s0 "$_aot_f" 2>/dev/null || true
+    done
+}
+
+# The compiled code can be missing although the patched framework is served:
+# dex2oat failed or had no room for it, or the boot-loop guard dropped it and the
+# module was enabled again. Nothing else would ever build it, and an uncompiled
+# system_server costs battery and heat. The running system is not touched, the
+# result is used from the next boot on. One attempt per firmware, a second one
+# only when the first was cut off by a reboot.
+cmd_aot() {
+    [ ! -f "$FLAG_PENDING" ] && [ -n "$MIUI_LIVE" ] || return 0
+    cmp -s "$MODDIR/framework/services.jar" "$SERVICES_LIVE" || return 0
+    cmp -s "$MODDIR/framework/miui-services.jar" "$MIUI_LIVE" || return 0
+    _aot_mark="$MODDIR/.aot_rebuild"
+    CUR="$(current_fp)"
+    case "$(cat "$_aot_mark" 2>/dev/null)" in
+        "done $CUR"|"second $CUR") return 0 ;;
+        "first $CUR") _aot_try=second ;;
+        *)            _aot_try=first ;;
+    esac
+    _repatch_begin || return 0
+    true > "$LOCK_DIR/aot"
+    _atomic_write_rp "$_aot_mark" "$_aot_try $CUR" || return 1
+
+    log "system_server runs the patched framework uncompiled: compiling it for the next boot"
+    _aot_rc=0
+    compile_aot_cache "$MODDIR/framework/services.jar" "$SERVICES_LIVE" \
+                      "$MODDIR/framework/miui-services.jar" "$MIUI_LIVE" "$MODDIR/cache" "archive-only" || _aot_rc=$?
+    if [ "$_aot_rc" -eq 0 ]; then
+        _label_aot_archive
+        touch "$MODDIR/replace_cache_once"
+        rm -f "$MODDIR/wipe_cache_once"
+        _aot_sync "$MODDIR/replace_cache_once" "$MODDIR"
+        log "native AOT speed compilation staged for next boot (services + ${COMPILED_DOWNSTREAM_COUNT:-0} downstream components)"
+    else
+        log "WARNING: native AOT compilation failed (${AOT_COMPILE_ERROR:-unknown})"
+    fi
+    # Low storage is worth another look on every boot, anything else is final.
+    if [ "$_aot_rc" -eq 3 ]; then
+        rm -f "$_aot_mark"
+    else
+        _atomic_write_rp "$_aot_mark" "done $CUR"
+    fi
+    [ "$_aot_rc" -eq 0 ] && echo "RESULT=OK" || echo "RESULT=FAIL"
+}
+
+cmd_run() {
+    _repatch_begin || { [ $? -eq 2 ]; return $?; }
+    printf '%s\n' "$$" > "$FLAG_RUNNING" 2>/dev/null || true
 
     CUR="$(current_fp)"
     PATCHER_JAR="$MODDIR/tools/patcher.jar"
@@ -484,6 +549,8 @@ cmd_run() {
     done
     # Flush staged JARs and PUB_DIR metadata before any swap (F2FS crash safety)
     _aot_sync "$PUB_DIR/services.jar" "$PUB_DIR/miui-services.jar" "$PUB_DIR"
+    # The copy above is the one used from here on; free the room for dex2oat.
+    rm -f "$STAGE_DIR/services.jar" "$STAGE_DIR/miui-services.jar"
 
     # Pre-compile system_server AOT cache (dex2oat) in archive-only staging mode
     # BEFORE swapping $MODDIR/framework so an LMKD/power interruption during the
@@ -499,15 +566,7 @@ cmd_run() {
         if [ -n "$AOT_ARCHIVE_WARNING" ]; then
             log "WARNING: AOT cache archive incomplete ($AOT_ARCHIVE_WARNING): the compiled cache will not survive ART's nightly cleanup"
         fi
-        if [ -d "$MODDIR/cache" ]; then
-            for _aot_f in "$MODDIR"/cache/*/*; do
-                [ -f "$_aot_f" ] || continue
-                case "${_aot_f##*/}" in .*) continue ;; esac
-                chmod 0644 "$_aot_f" 2>/dev/null || true
-                chown 0:0 "$_aot_f" 2>/dev/null || true
-                "$_CHCON_BIN" u:object_r:system_file:s0 "$_aot_f" 2>/dev/null || true
-            done
-        fi
+        _label_aot_archive
     else
         log "WARNING: native AOT compilation failed (${AOT_COMPILE_ERROR:-unknown}); stale dalvik-cache will be purged on next boot"
     fi
@@ -629,7 +688,7 @@ cmd_run() {
         echo "RESULT=FAIL"
         return 1
     fi
-    rm -f "$FLAG_PENDING" "$MODDIR/boot_attempts" "$MODDIR/.delegated_metamodule"
+    rm -f "$FLAG_PENDING" "$MODDIR/.fp_strict" "$MODDIR/boot_attempts" "$MODDIR/boot_unproven" "$MODDIR/.delegated_metamodule"
     touch "$FLAG_REBOOT"
     touch "$SKIP_MOUNT"
     _aot_sync "$FLAG_REBOOT" "$SKIP_MOUNT" "$MODDIR"
@@ -643,5 +702,6 @@ cmd_run() {
 
 case "$1" in
     run)  cmd_run ;;
+    aot)  cmd_aot ;;
     *)    cmd_status ;;
 esac
